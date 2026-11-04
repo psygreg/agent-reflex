@@ -105,11 +105,15 @@ function hasUserEffortOverride(model: any, options: any): boolean {
 // older messages into one structured digest instead of discarding their detail.
 // The digest is produced by the classifier through a "choice" decision (the
 // System One surface returns typed decisions, not prose), so nothing depends on
-// a free-text generation call. Folding is incremental: each compaction only
-// summarizes the messages that left the keep window since the last fold and
-// appends their facts to a persistent per-session "long-term" block, so a long
-// session pays one small delta pass per fold instead of re-summarizing its
-// whole dropped tail on every user request.
+// a free-text generation call. Structural content — tool results, pure
+// tool-call turns, reasoning blocks — is NOT part of that pipeline: past the
+// keep window it is discarded outright, without scoring or folding, because it
+// was raw material for interpreting turns that are judged in its place.
+// Folding is incremental: each compaction only summarizes the messages that
+// left the keep window since the last fold and appends their facts to a
+// persistent per-session "long-term" block, so a long session pays one small
+// delta pass per fold instead of re-summarizing its whole dropped tail on every
+// user request.
 //
 // Keep-window (most recent messages always kept verbatim) per complexity level.
 // High-complexity work has the most moving parts, so it keeps the most context.
@@ -1039,6 +1043,37 @@ function contentToText(content: unknown): string {
   return "";
 }
 
+// Structural part kinds: tool-call plumbing and reasoning scratch. Everything
+// else counts as user-visible prose (fail-open on unknown types, so a future
+// part type is compacted conservatively rather than silently discarded).
+const STRUCTURAL_PART_RE = /^(tool[-_]?(?:use|call|result)|thinking|reasoning|redacted[-_]?thinking|thought)$/i;
+
+// Plain-prose content of a message: string content as is; for part arrays, the
+// text of every non-structural part (tool parts excluded, so their payloads and
+// nested content do not reach the classifier through text extraction).
+function proseOfMessage(msg: any): string {
+  if (typeof msg?.content === "string") return msg.content;
+  const parts = Array.isArray(msg?.content) ? msg.content : [];
+  return parts
+    .filter((p: any) => !STRUCTURAL_PART_RE.test(String(p?.type ?? "")))
+    .map((p: any) => (typeof p?.text === "string" && p.text ? p.text : typeof p?.content === "string" ? p.content : ""))
+    .join(" ")
+    .trim();
+}
+
+// Messages whose content is entirely structural: tool results (role "tool"),
+// pure tool-call turns (OpenAI-style tool_calls with no prose), reasoning-only
+// turns, image-only turns... Past the keep window these are discarded outright
+// at compaction — never scored, never preserved, never folded into the digest.
+// Their payload was raw material for interpreting turns that get judged in
+// their place, and carrying full old tool outputs (or their serialized form,
+// which the old scoring excerpt fallback produced) blew up both the classifier
+// batches and the preserved cap without adding any decision value.
+function isStructuralMessage(msg: any): boolean {
+  if (msg?.role === "tool") return true;
+  return proseOfMessage(msg).length === 0;
+}
+
 // Stable key for the active user request, used to scope explicit tool-exposure
 // overrides to that request rather than disabling automatic exposure forever.
 function latestUserMessage(messages: any[]): any | undefined {
@@ -1926,6 +1961,11 @@ function isToolCallPairMember(msg: any): boolean {
 // preserved pair member drags in the messages sharing its tool-call ids, and
 // pair members whose partner already sits in the keep window are forced in too.
 // `pairMembers` must cover ALL messages (distant past + recent window).
+// NOTE: the opencode compaction no longer calls this — preserved copies are
+// stripped of tool parts entirely (see preservedVerbatimCopy), so no pair can
+// be split by preservation; dropOrphanToolParts remains the validity guard.
+// Kept for the mimocode port and any future consumer that preserves pair
+// halves verbatim instead of stripping them.
 function closeToolCallPairs(
   preservedIdx: Set<number>,
   distantPast: any[],
@@ -2054,6 +2094,30 @@ function withoutToolParts(msg: any, keepIds: Set<string>): any | null {
   const hasText = typeof content === "string" ? content.length > 0 : Array.isArray(content) && content.length > 0;
   if (!hasText && (!toolCalls || toolCalls.length === 0)) return null;
   return { ...msg, content, tool_calls: toolCalls };
+}
+
+// The verbatim copy preserved past the keep window carries prose alone:
+// withoutToolParts with an empty keep-set strips every tool part and empties
+// the tool_calls field (an empty field is deleted, not left as []), and
+// reasoning parts are dropped as scratch. No tool-call id survives the keep
+// window this way, so a recently-kept result whose call aged past the window
+// becomes an orphan that the final guard below strips — the model re-reads an
+// output it genuinely needs instead of the request carrying full old tool
+// payloads forever. Only prose-bearing messages are passed here (structural
+// ones are folded out earlier), so the copy never comes back empty. Always
+// returns a fresh object: the original messages may be shared with the
+// harness's session store and must not be mutated.
+function preservedVerbatimCopy(msg: any): any {
+  const stripped = withoutToolParts(msg, new Set()) ?? msg;
+  const parts = Array.isArray(stripped.content) ? stripped.content : null;
+  let content = stripped.content;
+  if (parts) {
+    const kept = parts.filter((p: any) => !STRUCTURAL_PART_RE.test(String(p?.type ?? "")));
+    if (kept.length < parts.length) content = kept;
+  }
+  const copy: any = { ...stripped, content };
+  if (Array.isArray(copy.tool_calls) && copy.tool_calls.length === 0) delete copy.tool_calls;
+  return copy;
 }
 
 // Final guard after compaction. A tool result is only valid when a matching call
@@ -2801,9 +2865,14 @@ export default Plugin.define({
           ? messages.slice(0, -COMPACT_KEEP_RECENT.simple)
           : [];
       for (const msg of historyToScore) {
+        // Tool plumbing and reasoning blocks are discarded at compaction, not
+        // judged: sending their payload (or its serialized form) as a scoring
+        // excerpt would spend the batch's questions and state on text the
+        // compaction can never keep anyway.
+        if (isStructuralMessage(msg)) continue;
         const key = historyMessageKey(msg);
         if (decisionCache.historyScores.has(key)) continue;
-        const msgContent = contentToText(msg.content) || JSON.stringify(msg.content);
+        const msgContent = proseOfMessage(msg) || JSON.stringify(msg.content);
         const excerpt = msgContent.length > COMPACT_SCORE_MAX_CHARS
           ? `${msgContent.slice(0, COMPACT_SCORE_MAX_CHARS)}… [message excerpt truncated]`
           : msgContent;
@@ -2926,10 +2995,12 @@ export default Plugin.define({
 
       // ---- SUB-ROUTINE A: DECISION-DRIVEN HISTORY COMPACTION ----
       // Keeps the most recent messages verbatim (keep window sized by the level),
-      // keeps a bounded set of high-relevance older messages verbatim, and folds
-      // the remaining older messages into the per-session long-term block so
-      // their detail is compressed rather than discarded (incrementally: only
-      // the messages that aged out since the last fold pass are summarized).
+      // keeps a bounded set of high-relevance older messages verbatim as prose
+      // alone (tool plumbing and reasoning stripped from the copies), discards
+      // the structural tail outright, and folds the remaining older messages
+      // into the per-session long-term block so their detail is compressed
+      // rather than discarded (incrementally: only the messages that aged out
+      // since the last fold pass are summarized).
       // Compaction may only happen on the first model call of a user request:
       // tool continuations receive the already-compacted list and must pass it
       // through untouched, or each tool round would re-fold and re-digest it.
@@ -2938,17 +3009,25 @@ export default Plugin.define({
         const distantPast = messages.slice(0, -keepRecent);
         const recentPast = messages.slice(-keepRecent);
 
-        // Structural messages are scored too. Their decisions were included in
-        // the request-level batch above and cached by message identity, so tool
-        // continuations do not re-send the same old messages one by one.
-        const scored: Array<{ msg: any; score: number | null }> = distantPast.map((msg) => ({
+        // The discarded tail splits by content, not by verdict. Tool results,
+        // pure tool-call turns, reasoning and image-only messages carry no
+        // prose: they are discarded outright past the keep window — never
+        // scored, never preserved, never folded — no matter how large their
+        // payload used to be. The turns that interpreted that payload are the
+        // conversation, and they are what gets scored; a preserved slot spent
+        // on a file read instead of a decision was a slot wasted.
+        const prosePast = distantPast.filter((msg) => !isStructuralMessage(msg));
+        const structuralCount = distantPast.length - prosePast.length;
+
+        const scored: Array<{ msg: any; score: number | null }> = prosePast.map((msg) => ({
           msg,
           score: decisionCache.historyScores.get(historyMessageKey(msg)) ?? null,
         }));
 
-        // Keep the highest-relevance older messages verbatim, bounded so a long
-        // session cannot preserve its whole tail. A null score (classifier
-        // unavailable) counts as relevant so we fail open, but the bound still holds.
+        // Keep the highest-relevance older prose messages verbatim, bounded so
+        // a long session cannot preserve its whole tail. A null score
+        // (classifier unavailable) counts as relevant so we fail open, but the
+        // bound still holds.
         const ranked = scored
           .map((s, i) => ({ ...s, i, s: s.score ?? 1 }))
           .sort((a, b) => b.s - a.s);
@@ -2957,21 +3036,26 @@ export default Plugin.define({
           if (preservedIdx.size >= COMPACT_MAX_PRESERVED) break;
           if (r.s > COMPACT_RELEVANCE_KEEP) preservedIdx.add(r.i);
         }
-        // Tool-call pairs are atomic: keeping a call without its result (or the
-        // reverse) makes the provider reject the whole request.
-        closeToolCallPairs(preservedIdx, distantPast, recentPast);
-        const preservedMessages = scored.filter((_, i) => preservedIdx.has(i)).map((s) => s.msg);
+        // Preserved copies carry no tool parts and no reasoning, so no
+        // tool-call id can survive past the keep window and no pair can be
+        // split by preservation. A recent result whose call aged past the
+        // window is removed as an orphan by the final guard below; the model
+        // re-reads an output it genuinely needs instead of the request keeping
+        // full old tool payloads around forever.
+        const preservedMessages = scored
+          .filter((_, i) => preservedIdx.has(i))
+          .map((s) => preservedVerbatimCopy(s.msg));
         const dropped = scored.filter((_, i) => !preservedIdx.has(i));
 
         // ---- Incremental long-term fold ----
-        // Messages that did not survive verbatim fold into the per-session
-        // long-term block exactly once: only the ones that aged out since the
-        // last fold pass are summarized, so the classifier never re-reads the
-        // same old history on every user request and older facts are not
-        // redrawn away by each fresh digest run. Messages that turn out to be
-        // preserved again later (their cached verdict ranks into the preserved
-        // cap) simply travel verbatim alongside the block — harmless overlap
-        // that the block caps drain away.
+        // Prose messages that did not survive verbatim fold into the
+        // per-session long-term block exactly once: only the ones that aged out
+        // since the last fold pass are summarized, so the classifier never
+        // re-reads the same old history on every user request and older facts
+        // are not redrawn away by each fresh digest run. Messages that turn out
+        // to be preserved again later (their cached verdict ranks into the
+        // preserved cap) simply travel verbatim alongside the block — harmless
+        // overlap that the block caps drain away.
         let fold = historyFoldBySession.get(event.sessionID);
         if (!fold) {
           fold = { folded: new Set(), pending: [], lines: [] };
@@ -2992,11 +3076,13 @@ export default Plugin.define({
         }
 
         // One batched summarizer pass over the whole buffer, chronological.
-        // Wait for a batch worth folding unless the buffer alone already
-        // exceeds the character valve, so long tool outputs fold without
-        // waiting for the next batch window.
+        // Prose only: the buffer never contains structural messages, and a
+        // prose message's excerpt ends at its prose (any lingering tool-part
+        // payloads would both bloat the state and feed the digest sentences
+        // the buckets cannot match). Wait for a batch worth folding unless the
+        // buffer alone already exceeds the character valve.
         const pendingText = fold.pending
-          .map(({ msg }) => `[${String(msg.role).toUpperCase()}]: ${contentToText(msg.content) || JSON.stringify(msg.content)}`)
+          .map(({ msg }) => `[${String(msg.role).toUpperCase()}]: ${proseOfMessage(msg) || contentToText(msg.content)}`)
           .join("\n")
           .slice(0, 12_000);
         let foldAnswered = false;
@@ -3039,7 +3125,8 @@ export default Plugin.define({
         console.log(
           `[System One]: History compacted to ${event.messages.length} turns ` +
             `(${recentPast.length} recent + ${preservedMessages.length} preserved + ${fold.lines.length} long-term facts` +
-            `${foldAnswered ? `, ${newLines.length} newly folded` : ""}; ${fold.pending.length} messages buffered for the next fold).`
+            `${foldAnswered ? `, ${newLines.length} newly folded` : ""}; ` +
+            `${structuralCount} structural discarded without scoring; ${fold.pending.length} messages buffered for the next fold).`
         );
       }
 
