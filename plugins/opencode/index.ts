@@ -105,14 +105,18 @@ function hasUserEffortOverride(model: any, options: any): boolean {
 // older messages into one structured digest instead of discarding their detail.
 // The digest is produced by the classifier through a "choice" decision (the
 // System One surface returns typed decisions, not prose), so nothing depends on
-// a free-text generation call.
+// a free-text generation call. Folding is incremental: each compaction only
+// summarizes the messages that left the keep window since the last fold and
+// appends their facts to a persistent per-session "long-term" block, so a long
+// session pays one small delta pass per fold instead of re-summarizing its
+// whole dropped tail on every user request.
 //
 // Keep-window (most recent messages always kept verbatim) per complexity level.
 // High-complexity work has the most moving parts, so it keeps the most context.
-const COMPACT_KEEP_RECENT: Record<EffortLevel, number> = { simple: 10, medium: 24, high: 48 };
+const COMPACT_KEEP_RECENT: Record<EffortLevel, number> = { simple: 12, medium: 26, high: 40 };
 
 // Trigger only when the history is meaningfully longer than the keep window.
-const COMPACT_MIN_MESSAGES = 60;
+const COMPACT_MIN_MESSAGES = 48;
 
 // Relevance floor for keeping an older message verbatim. Above this the message
 // is preserved in full; at or below it the message is folded into the digest.
@@ -123,6 +127,26 @@ const COMPACT_RELEVANCE_KEEP = 0.65;
 // Bound on how many older messages are kept verbatim for relevance, so a long
 // session cannot preserve its whole tail and defeat the compaction.
 const COMPACT_MAX_PRESERVED = 10;
+
+// Fold batching: how much not-yet-summarized history is worth one more
+// summarizer pass. Below COMPACT_FOLD_BATCH_MIN folded messages the facts wait
+// in the buffer for a later request, so short turns stay cheap; a buffer of
+// COMPACT_FOLD_BATCH_CHARS or more is summarized immediately regardless of the
+// message count, so long tool outputs are not held behind the batch window.
+// A pass the classifier cannot answer keeps the buffer and is retried on the
+// next user request; a pass that answers with no bucket matches marks the
+// buffer folded anyway — those messages would match no fact kind on any retry.
+const COMPACT_FOLD_BATCH_MIN = 6;
+const COMPACT_FOLD_BATCH_CHARS = 6_000;
+
+// Cap on the accumulated long-term block. Beyond the caps the lines are pruned
+// oldest-first: for the same bucket a later line usually supersedes an earlier
+// one (a changed decision, a fixed root cause), so the newest lines survive.
+// This is what keeps the injected block a compact summary that stops growing
+// with the session instead of another transcript.
+const COMPACT_BLOCK_MAX_LINES = 28;
+const COMPACT_BLOCK_MAX_CHARS = 1_800;
+const COMPACT_BLOCK_LINE_CHARS = 240;
 
 // The structured digest buckets: the recurring kinds of fact a coding session
 // establishes and later work depends on. Each bucket carries theme keywords used
@@ -1338,14 +1362,15 @@ async function askSystemOneChoiceMany(
   return primary ?? {};
 }
 
-// Builds the structured digest from the compacted tail. For each bucket, the
-// tail's own sentences that match the bucket's theme become candidate values, and
-// one batched "choice" call asks the classifier to pick the single most
-// representative one — so the digest preserves the SPECIFIC fact ("auth uses
-// event-sourcing") rather than merely noting that the topic came up. Buckets with
-// no matching sentences are skipped. Returns the digest lines, or an empty array
-// when the classifier gives nothing usable (the caller then keeps the tail's most
-// relevant messages and nothing is lost outright).
+// Builds the structured digest for one fold pass over a batch of folded
+// messages. For each bucket, the batch's own sentences that match the bucket's
+// theme become candidate values, and one batched "choice" call asks the
+// classifier to pick the single most representative one — so the digest
+// preserves the SPECIFIC fact ("auth uses event-sourcing") rather than merely
+// noting that the topic came up. Buckets with no matching sentences are
+// skipped. Returns the digest lines, or an empty array when the classifier
+// gives nothing usable (the caller then keeps the batch unfolded and nothing is
+// lost outright).
 async function buildHistoryDigest(config: SystemOneConfig, tailText: string): Promise<{ lines: string[]; cacheable: boolean }> {
   // Split the tail into candidate sentences and score each against every bucket's
   // theme keywords. A sentence becomes a candidate for a bucket when it shares that
@@ -1390,6 +1415,42 @@ async function buildHistoryDigest(config: SystemOneConfig, tailText: string): Pr
     if (chosen) lines.push(`- ${bucket.description}: ${chosen}`);
   }
   return { lines, cacheable: Object.keys(answers).length > 0 };
+}
+
+// Incremental long-term fold state per session (see COMPACT_FOLD_BATCH_MIN).
+interface HistoryFoldState {
+  // Message identities (historyMessageKey) already summarized into the block,
+  // so a message is folded at most once per session no matter how many times
+  // compaction re-derives the same dropped tail.
+  folded: Set<string>;
+  // Aged-out messages not yet summarized, in conversation order.
+  pending: Array<{ key: string; msg: any }>;
+  // The accumulated long-term block lines (deduped, trimmed, capped).
+  lines: string[];
+}
+
+// Appends new digest lines to the long-term block and keeps the block compact:
+// duplicates (even after truncation) are dropped, every line is trimmed to
+// COMPACT_BLOCK_LINE_CHARS, and the whole block is pruned oldest-first to
+// COMPACT_BLOCK_MAX_LINES / COMPACT_BLOCK_MAX_CHARS so the injected summary
+// stays a bounded single block instead of growing with the history.
+function mergeHistoryBlock(oldLines: string[], newLines: string[]): string[] {
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of [...oldLines, ...newLines]) {
+    const line = raw.length > COMPACT_BLOCK_LINE_CHARS ? `${raw.slice(0, COMPACT_BLOCK_LINE_CHARS)}…` : raw;
+    const key = line.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(line);
+  }
+  const overChars = () => merged.reduce((n, l) => n + l.length + 1, 0) > COMPACT_BLOCK_MAX_CHARS;
+  while (merged.length > COMPACT_BLOCK_MAX_LINES || overChars()) {
+    // The last remaining fact is never pruned into an empty block.
+    if (merged.length <= 1) break;
+    merged.shift();
+  }
+  return merged;
 }
 
 // ============ TOOL EXPOSURE (give the model only the tools a task needs) ============
@@ -2234,6 +2295,15 @@ function historyMessageKey(message: any): string {
   }
 }
 
+// The injected long-term fold block, recognized by its header. Compaction
+// normally re-reads the stored history, which never contains it; a harness that
+// would feed back the compacted list must not see the block re-folded into
+// itself, since its content (and identity key) changes on every merge.
+function isFoldBlock(message: any): boolean {
+  if (message?.role !== "system") return false;
+  return contentToText(message?.content).startsWith("Earlier context in this session, compacted");
+}
+
 function planToolExposure(
   config: SystemOneConfig,
   event: { tools: Record<string, unknown>; messages: any[] },
@@ -2416,7 +2486,15 @@ export default Plugin.define({
     const levelBySession = new Map<string, EffortLevel>();
     const dynamicEffortBySession = new Map<string, boolean>();
     const requestDecisionsBySession = new Map<string, RequestDecisionCache>();
-    const historyDigestBySession = new Map<string, { tailText: string; lines: string[] }>();
+    // Incremental long-term fold state per session. `folded` holds the message
+    // identities already summarized into the block (scored by the same identity
+    // key as the history verdicts, so a message is folded at most once per
+    // session); `pending` holds aged-out messages between fold passes; `lines`
+    // is the long-term block injected on every compacted request. State lives
+    // in plugin memory, so restarting the server (or a resumed session on a
+    // fresh process) re-folds the whole tail once — bounded by the same tail
+    // cap the digest always had — and continues incrementally from there.
+    const historyFoldBySession = new Map<string, HistoryFoldState>();
     // History relevance verdicts persist across user requests within the session:
     // the load-bearing question about an old message does not depend on the current
     // prompt, so re-asking the whole history on every new prompt would spend the
@@ -2639,8 +2717,9 @@ export default Plugin.define({
       // ---- SUB-ROUTINE A: DECISION-DRIVEN HISTORY COMPACTION ----
       // Keeps the most recent messages verbatim (keep window sized by the level),
       // keeps a bounded set of high-relevance older messages verbatim, and folds
-      // the remaining older messages into one structured digest so their detail is
-      // compressed rather than discarded.
+      // the remaining older messages into the per-session long-term block so
+      // their detail is compressed rather than discarded (incrementally: only
+      // the messages that aged out since the last fold pass are summarized).
       // Compaction may only happen on the first model call of a user request:
       // tool continuations receive the already-compacted list and must pass it
       // through untouched, or each tool round would re-fold and re-digest it.
@@ -2674,34 +2753,73 @@ export default Plugin.define({
         const preservedMessages = scored.filter((_, i) => preservedIdx.has(i)).map((s) => s.msg);
         const dropped = scored.filter((_, i) => !preservedIdx.has(i));
 
-        // Structured digest of everything that did not survive verbatim.
-        const tailText = dropped
-          .map((s) => `[${String(s.msg.role).toUpperCase()}]: ${contentToText(s.msg.content) || JSON.stringify(s.msg.content)}`)
-          .join("\n")
-          .slice(0, 12_000);
-        let digestLines: string[] = [];
-        const cachedDigest = historyDigestBySession.get(event.sessionID);
-        if (cachedDigest?.tailText === tailText) {
-          digestLines = cachedDigest.lines;
-        } else {
-          try {
-            const digest = await buildHistoryDigest(config, tailText);
-            digestLines = digest.lines;
-            if (digest.cacheable) historyDigestBySession.set(event.sessionID, { tailText, lines: digest.lines });
-          } catch {
-            digestLines = [];
+        // ---- Incremental long-term fold ----
+        // Messages that did not survive verbatim fold into the per-session
+        // long-term block exactly once: only the ones that aged out since the
+        // last fold pass are summarized, so the classifier never re-reads the
+        // same old history on every user request and older facts are not
+        // redrawn away by each fresh digest run. Messages that turn out to be
+        // preserved again later (their cached verdict ranks into the preserved
+        // cap) simply travel verbatim alongside the block — harmless overlap
+        // that the block caps drain away.
+        let fold = historyFoldBySession.get(event.sessionID);
+        if (!fold) {
+          fold = { folded: new Set(), pending: [], lines: [] };
+          historyFoldBySession.set(event.sessionID, fold);
+        }
+        const pendingKeys = new Set(fold.pending.map((p) => p.key));
+        for (const s of dropped) {
+          const key = historyMessageKey(s.msg);
+          // A previously injected fold block is never folded again: its exact
+          // content changes whenever the block does, so its identity key alone
+          // cannot dedupe it (watchdog against a harness that would re-deliver
+          // the compacted list instead of the stored history).
+          if (isFoldBlock(s.msg)) continue;
+          if (!fold.folded.has(key) && !pendingKeys.has(key)) {
+            fold.pending.push({ key, msg: s.msg });
+            pendingKeys.add(key);
           }
         }
 
+        // One batched summarizer pass over the whole buffer, chronological.
+        // Wait for a batch worth folding unless the buffer alone already
+        // exceeds the character valve, so long tool outputs fold without
+        // waiting for the next batch window.
+        const pendingText = fold.pending
+          .map(({ msg }) => `[${String(msg.role).toUpperCase()}]: ${contentToText(msg.content) || JSON.stringify(msg.content)}`)
+          .join("\n")
+          .slice(0, 12_000);
+        let foldAnswered = false;
+        let newLines: string[] = [];
+        if (fold.pending.length > 0 && (fold.pending.length >= COMPACT_FOLD_BATCH_MIN || pendingText.length >= COMPACT_FOLD_BATCH_CHARS)) {
+          try {
+            const digest = await buildHistoryDigest(config, pendingText);
+            newLines = digest.lines;
+            foldAnswered = digest.cacheable;
+          } catch {
+            foldAnswered = false; // retry the same buffer on the next user request
+          }
+        }
+        if (foldAnswered) {
+          // Marked folded even when the pass found nothing to extract: those
+          // messages match no bucket keyword, and they would match none on any
+          // retry — re-asking would burn a classifier round-trip for the same
+          // silence. Only a pass the classifier could not answer keeps the
+          // buffer for the next request.
+          for (const p of fold.pending) fold.folded.add(p.key);
+          fold.pending = [];
+        }
+        fold.lines = mergeHistoryBlock(fold.lines, newLines);
+
         const compacted: any[] = [];
-        if (digestLines.length > 0) {
+        if (fold.lines.length > 0) {
           compacted.push({
             role: "system",
             type: "text",
             content: [
               {
                 type: "text",
-                text: `Earlier context in this session, compacted (the messages below were folded into these facts):\n${digestLines.join("\n")}`,
+                text: `Earlier context in this session, compacted (the messages below were folded into these facts):\n${fold.lines.join("\n")}`,
               },
             ],
           });
@@ -2710,7 +2828,8 @@ export default Plugin.define({
         event.messages = dropOrphanToolParts([...compacted, ...preservedMessages, ...recentPast]);
         console.log(
           `[System One]: History compacted to ${event.messages.length} turns ` +
-            `(${recentPast.length} recent + ${preservedMessages.length} preserved + ${digestLines.length} digest facts from ${dropped.length} messages).`
+            `(${recentPast.length} recent + ${preservedMessages.length} preserved + ${fold.lines.length} long-term facts` +
+            `${foldAnswered ? `, ${newLines.length} newly folded` : ""}; ${fold.pending.length} messages buffered for the next fold).`
         );
       }
 
