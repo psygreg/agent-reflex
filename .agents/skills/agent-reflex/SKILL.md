@@ -145,16 +145,23 @@ closed:
 bash ../../../install.sh </dev/null
 ```
 
-- Only the plugin files are refreshed (in `~/.config/opencode/plugins/reflex/`
-  or next to the config that references it); the configured options are left
-  untouched. The Claude Code plugin files under `~/.claude/plugins/agent-reflex/`,
-  the Codex plugin files under `~/.codex/plugins/agent-reflex/`, the Hermes
-  plugin files under `~/.hermes/plugins/agent-reflex/`, the Qwen Code
-  extension files under `~/.qwen/extensions/agent-reflex/`, the Antigravity
-  plugin files under `~/.gemini/config/plugins/agent-reflex/`, and the Pi
-  extension files under `~/.pi/agent/extensions/agent-reflex/`, and the MiMo Code
-  hook files under `~/.config/mimocode/hooks/` and `~/.config/mimocode/tools/`
-  are refreshed too, and their `agent-reflex.jsonc` is left untouched.
+- Only the agent-port plugin files are refreshed: the Claude Code plugin
+  files under `~/.claude/plugins/agent-reflex/`, the Codex plugin files
+  under `~/.codex/plugins/agent-reflex/`, the Hermes plugin files under
+  `~/.hermes/plugins/agent-reflex/`, the Qwen Code extension files under
+  `~/.qwen/extensions/agent-reflex/`, the Antigravity plugin files under
+  `~/.gemini/config/plugins/agent-reflex/`, the Pi extension files under
+  `~/.pi/agent/extensions/agent-reflex/`, and the MiMo Code hook files
+  under `~/.config/mimocode/hooks/` and `~/.config/mimocode/tools/` — and
+  their `agent-reflex.jsonc` is left untouched.
+- The OpenCode side is NOT copied on updates: with the standard install the
+  plugin lives in the opencode CLI's package install (`opencode plugin add
+  github:psygreg/agent-reflex`), so the CLI tracks it (unpinned package
+  plugins refresh on server startup; `opencode plugin update agent-reflex`
+  forces it). A legacy local-copy install (`~/.config/opencode/plugins/reflex/`
+  + a `"./plugins/reflex"` entry) IS migrated to the standard package, with
+  its configured options carried over and the stale copy removed. In every
+  case the configured classifier options are left untouched.
 - If it instead prints the setup menu and ends with "No input available
   (stdin closed)", there is no installation yet — follow the fresh-install
   section below.
@@ -190,13 +197,26 @@ printf '4\n\n{env:TYPESAFE_API_KEY}\n\n\n' | bash ../../../install.sh
 (Colors are automatic and turn off by themselves when output is not a
 terminal, so nothing extra is needed when running it from an agent.)
 
-The installer copies the plugin next to the OpenCode config it finds
-(`~/.config/opencode/` or `~/.opencode/`) and merges the plugin entry into
-`opencode.json(c)`, keeping comments and formatting; a `.agent-reflex.bak`
-backup is written and the merged file is validated before committing. The
-merge needs bun, node (bundled with npm) or deno; without any of them the
-script prints the entry for a manual paste — in that case, show the printed
-entry to the user instead of editing the config blindly.
+Fresh installs verify the classifier before writing anything: after the
+answers are collected the installer asks the endpoint one real System One
+question at `<baseURL>/systemone` and refuses to continue when the endpoint
+does not answer with the System One decision shape (`answers.<id>.noul`, a
+number in [0, 1]). A plain chat/completion server on the same port, an
+outdated local runtime, a model that is not a decision model, a wrong port,
+or the classic field mix-ups (the model name in the apiKey field, a bare
+port as the baseURL, an api key identical to the model id) stop the install
+with the exact fix named. When that happens, correct the answers with the
+user and re-run — do NOT bypass the check (`AGENT_REFLEX_SKIP_VERIFY=1`)
+unless the user asks for it and no other environment can reach the endpoint.
+
+The plugin installs through the OpenCode plugin CLI itself as a standard
+package (`opencode plugin add github:psygreg/agent-reflex`; the installer
+runs it and then merges the classifier options into the entry the CLI
+wrote). Older CLIs without the plugin command fall back to the legacy
+local-copy layout — that fallback needs the merge (bun, node bundled with
+npm or deno) for `opencode.json(c)`; without any of them the script prints
+the entry for a manual paste — in that case, show the printed entry to the
+user instead of editing the config blindly.
 
 Report the script's `[agent-reflex]` messages to the user, confirm the merged
 entry looks right, and remind them to restart OpenCode — again, do not run

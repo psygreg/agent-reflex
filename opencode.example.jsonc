@@ -1,8 +1,9 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    // Pick ONE entry. "package" is resolved relative to the config file that declares it.
-    //
+    // Standard install (the entry the `opencode plugin add` flow writes; the
+    // installer merges the classifier options into it). Every entry below can
+    // also carry these options when the plugin was registered manually.
     // Options:
     //   provider       llamacpp | ollama | lmstudio | typesafe | openrouter | vercel |
     //                  opencode | custom. Sets the default baseURL. Every preset
@@ -49,10 +50,26 @@
     //                  deterministically; repeats whose output varies are judged
     //                  by the classifier. "off" disables the guard.
 
-    // Classifier on a local llama.cpp server with the System One API (/systemone).
-    // Effort control is automatic: every model that supports it gets effort written
-    // in its own dialect (see "primaryBackend" note above), so no backend option is
-    // needed for any of the examples below.
+    // Standard install (register once through `opencode plugin add
+    // github:psygreg/agent-reflex`; the installer merges these options into
+    // that entry). Classifier on a local llama.cpp server with the System One
+    // API (/systemone), custom port. Effort control is automatic: every model
+    // that supports it gets effort written in its own dialect (see the
+    // "primaryBackend" note above), so no backend option is needed for the
+    // examples below.
+    {
+      "package": "github:psygreg/agent-reflex",
+      "options": {
+        "provider": "llamacpp",
+        "baseURL": "http://127.0.0.1:1123/v1",
+        "model": "liquid-d1"
+      }
+    },
+
+    // Legacy local-copy layout (plugins/reflex next to this config), same
+    // options. The installer migrates this form to the standard package on
+    // the next update run. Never register BOTH entries: the plugin would
+    // load twice.
     {
       "package": "./plugins/reflex",
       "options": {
