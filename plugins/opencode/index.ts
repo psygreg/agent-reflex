@@ -966,6 +966,7 @@ const SHELL_ACTIONS = new Set(["bash", "shell", "terminal"]);
 
 const CONFIDENCE_TOOL = "systemone_check_confidence";
 const TOOL_EXPOSURE_TOOL = "systemone_reveal_tools";
+const SKILL_TOOL = "skill";
 
 // Effort dialect a primary request may speak, decided per request from the model
 // being requested. "local": a local inference server (llama.cpp or Ollama) on a
@@ -990,6 +991,12 @@ interface SystemOneConfig {
   // results or keeps failing at the same task; "off" disables the whole feature.
   // Anything else is treated as "auto".
   loopDetection: "auto" | "off";
+  // Skill suggestions: "auto" (default) asks the classifier on a conversation's
+  // initial prompt which skills available to the agent fit the task, and nudges
+  // the model to load the relevant ones (once per conversation; follow-up
+  // prompts are not re-checked); "off" disables the whole feature. Anything
+  // else is treated as "auto".
+  skillSuggestions: "auto" | "off";
 }
 
 // Resolves an {env:NAME} placeholder to the environment value. Matches the
@@ -1011,6 +1018,7 @@ function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null
 
   const toolsOpt = (options.tools as string | undefined) ?? (options.toolExposure as string | undefined);
   const loopOpt = options.loopDetection as string | undefined;
+  const skillsOpt = (options.skillSuggestions as string | undefined) ?? (options.skills as string | undefined);
   return {
     baseURL: baseURL.replace(/\/+$/, ""),
     model,
@@ -1019,6 +1027,7 @@ function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null
     debugLog: typeof options.debugLog === "string" ? options.debugLog : undefined,
     toolExposure: toolsOpt === "auto" ? "auto" : "all",
     loopDetection: loopOpt === "off" ? "off" : LOOP_DETECTION_DEFAULT,
+    skillSuggestions: skillsOpt === "off" ? "off" : "auto",
   };
 }
 
@@ -1453,6 +1462,127 @@ function mergeHistoryBlock(oldLines: string[], newLines: string[]): string[] {
   return merged;
 }
 
+// ============ SKILL SUGGESTION (surface the skills a task should use) ============
+// Skills are the cheapest help an agent never asks for: the catalog is there,
+// the agent does not know which entries fit the current task, and the task's
+// SYSTEM prompt only notes them briefly. On the FIRST model call of the
+// conversation's INITIAL prompt this feature asks the decision model — one
+// "noul" question per available skill, riding the same batched System One
+// request as complexity, tool-group relevance and history scoring — which
+// skills fit the task the conversation opens with, and injects a short system
+// message suggesting the top-scoring ones. Follow-up prompts in the same
+// conversation never re-run the check: they steer a task already underway, and
+// re-judging the same catalog against re-framings of the same task would
+// re-spend the classifier on answers the initial verdict already settled. The
+// agent loads a suggested skill via the `skill` tool (which is always kept
+// exposed); the nudge stays visible through the tool continuations of that
+// initial request until each suggested skill is actually loaded, then goes
+// quiet on its own.
+//
+// Fail-open (no suggestions) when the catalog is unavailable, the classifier
+// does not answer, or nothing clears the threshold: a suggestion is additive,
+// so absence is never dangerous and must never cost the agent a turn.
+
+// The verdict bar for suggesting a skill. Deliberately higher than a coin-flip,
+// matching the compaction relevance floor: the nudge should name only skills a
+// working model would be glad to have it pointed at, never the whole catalog.
+const SKILL_SUGGEST_THRESHOLD = 0.65;
+
+// Bound on how many skills make one suggestion, so a directory carrying many
+// skills turns out a short targeted list instead of another wall of bullet bytes.
+const SKILL_SUGGEST_MAX = 3;
+
+// Caps inside the injected content: the per-skill question keeps the description
+// short so a batch of skills stays one small request, and the exposed bullet
+// keeps its line short so the nudge stays a nudge.
+const SKILL_SUGGEST_DESC_CHARS = 200;
+const SKILL_SUGGEST_LINE_CHARS = 160;
+
+interface SkillCandidate {
+  id: string;
+  description?: string;
+}
+
+// One suggested skill rendered for the model: the id to load and a one-line
+// "what it is for", sourced from the skill's own description.
+interface SkillSuggestion {
+  id: string;
+  line: string;
+}
+
+function clipChars(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}...` : text;
+}
+
+// The per-skill question sent in the batched decision request.
+function skillSuggestQuestion(skill: SkillCandidate): string {
+  const description = clipChars(String(skill.description ?? "").replace(/\s+/g, " ").trim(), SKILL_SUGGEST_DESC_CHARS);
+  return (
+    `Should the agent load the "${skill.id}" skill while working on this request?` +
+    (description ? ` It is: ${description}.` : "") +
+    ` Answer YES only if following its guidance would clearly help complete this specific request.`
+  );
+}
+
+function skillSuggestionLine(skill: SkillCandidate): string {
+  const description = String(skill.description ?? "").replace(/\s+/g, " ").trim();
+  return `- \`${skill.id}\`: ${clipChars(description || "(no description)", SKILL_SUGGEST_LINE_CHARS)}`;
+}
+
+// The injected nudge. Light on purpose — loading a skill is optional help, not a
+// mandate — and it names the `skill` tool path so the agent can act immediately.
+function buildSkillSuggestionBlock(items: SkillSuggestion[]): string {
+  return (
+    `[Skill suggestion]: Skills available to this agent were judged relevant to this request:\n` +
+    items.map((s) => s.line).join("\n") +
+    `\nLoad one that fits using the ${SKILL_TOOL} tool (pass its \`id\`) before doing the work it covers; its content guides the task step by step. Skip one only if you are sure it does not apply.`
+  );
+}
+
+// Reads a tool call's argument object from any wire shape the transcript uses:
+// OpenAI tool_calls (JSON-string `function.arguments`), direct `args` / `input`
+// properties, or OpenCode's tool parts carrying the input under `state`.
+function skillToolArgs(call: any): any {
+  const direct = call?.args ?? call?.input ?? call?.arguments ?? call?.state?.input ?? call?.function?.arguments;
+  if (direct && typeof direct === "object") return direct;
+  if (typeof direct === "string") {
+    try {
+      return JSON.parse(direct);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// Skill ids the model has already loaded in this transcript: scan `skill` tool
+// calls (call- and result-style content parts both carry the input) and collect
+// their `id`. Already-loaded skills are not suggested again — the nudge must not
+// nag about a skill the agent deliberately skipped or is already following.
+function loadedSkillIds(messages: any[]): Set<string> {
+  const ids = new Set<string>();
+  for (const msg of messages ?? []) {
+    const calls = Array.isArray(msg?.tool_calls)
+      ? msg.tool_calls
+      : Array.isArray(msg?.content)
+        ? msg.content.filter((p: any) => CALL_PART_TYPES.includes(String(p?.type)))
+        : [];
+    for (const call of calls) {
+      const name = String(call?.function?.name ?? call?.name ?? call?.tool ?? "");
+      if (name !== SKILL_TOOL) continue;
+      const id = pickString(skillToolArgs(call), ["id", "skillId", "skill_id"]);
+      if (id) ids.add(id);
+    }
+    for (const part of Array.isArray(msg?.content) ? msg.content : []) {
+      if (!RESULT_PART_TYPES.includes(String(part?.type))) continue;
+      if (String(part?.tool ?? "") !== SKILL_TOOL) continue;
+      const id = pickString(skillToolArgs(part?.state?.input ?? part), ["id", "skillId", "skill_id"]);
+      if (id) ids.add(id);
+    }
+  }
+  return ids;
+}
+
 // ============ TOOL EXPOSURE (give the model only the tools a task needs) ============
 // Tool schemas (description + JSON schema) are part of the model's input, so
 // dropping tools the task cannot use saves input tokens. The decision is driven
@@ -1484,7 +1614,7 @@ const TOOL_CORE = new Set([
   "task",
   "execute",
   "search",
-  "skill",
+  SKILL_TOOL,
   "question",
   "reflex_run",
   CONFIDENCE_TOOL,
@@ -2507,6 +2637,17 @@ export default Plugin.define({
     // restore tools removed by auto exposure on the next model call.
     const availableToolsBySession = new Map<string, { promptKey: string; tools: Record<string, unknown> }>();
     const exposeAllToolsBySession = new Map<string, string>();
+    // Judged skill suggestions per session, keyed to the user request they were
+    // computed from (the conversation's initial prompt, see the check-once gate
+    // below). Injected into the model input on every call of that request, minus
+    // the skills the model has already loaded.
+    const skillSuggestionsBySession = new Map<string, { promptKey: string; items: SkillSuggestion[] }>();
+    // The skill-relevance check runs once per session — on the initial prompt —
+    // and never again for that conversation's follow-up prompts. The flag holds
+    // the prompt it ran for; it is set as soon as the check actually answered, so
+    // a first turn that could not consult the classifier (catalog down, silent
+    // backend) leaves the check pending and retries on the next user prompt.
+    const skillCheckedOnceBySession = new Map<string, string>();
 
     // Consecutive failed checks per session and file. Reset when a check passes.
     const failuresByFile = new Map<string, number>();
@@ -2616,10 +2757,10 @@ export default Plugin.define({
       // messages that have never been judged reach the classifier here.
       const exposurePlan = planToolExposure(config, event, forceAllTools, userPrompt0);
       const questionsById: Record<string, string> = {};
-      const questionTargets = new Map<string, { kind: "complexity" | "toolgroup" | "history"; group?: string; key?: string }>();
+      const questionTargets = new Map<string, { kind: "complexity" | "toolgroup" | "history" | "skill"; group?: string; key?: string; skillId?: string }>();
       let decisionQuestionNumber = 0;
       const addDecisionQuestion = (
-        target: { kind: "complexity" | "toolgroup" | "history"; group?: string; key?: string },
+        target: { kind: "complexity" | "toolgroup" | "history" | "skill"; group?: string; key?: string; skillId?: string },
         instructions: string,
       ) => {
         const id = `decision_${decisionQuestionNumber++}`;
@@ -2672,6 +2813,48 @@ export default Plugin.define({
         );
       }
 
+      // ---- SKILL SUGGESTION (which available skills fit this task) ----
+      // One question per skill, riding the same batched decision request as
+      // complexity, tool groups and history. The catalog is read on the INITIAL
+      // prompt of a conversation only (a local GET; skills listed for this
+      // location), skills the model already loaded are skipped, and questions
+      // are only added while the harness exposes the `skill` tool the agent
+      // would load them through. Skills the harness auto-invokes are judged
+      // like any other: the verdict names what fits, and an auto-invoked match
+      // costs the agent nothing.
+      const skillSuggestionScores = new Map<string, number>();
+      const skillSuggestionDescriptions = new Map<string, string | undefined>();
+      const skillCheckEligible =
+        isNewUserRequest &&
+        config.skillSuggestions === "auto" &&
+        event.tools?.[SKILL_TOOL] &&
+        typeof (ctx.skill as any)?.list === "function" &&
+        !skillCheckedOnceBySession.has(event.sessionID);
+      let skillQuestionsAsked = 0;
+      let skillCatalogFailed = false;
+      if (skillCheckEligible) {
+        const skillCandidates: SkillCandidate[] = [];
+        try {
+          const directory = ctx.location?.directory;
+          const catalog = await ctx.skill.list(directory ? { location: { directory } } : undefined);
+          const loadedIds = loadedSkillIds(messages);
+          for (const skill of (catalog as any)?.data ?? []) {
+            const id = String(skill?.id ?? "").trim();
+            if (!id || loadedIds.has(id)) continue;
+            const description = typeof skill?.description === "string" ? skill.description : undefined;
+            skillCandidates.push({ id, description });
+            skillSuggestionDescriptions.set(id, description);
+          }
+        } catch (error: any) {
+          skillCatalogFailed = true;
+          console.warn(`[System One Skill]: Skill catalog unavailable, skipping suggestions (${error.message}).`);
+        }
+        for (const skill of skillCandidates) {
+          addDecisionQuestion({ kind: "skill", skillId: skill.id }, skillSuggestQuestion(skill));
+          skillQuestionsAsked++;
+        }
+      }
+
       if (Object.keys(questionsById).length > 0) {
         const state = `User request: ${userPrompt0.trim() || "(no plain-text user request)"}`;
         let scores: Record<string, number> = {};
@@ -2692,8 +2875,35 @@ export default Plugin.define({
             // uncached so the next user request re-asks it; caching nulls would
             // pin fail-open "preserve" for the rest of the session.
             if (typeof score === "number") decisionCache.historyScores.set(target.key, score);
+          } else if (target.kind === "skill" && target.skillId) {
+            // Only numeric verdicts count; a batch the classifier did not answer
+            // leaves nothing suggested (fail-open to silence, never to noise).
+            if (typeof score === "number") skillSuggestionScores.set(target.skillId, score);
           }
         }
+      }
+
+      // Turn the verdicts into the request's suggestion: only skills that clear
+      // the threshold, best first, capped. Recorded for the initial prompt of
+      // the conversation; later prompts in the same session inherit nothing.
+      const suggestedSkills: SkillSuggestion[] = [...skillSuggestionScores.entries()]
+        .filter(([, score]) => score >= SKILL_SUGGEST_THRESHOLD)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, SKILL_SUGGEST_MAX)
+        .map(([skillId]) => ({ id: skillId, line: skillSuggestionLine({ id: skillId, description: skillSuggestionDescriptions.get(skillId) }) }));
+      if (suggestedSkills.length > 0) {
+        console.log(`[System One Skill]: Suggesting ${suggestedSkills.length} skill(s): ${suggestedSkills.map((s) => s.id).join(", ")}.`);
+      }
+      // The once-per-session gate closes only when the check actually ran to an
+      // answer: a batch that consulted at least one skill and got verdicts back,
+      // or a run with no skill questions to ask. A catalog failure or a silent
+      // backend leaves the check pending — the next user prompt retries it, and
+      // the gate closes on the first turn the classifier answers.
+      if (skillCheckEligible && (skillQuestionsAsked === 0 || skillSuggestionScores.size > 0) && !skillCatalogFailed) {
+        skillCheckedOnceBySession.set(event.sessionID, promptKey);
+      }
+      if (isNewUserRequest && promptKey) {
+        skillSuggestionsBySession.set(event.sessionID, { promptKey, items: suggestedSkills });
       }
 
       const toolCandidates = exposurePlan?.candidates ?? [];
@@ -2856,6 +3066,20 @@ export default Plugin.define({
             type: "text",
             text: `This is a ${level} complexity task. Before committing to a solution, consider calling the ${CONFIDENCE_TOOL} tool with your current plan and follow its verdict.`,
           });
+        }
+      }
+
+      // ---- SUB-ROUTINE B2: SKILL SUGGESTION INJECTION ----
+      // Suggested skills ride into the model's input for every call of this user
+      // request. Skills the model has already loaded drop out of the nudge at
+      // call time (no nagging), so once each fit is loaded or ignored on its own
+      // terms the suggestion goes quiet without any bookkeeping.
+      const skillSuggestion = skillSuggestionsBySession.get(event.sessionID);
+      if (skillSuggestion && skillSuggestion.promptKey === promptKey && skillSuggestion.items.length > 0) {
+        const loadedIds = loadedSkillIds(messages);
+        const pendingSkills = skillSuggestion.items.filter((s) => !loadedIds.has(s.id));
+        if (pendingSkills.length > 0) {
+          event.system.push({ type: "text", text: buildSkillSuggestionBlock(pendingSkills) });
         }
       }
 

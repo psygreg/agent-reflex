@@ -49,6 +49,13 @@
     //                  Identical arguments with identical output are flagged
     //                  deterministically; repeats whose output varies are judged
     //                  by the classifier. "off" disables the guard.
+    //   skillSuggestions  Skill suggestions: "auto" (default) asks the classifier
+    //                  once per conversation, on its initial prompt, which skills
+    //                  available to the agent fit the task — one batched question
+    //                  per skill, riding the same System One request as the other
+    //                  decisions — and nudges the model toward the top matches.
+    //                  Follow-up prompts are not re-checked; the nudge drops a
+    //                  skill once the model loads it. "off" disables it.
 
     // Standard install (register once through `opencode plugin add
     // github:psygreg/agent-reflex`; the installer merges these options into
