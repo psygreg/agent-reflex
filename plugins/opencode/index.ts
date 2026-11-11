@@ -1001,6 +1001,13 @@ interface SystemOneConfig {
   // prompts are not re-checked); "off" disables the whole feature. Anything
   // else is treated as "auto".
   skillSuggestions: "auto" | "off";
+  // Project agent-docs nudge: "auto" (default) checks the repository root once
+  // per conversation, on its initial prompt, and when the project carries
+  // agent guidance (an AGENTS.md file or a .ai/ directory) injects a one-line
+  // system note asking the model to read it before starting the task. The
+  // note is never fed again on later prompts. "off" disables the whole
+  // feature. Anything else is treated as "auto".
+  agentDocs: "auto" | "off";
 }
 
 // Resolves an {env:NAME} placeholder to the environment value. Matches the
@@ -1023,6 +1030,7 @@ function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null
   const toolsOpt = (options.tools as string | undefined) ?? (options.toolExposure as string | undefined);
   const loopOpt = options.loopDetection as string | undefined;
   const skillsOpt = (options.skillSuggestions as string | undefined) ?? (options.skills as string | undefined);
+  const docsOpt = options.agentDocs as string | undefined;
   return {
     baseURL: baseURL.replace(/\/+$/, ""),
     model,
@@ -1032,6 +1040,7 @@ function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null
     toolExposure: toolsOpt === "auto" ? "auto" : "all",
     loopDetection: loopOpt === "off" ? "off" : LOOP_DETECTION_DEFAULT,
     skillSuggestions: skillsOpt === "off" ? "off" : "auto",
+    agentDocs: docsOpt === "off" ? "off" : "auto",
   };
 }
 
@@ -1616,6 +1625,76 @@ function loadedSkillIds(messages: any[]): Set<string> {
     }
   }
   return ids;
+}
+
+// ============ PROJECT AGENT-DOCS NUDGE (AGENTS.md / .ai) ============
+// It has become a convention for repositories to carry agent guidance at
+// their root: an AGENTS.md file (the cross-agent standard, optionally also
+// nested per subdirectory) or a .ai/ directory of structure and style notes.
+// A model that never looks at them works against the project's own rules, so
+// on the INITIAL prompt of a conversation — and only there — this feature
+// checks the project directory for the two standard locations and, when
+// guidance exists, injects a short system note asking the model to read it
+// before starting the task. The note rides every model call of that opening
+// turn and is never fed again afterwards: follow-up prompts steer a task
+// already underway, and repeating the same pointer on each of them would
+// only spend tokens on guidance the model was already told to apply. The
+// check itself is a deterministic filesystem stat, not a classifier
+// decision: it costs nothing beyond the first model call of a session, and
+// a repository without guidance gets no note at all.
+
+interface AgentDocsFound {
+  agentsMd: boolean;
+  aiDir: boolean;
+}
+
+// Checks the project root for agent guidance: an AGENTS.md file (lowercase
+// agents.md counts too, for case-sensitive filesystems) and a non-empty .ai/
+// directory. Only existence is checked — the note points the model at the
+// files, it does not inline them; their size and content stay the project's
+// own choice, read on demand through the agent's file tools.
+async function detectAgentDocs(directory: string | undefined): Promise<AgentDocsFound> {
+  const found: AgentDocsFound = { agentsMd: false, aiDir: false };
+  if (!directory) return found;
+  try {
+    const { stat, readdir } = await import("node:fs/promises");
+    for (const name of ["AGENTS.md", "agents.md"]) {
+      try {
+        if ((await stat(`${directory}/${name}`)).isFile()) {
+          found.agentsMd = true;
+          break;
+        }
+      } catch {
+        // not there (or unreadable): the next candidate may still be
+      }
+    }
+    try {
+      if ((await readdir(`${directory}/.ai`)).length > 0) found.aiDir = true;
+    } catch {
+      // missing, or .ai is a file rather than a directory: no guidance there
+    }
+  } catch {
+    // filesystem unavailable: fail to no guidance, never to a broken request
+  }
+  return found;
+}
+
+// The injected note, naming only what was actually found. It asks the model
+// to read the guidance itself rather than inlining any of it, and mentions
+// the per-subdirectory convention so the model also checks for an AGENTS.md
+// in the directories it works in.
+function buildAgentDocsNote(found: AgentDocsFound): string {
+  const targets: string[] = [];
+  if (found.agentsMd) targets.push("`AGENTS.md`");
+  if (found.aiDir) targets.push("the `.ai/` directory");
+  if (targets.length === 0) return "";
+  const pronoun = targets.length === 1 ? "it" : "them";
+  return (
+    `[Project guidance]: This repository provides agent guidance in ${targets.join(" and ")}. ` +
+    `Read ${pronoun} now, before starting the task, and follow the structure, conventions and rules described there for the rest of this conversation. ` +
+    `Subdirectories may carry their own AGENTS.md covering the areas they contain: check for one when you start working in a new directory. ` +
+    `This note is shown only on this initial prompt and is not repeated later.`
+  );
 }
 
 // ============ TOOL EXPOSURE (give the model only the tools a task needs) ============
@@ -2712,6 +2791,13 @@ export default Plugin.define({
     // a first turn that could not consult the classifier (catalog down, silent
     // backend) leaves the check pending and retries on the next user prompt.
     const skillCheckedOnceBySession = new Map<string, string>();
+    // One-shot project agent-docs note per session, keyed to the user request
+    // it was created from (the conversation's initial prompt). `text` is empty
+    // when the repository carries no agent guidance, so the remaining calls of
+    // that turn skip both the filesystem check and the injection. The entry is
+    // dropped as soon as the conversation leaves its opening prompt, so the
+    // note can never return on a later prompt.
+    const agentDocsBySession = new Map<string, { promptKey: string; text: string }>();
 
     // Consecutive failed checks per session and file. Reset when a check passes.
     const failuresByFile = new Map<string, number>();
@@ -3167,6 +3253,42 @@ export default Plugin.define({
         const pendingSkills = skillSuggestion.items.filter((s) => !loadedIds.has(s.id));
         if (pendingSkills.length > 0) {
           event.system.push({ type: "text", text: buildSkillSuggestionBlock(pendingSkills) });
+        }
+      }
+
+      // ---- SUB-ROUTINE B3: PROJECT AGENT-DOCS NUDGE (AGENTS.md / .ai) ----
+      // The opening turn's model calls carry the note (its content cannot
+      // change between continuations of the same prompt); the entry is dropped
+      // the moment the conversation leaves that prompt, so later prompts never
+      // see it again. Creation happens on the first model call of a session
+      // whose transcript carries no assistant output yet — a subagent session
+      // starts mid-task with its own prompt, so the note is only written for
+      // an agent that runs primary conversations; when the agent's mode cannot
+      // be read, the note stays silent rather than nudge the wrong session.
+      const agentDocsState = agentDocsBySession.get(event.sessionID);
+      if (agentDocsState) {
+        const userCount = messages.filter((m) => m?.role === "user").length;
+        if (agentDocsState.promptKey !== promptKey || userCount > 1) {
+          agentDocsBySession.delete(event.sessionID);
+        } else if (agentDocsState.text) {
+          event.system.push({ type: "text", text: agentDocsState.text });
+        }
+      } else if (
+        config.agentDocs !== "off" &&
+        promptKey &&
+        !messages.some((m) => m?.role === "assistant" || m?.role === "tool")
+      ) {
+        let primaryAgent = false;
+        try {
+          const info = await ctx.agent.get({ agentID: event.agent });
+          primaryAgent = info?.data?.mode !== "subagent";
+        } catch {
+          primaryAgent = false;
+        }
+        if (primaryAgent) {
+          const text = buildAgentDocsNote(await detectAgentDocs(ctx.location?.directory));
+          agentDocsBySession.set(event.sessionID, { promptKey, text });
+          if (text) event.system.push({ type: "text", text });
         }
       }
 

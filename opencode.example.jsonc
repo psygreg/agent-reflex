@@ -56,6 +56,13 @@
     //                  decisions — and nudges the model toward the top matches.
     //                  Follow-up prompts are not re-checked; the nudge drops a
     //                  skill once the model loads it. "off" disables it.
+    //   agentDocs      Project guidance nudge: "auto" (default) checks the
+    //                  repository root once per conversation, on its initial
+    //                  prompt, and when the project carries agent guidance
+    //                  (an AGENTS.md file or a .ai/ directory) injects a
+    //                  one-line note asking the model to read it before
+    //                  starting the task. The note is not repeated on later
+    //                  prompts. "off" disables it.
 
     // Standard install (register once through `opencode plugin add
     // github:psygreg/agent-reflex`; the installer merges these options into

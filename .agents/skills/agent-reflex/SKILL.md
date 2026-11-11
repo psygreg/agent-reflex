@@ -101,6 +101,11 @@ capability below is driven by this classifier.
 - **Syntax checks**: after `edit`/`write` the file is checked with language
   parsers (plus a classifier bug check on medium/high), with one retry and
   then an ask-the-user stop.
+- **Project agent-docs nudge**: on a conversation's initial prompt the plugin
+  checks the repository root for agent guidance (`AGENTS.md` or a `.ai/`
+  directory) and, when one exists, injects a one-line note telling the model
+  to read it before starting the task — once per conversation, never re-fed
+  on later prompts (OpenCode only).
 
 Which features actually reach the agent — and with what caveat — is per agent:
 see the support table below.
