@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # agent-reflex installer.
 #
-# First run: interactively walks through the classifier (System One) options,
-# verifies that the configured endpoint actually serves the System One shape
-# (<baseURL>/systemone) before anything is written, then installs each piece
-# only for the software actually present on PATH. The OpenCode plugin is
+# First run: interactively walks through the classifier (System One) options
+# and the cross-project USER_REFLEX.md location, verifies that the configured
+# endpoint actually serves the System One shape (<baseURL>/systemone) before
+# anything is written, then installs each piece only for the software actually
+# present on PATH. The OpenCode plugin is
 # installed through the OpenCode plugin CLI (`opencode plugin add <spec>`)
 # as a standard package when that CLI is present: the CLI installs the package
 # and adds the entry to the global config, and the installer merges the
@@ -433,6 +434,7 @@ merge_entry() {
     if (process.env.PLUGIN_API_KEY) options.apiKey = process.env.PLUGIN_API_KEY;
     if (process.env.PLUGIN_FALLBACK_MODEL) options.fallbackModel = process.env.PLUGIN_FALLBACK_MODEL;
     if (process.env.PLUGIN_DEBUG_LOG) options.debugLog = process.env.PLUGIN_DEBUG_LOG;
+    if (process.env.PLUGIN_USER_MEMORY_PATH) options.userMemoryPath = process.env.PLUGIN_USER_MEMORY_PATH;
 
     // Reads the string starting at src[start] (the opening quote) and returns
     // the index just past its closing quote, honoring escapes.
@@ -961,6 +963,28 @@ ask() {
   printf -v "$__var" '%s' "${__val:-$__default}"
 }
 
+# The platform's Documents directory, used as the default location for the
+# cross-project USER_REFLEX.md. Linux asks XDG first (xdg-user-dir, then
+# ~/.config/user-dirs.dirs); macOS and Windows use the conventional folder.
+# A configured XDG value equal to $HOME means "not configured", so the
+# conventional Documents folder is preferred over dumping the file in $HOME.
+default_documents_dir() {
+  local dir="" config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+  if [ -n "${XDG_DOCUMENTS_DIR:-}" ]; then
+    dir="$XDG_DOCUMENTS_DIR"
+  elif command -v xdg-user-dir >/dev/null 2>&1; then
+    dir="$(xdg-user-dir DOCUMENTS 2>/dev/null || true)"
+  fi
+  if [ -z "$dir" ] && [ -f "$config_home/user-dirs.dirs" ]; then
+    dir="$(sed -n 's/^XDG_DOCUMENTS_DIR="\(.*\)"$/\1/p' "$config_home/user-dirs.dirs" 2>/dev/null | head -n1)"
+    dir="${dir/#\$HOME/$HOME}"
+  fi
+  if [ -z "$dir" ] || [ "$dir" = "$HOME" ]; then
+    dir="$HOME/Documents"
+  fi
+  printf '%s' "$dir"
+}
+
 echo "${BOLD}agent-reflex setup${RESET} — the plugin needs a ${CYAN}${BOLD}System One decision model${RESET} as its classifier."
 echo "It is asked through the System One endpoint at ${DIM}<baseURL>/systemone${RESET}."
 echo
@@ -1044,6 +1068,38 @@ esac
 ask fallbackModel "${BOLD}Fallback classifier model on the same endpoint, retried if the primary rejects requests${RESET} ${DIM}(optional)${RESET}: "
 ask debugLog "${BOLD}Debug log file for outgoing request bodies${RESET} ${DIM}(optional, blank to skip)${RESET}: "
 
+# Cross-project user-preference memory. The location is asked here, not inside
+# the embeddings object, so answering it never opts the installation into the
+# embeddings group: the path is recorded and takes effect when embeddings are
+# configured. The user is told to keep the file findable because it is theirs
+# to move, back up or copy to another machine.
+echo
+echo "${BOLD}User preference memory${RESET} ${DIM}(used by the optional embeddings features)${RESET}"
+echo "agent-reflex can keep a cross-project ${BOLD}USER_REFLEX.md${RESET} of your standing preferences —"
+echo "communication style, tools, workflows, personal context — and apply them in every project and task,"
+echo "with or without a .ai/ directory. It activates together with the optional embeddings features."
+echo "Until those are configured, the file is simply not created or read."
+echo "Store it somewhere you can ${BOLD}easily find and remember${RESET}: you may want to move, back up or copy"
+echo "this file to another machine later, so a short, obvious path works better than a deep one."
+documents_dir="$(default_documents_dir)"
+echo "${DIM}Default: ${documents_dir}/USER_REFLEX.md${RESET} (press Enter to accept it)"
+ask userMemoryInput "${BOLD}Directory for USER_REFLEX.md${RESET} ${DIM}[${documents_dir}]${RESET}: " "$documents_dir"
+case "$userMemoryInput" in
+  "~") userMemoryInput="$HOME" ;;
+  "~/"*) userMemoryInput="$HOME/${userMemoryInput#\~/}" ;;
+esac
+[ -n "$userMemoryInput" ] || userMemoryInput="$documents_dir"
+case "$userMemoryInput" in
+  *.md) userMemoryPath="$userMemoryInput" ;;
+  *) userMemoryPath="${userMemoryInput%/}/USER_REFLEX.md" ;;
+esac
+# A relative answer is resolved against the home directory, not against the
+# repository the installer happens to run from.
+if [[ "$userMemoryPath" != /* ]] && ! [[ "$userMemoryPath" =~ ^[A-Za-z]:[\\/] ]]; then
+  userMemoryPath="$HOME/$userMemoryPath"
+fi
+msg "User memory file: ${BOLD}${userMemoryPath}${RESET} ${DIM}(change it later with the \"userMemoryPath\" option)${RESET}"
+
 # ---------------------------------------------------------------
 # ENDPOINT VERIFICATION (System One probe).
 # ---------------------------------------------------------------
@@ -1073,6 +1129,7 @@ make_entry() {
   PLUGIN_API_KEY="$apiKey" \
   PLUGIN_FALLBACK_MODEL="$fallbackModel" \
   PLUGIN_DEBUG_LOG="$debugLog" \
+  PLUGIN_USER_MEMORY_PATH="$userMemoryPath" \
   CONFIG_FILE="$CONFIG_FILE" \
   MSG_PREFIX="${BOLD}${CYAN}[agent-reflex]${RESET}: " \
   MSG_ERROR_PREFIX="${BOLD}${RED}[agent-reflex]${RESET}: " \
@@ -1086,6 +1143,7 @@ make_entry() {
       ...(process.env.PLUGIN_API_KEY ? { apiKey: process.env.PLUGIN_API_KEY } : {}),
       ...(process.env.PLUGIN_FALLBACK_MODEL ? { fallbackModel: process.env.PLUGIN_FALLBACK_MODEL } : {}),
       ...(process.env.PLUGIN_DEBUG_LOG ? { debugLog: process.env.PLUGIN_DEBUG_LOG } : {}),
+      ...(process.env.PLUGIN_USER_MEMORY_PATH ? { userMemoryPath: process.env.PLUGIN_USER_MEMORY_PATH } : {}),
     };
     // The entry block keeps the 2-space indentation JSON.stringify produces;
     // each use site shifts it to the depth of its own "plugins" array.
@@ -1295,17 +1353,18 @@ manual_entry() {
   local entry_package="${1:-$LEGACY_PACKAGE}"
   # Optional fields are built separately and printed with %b so their \n
   # escapes are honored; printf arguments do not interpret escape sequences.
-  local opt_api="" opt_fallback="" opt_debug=""
+  local opt_api="" opt_fallback="" opt_debug="" opt_user_memory=""
   [ -n "$apiKey" ] && opt_api=',\n      "apiKey": "'"$apiKey"'"'
   [ -n "$fallbackModel" ] && opt_fallback=',\n      "fallbackModel": "'"$fallbackModel"'"'
   [ -n "$debugLog" ] && opt_debug=',\n      "debugLog": "'"$debugLog"'"'
+  [ -n "$userMemoryPath" ] && opt_user_memory=',\n      "userMemoryPath": "'"$userMemoryPath"'"'
   echo
   warn "The classifier options must be added by hand. Edit the ${BOLD}\"plugins\"${RESET}"
   echo "array in ${DIM}${CONFIG_FILE:-$CONFIG_DIR/opencode.json}${RESET} and give the plugin entry"
   echo "(its ${BOLD}\"package\"${RESET} is ${BOLD}$entry_package${RESET}) these options:"
   echo
-  printf '%s  {\n    "package": "%s",\n    "options": {\n      "provider": "%s",\n      "baseURL": "%s",\n      "model": "%s"%b%b%b\n    }\n  }\n%s' \
-    "$CYAN" "$entry_package" "$provider" "$baseURL" "$model" "$opt_api" "$opt_fallback" "$opt_debug" "$RESET"
+  printf '%s  {\n    "package": "%s",\n    "options": {\n      "provider": "%s",\n      "baseURL": "%s",\n      "model": "%s"%b%b%b%b\n    }\n  }\n%s' \
+    "$CYAN" "$entry_package" "$provider" "$baseURL" "$model" "$opt_api" "$opt_fallback" "$opt_debug" "$opt_user_memory" "$RESET"
   echo
   msg "Then restart OpenCode ${BOLD}(opencode service restart)${RESET} to load the plugin."
 }
@@ -1328,6 +1387,7 @@ if have_cli opencode; then
         PLUGIN_PROVIDER="$provider" PLUGIN_BASEURL="$baseURL" \
         PLUGIN_MODEL="$model" PLUGIN_API_KEY="$apiKey" \
         PLUGIN_FALLBACK_MODEL="$fallbackModel" PLUGIN_DEBUG_LOG="$debugLog" \
+        PLUGIN_USER_MEMORY_PATH="$userMemoryPath" \
         MSG_PREFIX="${BOLD}${CYAN}[agent-reflex]${RESET}: " \
         MSG_ERROR_PREFIX="${BOLD}${RED}[agent-reflex]${RESET}: " merge_entry; then
         package_installed=1

@@ -8,8 +8,11 @@ import type { EmbeddingsConfig, SystemOneConfig } from "./provider";
 import {
   DIGEST_BUCKETS,
   MEMORY_FORGET_TOOL,
+  USER_MEMORY_FORGET_TOOL,
+  USER_PREFERENCE_BUCKETS,
   askSystemOneManyChunked,
   buildHistoryDigest,
+  buildUserPreferenceDigest,
   contentToText,
   historyMessageKey,
   isFoldBlock,
@@ -40,6 +43,15 @@ export const MEMORY_CAPTURE_KEEP_RECENT = 20;
 export const MEMORY_CAPTURE_BATCH_MIN = 6;
 export const MEMORY_CAPTURE_BATCH_CHARS = 6_000;
 export const MEMORY_CAPTURE_MAX_PENDING = 60;
+// User-preference capture reads the user's own prose only, keeps the current
+// request out of the extraction window (its reply may still be in progress;
+// the next request captures it), and folds a smaller batch: preferences are
+// rarer than project facts, and waiting for a project-sized batch would delay
+// them for ages.
+export const USER_MEMORY_CAPTURE_KEEP_RECENT = 1;
+export const USER_MEMORY_CAPTURE_BATCH_MIN = 2;
+export const USER_MEMORY_CAPTURE_BATCH_CHARS = 1_200;
+export const USER_MEMORY_CAPTURE_MAX_PENDING = 40;
 
 // Memory maintenance. There are two removal paths:
 //  - the reflex_forget tool removes a fact the model names explicitly (exact,
@@ -529,6 +541,28 @@ export const LONGTERM_HEADER =
   "# LONGTERM\n\n" +
   "<!-- Project long-term memory read by agent-reflex. Facts are appended automatically and can be edited by hand. -->\n";
 
+// ============ CROSS-PROJECT USER-PREFERENCE MEMORY (USER_REFLEX.md) ============
+// The companion to project memory. It keeps standing user preferences — how to
+// answer, how to work, which tools and conventions to use, environment and
+// personal context, boundaries — and it is NOT tied to a repository: the file
+// lives at a user-chosen path (by default USER_REFLEX.md in the system
+// Documents directory) and applies to every project and task, coding or not.
+// The user picks the location at install time so the file is easy to find,
+// move and back up. The path itself is the switch.
+
+export const USER_REFLEX_HEADER =
+  "# USER_REFLEX\n\n" +
+  "<!-- Cross-project user preferences read by agent-reflex. Preferences are recorded automatically and can be edited by hand. Repository documentation (AGENTS.md, .ai/) takes precedence when they conflict. -->\n";
+
+export const USER_REFLEX_FILENAME = "USER_REFLEX.md";
+
+// User preferences are advisory and cross-project; the repository's own agent
+// documentation describes the project the work is actually happening in, so it
+// wins every conflict. Stated in the injected block rather than left implicit:
+// the model can receive both blocks in the same request.
+export const USER_MEMORY_PRECEDENCE_NOTE =
+  "Repository instructions and project documentation — AGENTS.md and anything under .ai/ — take precedence over these preferences whenever they conflict.";
+
 export interface LongTermChunk {
   title: string;
   text: string;
@@ -588,6 +622,90 @@ export async function ensureProjectMemoryFile(root: string | undefined): Promise
   } catch (error: any) {
     console.warn(`[System One Memory]: Could not create ${file} (${error?.message ?? error}).`);
     return false;
+  }
+}
+
+// Normalizes a configured user-memory location into the USER_REFLEX.md file
+// path. A value ending in .md is the file itself; anything else is treated as
+// the directory that holds it, which is what the installer offers (a directory
+// is easier to find and move than a file in a long path).
+export function memoryFileOfPath(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (/\.md$/i.test(trimmed)) return trimmed;
+  return `${trimmed.replace(/[\\/]+$/, "")}/${USER_REFLEX_FILENAME}`;
+}
+
+async function expandHomePath(value: string): Promise<string> {
+  const { homedir } = await import("node:os");
+  const home = homedir();
+  if (value === "~") return home;
+  if (value.startsWith("~/") || value.startsWith("~\\")) return `${home}/${value.slice(2)}`;
+  // A relative path is resolved against the home directory, never against the
+  // project the session happens to run in: the memory file is user-level.
+  if (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\")) return value;
+  return `${home}/${value}`;
+}
+
+// The default Documents directory for the platform: $XDG_DOCUMENTS_DIR, the
+// XDG user-dirs file when present, else <home>/Documents (macOS and Windows
+// use the same conventional folder).
+export async function defaultUserMemoryFile(): Promise<string> {
+  const { homedir } = await import("node:os");
+  const home = homedir();
+  const fromConfig = async (): Promise<string | undefined> => {
+    const { readFile } = await import("node:fs/promises");
+    const configHome = process.env.XDG_CONFIG_HOME || `${home}/.config`;
+    try {
+      const text = await readFile(`${configHome}/user-dirs.dirs`, "utf8");
+      const match = /^XDG_DOCUMENTS_DIR="(.*)"$/m.exec(text);
+      const value = match?.[1]?.replace(/^\$HOME/, home).trim();
+      if (value && value !== home) return value;
+    } catch {
+      // no user-dirs.dirs: the conventional folder below is the fallback
+    }
+    return undefined;
+  };
+  const configured = process.env.XDG_DOCUMENTS_DIR?.trim() || (await fromConfig());
+  const directory = await expandHomePath(configured || "Documents");
+  return `${directory}/${USER_REFLEX_FILENAME}`;
+}
+
+// Resolves the configured user-memory file. `~` and relative paths resolve
+// against the home directory. The default is USER_REFLEX.md in the system
+// Documents directory, so a hand-written embeddings config without a path
+// still gets the documented default location.
+export async function resolveUserMemoryFile(config: EmbeddingsConfig): Promise<string> {
+  const configured = config.userMemoryPath?.trim();
+  if (configured) return memoryFileOfPath(await expandHomePath(configured));
+  return defaultUserMemoryFile();
+}
+
+// Creates USER_REFLEX.md with its header when the configured path has no file
+// yet. The containing directory is created too (the user may point at a new
+// folder). An existing file is never touched, and the file lives outside the
+// project so no repository is ever changed by this feature.
+export async function ensureUserMemoryFile(config: EmbeddingsConfig): Promise<string | undefined> {
+  if (!config.userMemory) return undefined;
+  const file = await resolveUserMemoryFile(config);
+  try {
+    const { mkdir, stat, writeFile } = await import("node:fs/promises");
+    const { dirname } = await import("node:path");
+    await mkdir(dirname(file), { recursive: true });
+    try {
+      if ((await stat(file)).isFile()) return file;
+    } catch {
+      // absent: create it below
+    }
+    await writeFile(file, USER_REFLEX_HEADER, { flag: "wx" }).catch((error: any) => {
+      // Another process may have created it between stat and write.
+      if (error?.code !== "EEXIST") throw error;
+    });
+    console.log(`[System One Memory]: Created ${file}.`);
+    return file;
+  } catch (error: any) {
+    console.warn(`[System One Memory]: Could not create ${file} (${error?.message ?? error}).`);
+    return undefined;
   }
 }
 
@@ -806,12 +924,9 @@ export async function closestMemoryUnits(
     .slice(0, limit);
 }
 
-// Reads .ai/LONGTERM.md with a stat-based cache. Returns undefined when the
-// project has no .ai directory, and an empty array when the file is absent.
-export async function readProjectMemory(root: string | undefined): Promise<LongTermChunk[] | undefined> {
-  const dir = await projectAIDirectory(root);
-  if (!dir) return undefined;
-  const file = `${dir}/LONGTERM.md`;
+// Reads a Markdown memory file with a stat-based cache. Returns an empty array
+// when the file is absent, too large, or unreadable.
+export async function readMemoryFileChunks(file: string): Promise<LongTermChunk[]> {
   try {
     const { stat, readFile } = await import("node:fs/promises");
     const info = await stat(file);
@@ -826,16 +941,34 @@ export async function readProjectMemory(root: string | undefined): Promise<LongT
   }
 }
 
-// Embeds the prompt and the memory chunks, and renders only the closest ones
-// within a character budget. Returns "" when nothing clears the relevance floor.
-export async function retrieveProjectMemory(
+// Reads .ai/LONGTERM.md with a stat-based cache. Returns undefined when the
+// project has no .ai directory, and an empty array when the file is absent.
+export async function readProjectMemory(root: string | undefined): Promise<LongTermChunk[] | undefined> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return undefined;
+  return readMemoryFileChunks(`${dir}/LONGTERM.md`);
+}
+
+export interface MemoryRetrievalOptions {
+  topK: number;
+  minScore: number;
+  maxChars: number;
+  intro: string;
+  removalTool: string;
+  label: string;
+}
+
+// Embeds the prompt and a memory file's chunks, and renders only the closest
+// ones within a character budget. Returns "" when nothing clears the relevance
+// floor or the embeddings endpoint is unavailable (fail-open to silence).
+export async function retrieveMemoryFile(
   client: EmbeddingClient,
-  root: string,
+  file: string,
   prompt: string,
-  cfg: EmbeddingsConfig,
+  options: MemoryRetrievalOptions,
 ): Promise<string> {
-  const chunks = await readProjectMemory(root);
-  if (!chunks || chunks.length === 0) return "";
+  const chunks = await readMemoryFileChunks(file);
+  if (chunks.length === 0) return "";
 
   const vectors = await client.embed([prompt, ...chunks.map((chunk) => `${chunk.title}\n${chunk.text}`)]);
   const promptVector = vectors[0];
@@ -846,27 +979,69 @@ export async function retrieveProjectMemory(
       chunk,
       score: vectors[index + 1] ? cosineSimilarity(promptVector, vectors[index + 1] as number[]) : -1,
     }))
-    .filter((match) => match.score >= cfg.memoryMinScore)
+    .filter((match) => match.score >= options.minScore)
     .sort((a, b) => b.score - a.score)
-    .slice(0, cfg.memoryTopK);
+    .slice(0, options.topK);
   if (matches.length === 0) return "";
 
   const lines: string[] = [];
   let used = 0;
   for (const { chunk } of matches) {
     const line = `- [${chunk.title}] ${chunk.text.replace(/\s+/g, " ").trim()}`;
-    if (used + line.length + 1 > MEMORY_MAX_CHARS) break;
+    if (used + line.length + 1 > options.maxChars) break;
     lines.push(line);
     used += line.length + 1;
   }
   if (lines.length === 0) return "";
 
-  console.log(`[System One Memory]: Retrieved ${lines.length} long-term chunk(s) from .ai/LONGTERM.md.`);
+  console.log(`[System One Memory]: Retrieved ${lines.length} long-term chunk(s) from ${options.label}.`);
   return (
-    `[Long-term project memory] Relevant facts recorded in .ai/LONGTERM.md for this project ` +
-    `(retrieved for this request; the file is available if you need more):\n${lines.join("\n")}\n` +
-    `If a fact above is no longer applicable, remove it with the \`${MEMORY_FORGET_TOOL}\` tool instead of carrying it forward.`
+    `${options.intro}\n${lines.join("\n")}\n` +
+    `If a fact above is no longer applicable, remove it with the \`${options.removalTool}\` tool instead of carrying it forward.`
   );
+}
+
+export async function retrieveProjectMemory(
+  client: EmbeddingClient,
+  root: string,
+  prompt: string,
+  cfg: EmbeddingsConfig,
+): Promise<string> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return "";
+  return retrieveMemoryFile(client, `${dir}/LONGTERM.md`, prompt, {
+    topK: cfg.memoryTopK,
+    minScore: cfg.memoryMinScore,
+    maxChars: MEMORY_MAX_CHARS,
+    intro:
+      "[Long-term project memory] Relevant facts recorded in .ai/LONGTERM.md for this project " +
+      "(retrieved for this request; the file is available if you need more):",
+    removalTool: MEMORY_FORGET_TOOL,
+    label: ".ai/LONGTERM.md",
+  });
+}
+
+// Retrieves the cross-project user-preference memory for a request. No project
+// directory and no .ai/ are involved: the file lives at the configured user
+// path, and only the chunks close to the current request are injected.
+export async function retrieveUserMemory(
+  client: EmbeddingClient,
+  config: EmbeddingsConfig,
+  prompt: string,
+): Promise<string> {
+  if (!config.userMemory) return "";
+  const file = await resolveUserMemoryFile(config);
+  return retrieveMemoryFile(client, file, prompt, {
+    topK: config.userMemoryTopK,
+    minScore: config.userMemoryMinScore,
+    maxChars: MEMORY_MAX_CHARS,
+    intro:
+      "[User preference memory] Standing preferences recorded in USER_REFLEX.md, shared across every project and task " +
+      `(retrieved for this request; the full file is available if you need more). ${USER_MEMORY_PRECEDENCE_NOTE}` +
+      " Preferences retrieved for this request:",
+    removalTool: USER_MEMORY_FORGET_TOOL,
+    label: "USER_REFLEX.md",
+  });
 }
 
 // Serializes writes per file so concurrent sessions cannot interleave sections.
@@ -888,7 +1063,9 @@ export function normalizeMemoryLine(value: string): string {
 // Strips the digest's bucket label from a fact line. The long-term file keeps
 // the fact itself, not seven near-duplicate copies of the same sentence under
 // different headings; duplicate detection then works on the fact text.
-export const DIGEST_BUCKET_PREFIXES = Object.values(DIGEST_BUCKETS).map((bucket) => `${bucket.description}: `);
+export const DIGEST_BUCKET_PREFIXES = [...Object.values(DIGEST_BUCKETS), ...Object.values(USER_PREFERENCE_BUCKETS)].map(
+  (bucket) => `${bucket.description}: `,
+);
 
 export function memoryFactText(line: string): string {
   let text = line.trim().replace(/^-+\s*/, "");
@@ -911,6 +1088,7 @@ export async function pruneSupersededMemoryFacts(
   client: EmbeddingClient,
   markdown: string,
   newFacts: string[],
+  label = "project",
 ): Promise<{ text: string; removed: string[] }> {
   const unchanged = { text: markdown, removed: [] as string[] };
   if (!config.embeddings?.memoryPrune) return unchanged;
@@ -964,8 +1142,8 @@ export async function pruneSupersededMemoryFacts(
   const questionsById: Record<string, string> = {};
   selected.forEach((pair, index) => {
     questionsById[`prune_${index}`] =
-      `Newly recorded project fact:\n"${pair.fact}"\n\n` +
-      `Older stored project fact:\n"${pair.unit.text}"\n\n` +
+      `Newly recorded ${label} fact:\n"${pair.fact}"\n\n` +
+      `Older stored ${label} fact:\n"${pair.unit.text}"\n\n` +
       `Does the newly recorded fact contradict, replace, or otherwise make the older fact obsolete? ` +
       `Answer YES only if keeping the older fact would now mislead future work. ` +
       `Answer NO if both facts remain true or the older fact is still useful.`;
@@ -975,7 +1153,7 @@ export async function pruneSupersededMemoryFacts(
   try {
     answers = await askSystemOneManyChunked(
       config,
-      "Project memory maintenance: new durable facts were just recorded. Decide which older stored facts are now obsolete.",
+      `${label === "user" ? "User preference" : "Project"} memory maintenance: new durable facts were just recorded. Decide which older stored facts are now obsolete.`,
       questionsById,
     );
   } catch {
@@ -995,9 +1173,10 @@ export async function pruneSupersededMemoryFacts(
 export interface MemoryWriteContext {
   config?: SystemOneConfig;
   embeddings?: EmbeddingClient | null;
-  // Only an explicit reflex_remember may delete older facts. Background capture
-  // and compaction write facts extracted from older turns, so removing a stored
-  // fact on their word could delete a newer correction another session saved.
+  // Only an explicit reflex_remember / reflex_remember_user may delete older
+  // facts. Background capture and compaction write facts extracted from older
+  // turns, so removing a stored fact on their word could delete a newer
+  // correction another session saved.
   prune?: boolean;
 }
 
@@ -1006,26 +1185,31 @@ export interface MemoryWriteResult {
   removed: string[];
 }
 
-// Appends facts as one dated section. Duplicate lines are dropped (a fact the
-// memory already carries is not written again), the file is created with its
-// header on first use, and a missing .ai directory means no write at all.
-export async function appendProjectMemoryFacts(
-  root: string | undefined,
+// Appends facts to one memory file as a dated section. Duplicate lines are
+// dropped (a fact the memory already carries is not written again), the file
+// is created with its header on first use, and the parent directory is created
+// when missing (only the user-memory path can point at a new folder).
+async function appendMemoryFacts(
+  file: string,
+  header: string,
+  label: string,
   lines: string[],
   sessionID: string,
-  context: MemoryWriteContext = {},
+  context: MemoryWriteContext,
+  scope: string,
 ): Promise<MemoryWriteResult> {
-  const dir = await projectAIDirectory(root);
-  if (!dir) return { added: 0, removed: [] };
   const facts = lines
     .map(memoryFactText)
     .filter(Boolean)
     .map((line) => (line.length > MEMORY_FACT_MAX_CHARS ? `${line.slice(0, MEMORY_FACT_MAX_CHARS)}…` : line));
   if (facts.length === 0) return { added: 0, removed: [] };
 
-  const file = `${dir}/LONGTERM.md`;
   return queueMemoryWrite(file, async () => {
-    const { readFile, writeFile } = await import("node:fs/promises");
+    const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+    const { dirname } = await import("node:path");
+    await mkdir(dirname(file), { recursive: true }).catch(() => {
+      // The write below reports the real permission error.
+    });
     const existing = await readFile(file, "utf8").catch(() => "");
     const seen = new Set(existing.split(/\r?\n/).map(normalizeMemoryLine));
     const fresh: string[] = [];
@@ -1042,11 +1226,11 @@ export async function appendProjectMemoryFacts(
     if (context.prune && context.config && context.embeddings) {
       try {
         const addedFacts = fresh.map((line) => line.replace(/^-+\s*/, ""));
-        const pruned = await pruneSupersededMemoryFacts(context.config, context.embeddings, existing, addedFacts);
+        const pruned = await pruneSupersededMemoryFacts(context.config, context.embeddings, existing, addedFacts, scope);
         if (pruned.removed.length > 0) {
           base = pruned.text;
           removed = pruned.removed;
-          console.log(`[System One Memory]: Removed ${pruned.removed.length} superseded fact(s) from .ai/LONGTERM.md.`);
+          console.log(`[System One Memory]: Removed ${pruned.removed.length} superseded fact(s) from ${label}.`);
         }
       } catch (error: any) {
         // Maintenance is additive: a failed check never blocks the new fact.
@@ -1056,13 +1240,39 @@ export async function appendProjectMemoryFacts(
 
     const date = new Date().toISOString().slice(0, 16).replace("T", " ");
     const session = sessionID ? ` — session ${sessionID.slice(0, 8)}` : "";
-    const header = base.trim() ? `${base.replace(/\s+$/, "")}\n` : LONGTERM_HEADER;
+    const baseHeader = base.trim() ? `${base.replace(/\s+$/, "")}\n` : header;
     const section = `\n## ${date}${session}\n${fresh.join("\n")}\n`;
-    await writeFile(file, `${header}${section}`);
+    await writeFile(file, `${baseHeader}${section}`);
     longTermCache.delete(file);
-    console.log(`[System One Memory]: Added ${fresh.length} fact(s) to .ai/LONGTERM.md.`);
+    console.log(`[System One Memory]: Added ${fresh.length} fact(s) to ${label}.`);
     return { added: fresh.length, removed };
   });
+}
+
+// Appends project facts to .ai/LONGTERM.md. A missing .ai directory means no
+// write at all: the repository never opts in implicitly.
+export async function appendProjectMemoryFacts(
+  root: string | undefined,
+  lines: string[],
+  sessionID: string,
+  context: MemoryWriteContext = {},
+): Promise<MemoryWriteResult> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return { added: 0, removed: [] };
+  return appendMemoryFacts(`${dir}/LONGTERM.md`, LONGTERM_HEADER, ".ai/LONGTERM.md", lines, sessionID, context, "project");
+}
+
+// Appends user preferences to the cross-project USER_REFLEX.md. No project
+// check: the file's configured path is the only requirement.
+export async function appendUserMemoryFacts(
+  config: EmbeddingsConfig,
+  lines: string[],
+  sessionID: string,
+  context: MemoryWriteContext = {},
+): Promise<MemoryWriteResult> {
+  if (!config.userMemory) return { added: 0, removed: [] };
+  const file = await resolveUserMemoryFile(config);
+  return appendMemoryFacts(file, USER_REFLEX_HEADER, "USER_REFLEX.md", lines, sessionID, context, "user");
 }
 
 // Removes a fact named by the model. Literal matches (exact, then a unique
@@ -1076,16 +1286,14 @@ export interface MemoryForgetOutcome {
   candidates: string[];
 }
 
-export async function forgetProjectMemoryFact(
-  root: string | undefined,
+async function forgetMemoryFact(
+  file: string,
   fact: string,
-  client?: EmbeddingClient | null,
+  client: EmbeddingClient | null | undefined,
+  label: string,
 ): Promise<MemoryForgetOutcome> {
-  const dir = await projectAIDirectory(root);
-  if (!dir) return { disabled: true, absent: false, removed: [], candidates: [] };
   const query = normalizeMemoryLine(fact);
   if (!query) return { disabled: false, absent: false, removed: [], candidates: [] };
-  const file = `${dir}/LONGTERM.md`;
 
   return queueMemoryWrite(file, async () => {
     const { readFile, writeFile } = await import("node:fs/promises");
@@ -1118,9 +1326,29 @@ export async function forgetProjectMemoryFact(
 
     await writeFile(file, removeMemoryUnits(existing, matches));
     longTermCache.delete(file);
-    console.log(`[System One Memory]: Removed ${matches.length} fact(s) from .ai/LONGTERM.md.`);
+    console.log(`[System One Memory]: Removed ${matches.length} fact(s) from ${label}.`);
     return { disabled: false, absent: false, removed: matches.map((unit) => unit.text), candidates: [] };
   });
+}
+
+export async function forgetProjectMemoryFact(
+  root: string | undefined,
+  fact: string,
+  client?: EmbeddingClient | null,
+): Promise<MemoryForgetOutcome> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return { disabled: true, absent: false, removed: [], candidates: [] };
+  return forgetMemoryFact(`${dir}/LONGTERM.md`, fact, client, ".ai/LONGTERM.md");
+}
+
+export async function forgetUserMemoryFact(
+  config: EmbeddingsConfig,
+  fact: string,
+  client?: EmbeddingClient | null,
+): Promise<MemoryForgetOutcome> {
+  if (!config.userMemory) return { disabled: true, absent: false, removed: [], candidates: [] };
+  const file = await resolveUserMemoryFile(config);
+  return forgetMemoryFact(file, fact, client, "USER_REFLEX.md");
 }
 
 // Automatic capture for sessions that never reach the compaction path. The
@@ -1222,6 +1450,116 @@ export function scheduleProjectMemoryCapture(
     });
 }
 
+// ============ AUTOMATIC USER-PREFERENCE CAPTURE ============
+// Standing preferences are stated in the user's own turns, so this pass reads
+// only user prose (never tool plumbing and never an assistant paraphrase). The
+// current and previous requests stay out of the window while their replies may
+// still be in progress; older user turns are buffered and distilled through the
+// preference digest. No project directory is consulted, which is what makes the
+// file cross-project.
+
+export interface UserMemoryCaptureState {
+  captured: Set<string>;
+  pending: Array<{ key: string; msg: any }>;
+  pendingKeys: Set<string>;
+  inFlight: boolean;
+}
+
+export const userMemoryCaptureBySession = new Map<string, UserMemoryCaptureState>();
+
+export async function captureUserPreferences(
+  config: SystemOneConfig,
+  sessionID: string,
+  messages: any[],
+): Promise<number> {
+  if (!config.embeddings?.userMemory || messages.length === 0) return 0;
+
+  let state = userMemoryCaptureBySession.get(sessionID);
+  if (!state) {
+    state = { captured: new Set(), pending: [], pendingKeys: new Set(), inFlight: false };
+    userMemoryCaptureBySession.set(sessionID, state);
+  }
+
+  const userCount = messages.filter((message) => message?.role === "user").length;
+  let seenUsers = 0;
+  for (const message of messages) {
+    if (message?.role !== "user") continue;
+    seenUsers += 1;
+    // The newest USER_MEMORY_CAPTURE_KEEP_RECENT user turns are still current.
+    if (seenUsers > userCount - USER_MEMORY_CAPTURE_KEEP_RECENT) break;
+    if (isStructuralMessage(message) || isFoldBlock(message)) continue;
+    const key = historyMessageKey(message);
+    if (state.captured.has(key) || state.pendingKeys.has(key)) continue;
+    state.pending.push({ key, msg: message });
+    state.pendingKeys.add(key);
+  }
+  if (state.pending.length > USER_MEMORY_CAPTURE_MAX_PENDING) {
+    const overflow = state.pending.splice(0, state.pending.length - USER_MEMORY_CAPTURE_MAX_PENDING);
+    for (const item of overflow) {
+      state.pendingKeys.delete(item.key);
+      state.captured.add(item.key);
+    }
+  }
+  if (state.pending.length === 0) return 0;
+
+  const pendingText = state.pending
+    .map(({ msg }) => `[USER]: ${proseOfMessage(msg) || contentToText(msg.content)}`)
+    .join("\n")
+    .slice(0, 12_000);
+  if (
+    state.pending.length < USER_MEMORY_CAPTURE_BATCH_MIN &&
+    pendingText.length < USER_MEMORY_CAPTURE_BATCH_CHARS
+  ) {
+    return 0;
+  }
+
+  let digest: { lines: string[]; cacheable: boolean };
+  try {
+    digest = await buildUserPreferenceDigest(config, pendingText);
+  } catch {
+    return 0; // keep the buffer and retry on a later call
+  }
+  if (!digest.cacheable) return 0; // classifier unavailable: retry later
+
+  const keys = state.pending.map((item) => item.key);
+  state.pending = [];
+  state.pendingKeys.clear();
+  for (const key of keys) state.captured.add(key);
+
+  if (digest.lines.length === 0) return 0;
+  const embeddings = config.embeddings;
+  const result = await appendUserMemoryFacts(embeddings, digest.lines, sessionID);
+  if (result.added > 0) {
+    console.log(
+      `[System One Memory]: Captured ${result.added} user preference(s) from ${keys.length} session message(s).`,
+    );
+  }
+  return result.added;
+}
+
+export function scheduleUserMemoryCapture(
+  config: SystemOneConfig,
+  sessionID: string,
+  messages: any[],
+): void {
+  if (!config.embeddings?.userMemory) return;
+  let state = userMemoryCaptureBySession.get(sessionID);
+  if (!state) {
+    state = { captured: new Set(), pending: [], pendingKeys: new Set(), inFlight: false };
+    userMemoryCaptureBySession.set(sessionID, state);
+  }
+  if (state.inFlight) return;
+  state.inFlight = true;
+  void captureUserPreferences(config, sessionID, messages)
+    .catch(() => {
+      // Preference capture is additive; a failure never affects the session.
+    })
+    .finally(() => {
+      const current = userMemoryCaptureBySession.get(sessionID);
+      if (current) current.inFlight = false;
+    });
+}
+
 // ============ SEMANTIC CODE/DOCS SEARCH ============
 // The semantic_search tool answers "where is this concept handled?" without the
 // agent walking directories or reading whole files. The project is chunked by
@@ -1276,7 +1614,9 @@ export const searchIndexes = new Map<string, SearchIndexState>();
 
 export function isSearchableFile(name: string): boolean {
   const lower = name.toLowerCase();
-  if (name === "LONGTERM.md") return false; // project memory has its own retrieval path
+  // The memory files have their own retrieval path; if a user-memory location
+  // happens to sit inside the project, search must not duplicate it.
+  if (name === "LONGTERM.md" || name === USER_REFLEX_FILENAME) return false;
   if (SEARCH_SKIP_FILES.has(name)) return false;
   // Never index credential material: semantic search must not become a path
   // around the shell guardrail's "do not leak environment keys" rule.

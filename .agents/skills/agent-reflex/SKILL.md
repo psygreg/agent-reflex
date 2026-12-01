@@ -110,6 +110,19 @@ no other provider reads the account credential.
   or by listing the closest matches when the wording differs). Each new prompt
   retrieves only the closest chunks. Without `.ai/` the feature does nothing
   and creates nothing.
+- **Cross-project user-preference memory** (optional, with embeddings): a
+  `USER_REFLEX.md` at a user-chosen location — the system Documents directory
+  by default — records standing preferences (communication style, workflow,
+  tools and conventions, environment, personal context, boundaries) and is
+  always active, with or without a `.ai/` directory and even outside a
+  repository. A background pass reads the user's own turns and distills them
+  into preference facts; `reflex_remember_user` saves one explicitly and
+  `reflex_forget_user` removes outdated ones (listing the closest matches when
+  the wording differs). Only the closest chunks are injected per request.
+  Repository instructions and project documentation (`AGENTS.md`, anything
+  under `.ai/`) always take precedence over these preferences when they
+  conflict. The file is plain Markdown the user can edit, move, back up or copy
+  to another machine; update `userMemoryPath` if it is moved.
 - **Semantic search** (optional, with embeddings): the `semantic_search` tool
   returns the closest code/docs chunks with file paths and line ranges, avoiding
   repeated grep/list/read round-trips. It indexes text files incrementally and
@@ -149,17 +162,20 @@ model's own dialect, tool exposure can remove schemas from the request, and
 
 ## Optional embeddings configuration
 
-The installer does not ask about embeddings. Add an `embeddings` object to the
-plugin's existing options to enable the four semantic features (the entry is
-preserved by updates):
+The installer asks only where the cross-project `USER_REFLEX.md` should live
+(a top-level `userMemoryPath` option); it does not ask for the embeddings
+endpoint itself. Add an `embeddings` object to the plugin's existing options to
+enable the semantic features (the entry is preserved by updates):
 
 ```jsonc
+"userMemoryPath": "~/Documents/USER_REFLEX.md",
 "embeddings": {
   "baseURL": "http://127.0.0.1:1118/v1",
   "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
   "toolRetrieval": true,
   "memory": true,
   "memoryPrune": true,
+  "userMemory": true,
   "search": true,
   "cache": false
 }
@@ -168,10 +184,15 @@ preserved by updates):
 `baseURL` defaults to `http://127.0.0.1:1118/v1`; `model` may be omitted to
 auto-discover the first model at `<baseURL>/models`. `cache` is opt-in;
 `memoryPrune` defaults to `true` and removes only facts that an explicit
-`reflex_remember` supersedes. The endpoint must be OpenAI-compatible
-(`POST <baseURL>/embeddings` with `{ model, input }`). All semantic features
-fail open when it is unavailable. Repositories with a `.ai/` directory get
-`.ai/LONGTERM.md` created automatically; no other project files are written.
+`reflex_remember` (or `reflex_remember_user`) supersedes. `userMemoryPath` is
+normally set at the options level by the installer; a directory gets
+`/USER_REFLEX.md` appended and a path ending in `.md` is used as the file. It
+defaults to `USER_REFLEX.md` in the system Documents directory. The endpoint
+must be OpenAI-compatible (`POST <baseURL>/embeddings` with
+`{ model, input }`). All semantic features fail open when it is unavailable.
+Repositories with a `.ai/` directory get `.ai/LONGTERM.md` created
+automatically; the user-preference file is created at its configured location,
+outside the project, and no other project files are written.
 
 ## Updating an existing installation
 
@@ -219,17 +240,24 @@ line each. The exact order:
    through the OpenCode integration; an explicit key still overrides it.
 5. Fallback classifier model on the same endpoint, optional.
 6. Debug log file path, optional.
+7. Folder for the cross-project `USER_REFLEX.md` (the system Documents
+   directory by default). Tell the user to choose somewhere they can easily
+   find and remember, because they may move, back up or copy the file later.
+   An empty answer takes the default; a path ending in `.md` is used as the
+   file, any other path is treated as the folder. The answer is stored as the
+   top-level `userMemoryPath` option and takes effect once embeddings are
+   configured.
 
 Example — Jev through the TypeSafe API with the key from the environment:
 
 ```sh
-printf '4\n\n{env:TYPESAFE_API_KEY}\n\n\n' | bash ../../../install.sh
+printf '4\n\n{env:TYPESAFE_API_KEY}\n\n\n\n' | bash ../../../install.sh
 ```
 
 Example — Jev through OpenCode Go with the signed-in account:
 
 ```sh
-printf '8\n\n\n\n\n' | bash ../../../install.sh
+printf '8\n\n\n\n\n\n' | bash ../../../install.sh
 ```
 
 (Colors are automatic and turn off by themselves when output is not a

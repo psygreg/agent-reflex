@@ -34,6 +34,8 @@ import {
   SKILL_SUGGEST_THRESHOLD,
   SKILL_TOOL,
   TOOL_EXPOSURE_TOOL,
+  USER_MEMORY_FORGET_TOOL,
+  USER_MEMORY_TOOL,
   applyToolExposure,
   askSystemOne,
   askSystemOneChoice,
@@ -90,14 +92,19 @@ import {
   SEARCH_DEFAULT_TOP_K,
   SEARCH_MAX_TOP_K,
   appendProjectMemoryFacts,
+  appendUserMemoryFacts,
   applySemanticToolExposure,
   cosineSimilarity,
   createEmbeddingClient,
   ensureProjectMemoryFile,
+  ensureUserMemoryFile,
   forgetProjectMemoryFact,
+  forgetUserMemoryFact,
   projectAIDirectory,
   retrieveProjectMemory,
+  retrieveUserMemory,
   scheduleProjectMemoryCapture,
+  scheduleUserMemoryCapture,
   selectToolsSemantically,
   semanticSearchProject,
   wrapLanguageModelWithSemanticCache,
@@ -246,6 +253,7 @@ export default Plugin.define({
       const features = [
         config.embeddings.toolRetrieval ? "tool retrieval" : null,
         config.embeddings.memory ? "project memory" : null,
+        config.embeddings.userMemory ? "user memory" : null,
         config.embeddings.search ? "semantic search" : null,
         config.embeddings.cache ? "answer cache" : null,
       ].filter(Boolean);
@@ -256,6 +264,12 @@ export default Plugin.define({
       // LONGTERM.md before the first prompt, even before any fact exists.
       if (config.embeddings.memory) {
         await ensureProjectMemoryFile(ctx.location?.directory);
+      }
+      // The cross-project user-preference file is outside every project, so
+      // its configured location is created once at startup, independently of
+      // whether (or where) a repository is open.
+      if (config.embeddings.userMemory) {
+        await ensureUserMemoryFile(config.embeddings);
       }
     }
 
@@ -373,6 +387,9 @@ export default Plugin.define({
       if (isNewUserRequest && config.embeddings?.memory) {
         await ensureProjectMemoryFile(projectDirectory);
       }
+      if (isNewUserRequest && config.embeddings?.userMemory) {
+        await ensureUserMemoryFile(config.embeddings);
+      }
       const compactionWillRun = isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES;
       if (!compactionWillRun && config.embeddings?.memory) {
         scheduleProjectMemoryCapture(
@@ -382,6 +399,14 @@ export default Plugin.define({
           messages,
           historyFoldBySession.get(event.sessionID)?.folded,
         );
+      }
+      // User preferences are independent of compaction and of the project:
+      // the pass reads only the user's own turns and writes to the fixed
+      // cross-project file. It runs even on a request that compacts, before the
+      // history is shortened, so an old turn's preference is not lost. It never
+      // deletes facts on its own.
+      if (config.embeddings?.userMemory) {
+        scheduleUserMemoryCapture(config, event.sessionID, messages);
       }
 
       // ---- LOOP GUARD (stuck-loop detection) ----
@@ -577,6 +602,16 @@ export default Plugin.define({
         semanticQuery.trim()
           ? retrieveProjectMemory(embeddings, memoryRoot, semanticQuery, config.embeddings).catch(() => "")
           : null;
+      // User-preference retrieval has no project gate: it asks the configured
+      // cross-project file for the chunks closest to the current request.
+      const userMemoryPromise =
+        isNewUserRequest &&
+        embeddings &&
+        config.embeddings?.userMemory &&
+        !decisionCache.userMemoryResolved &&
+        semanticQuery.trim()
+          ? retrieveUserMemory(embeddings, config.embeddings, semanticQuery).catch(() => "")
+          : null;
 
       if (Object.keys(questionsById).length > 0) {
         const state = `User request: ${userPrompt0.trim() || "(no plain-text user request)"}`;
@@ -620,6 +655,11 @@ export default Plugin.define({
       if (memoryPromise) {
         decisionCache.memoryResolved = true;
         decisionCache.memoryBlock = memoryBlock;
+      }
+      const userMemoryBlock = userMemoryPromise ? await userMemoryPromise : decisionCache.userMemoryBlock;
+      if (userMemoryPromise) {
+        decisionCache.userMemoryResolved = true;
+        decisionCache.userMemoryBlock = userMemoryBlock;
       }
 
       // Turn the verdicts into the request's suggestion: only skills that clear
@@ -858,6 +898,14 @@ export default Plugin.define({
       // block is silent when nothing is relevant, so it stays additive help.
       if (memoryBlock) {
         event.system.push({ type: "text", text: memoryBlock });
+      }
+
+      // ---- SUB-ROUTINE B2c: CROSS-PROJECT USER-PREFERENCE MEMORY (USER_REFLEX.md) ----
+      // The user-preference counterpart of project memory. It is available in
+      // every session — with or without a repository or a .ai/ directory —
+      // because its file lives at the configured user path.
+      if (userMemoryBlock) {
+        event.system.push({ type: "text", text: userMemoryBlock });
       }
 
       // ---- SUB-ROUTINE B3: PROJECT ORIENTATION NUDGE (AGENTS.md / .ai / semantic search) ----
@@ -1269,6 +1317,108 @@ export default Plugin.define({
       });
     }
 
+    // ==========================================
+    // TOOLS: CROSS-PROJECT USER-PREFERENCE MEMORY (USER_REFLEX.md)
+    // ==========================================
+    // The user-preference counterparts of reflex_remember / reflex_forget.
+    // They target the configured USER_REFLEX.md, which — unlike .ai/LONGTERM.md
+    // — is not tied to a repository and applies to every project and task, so
+    // the model can save a standing preference stated outside a .ai/ project
+    // and remove one that no longer holds.
+    const userMemoryConfig = config.embeddings;
+    if (userMemoryConfig?.userMemory) {
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: USER_MEMORY_TOOL,
+          description:
+            "Save a durable user preference to USER_REFLEX.md, the cross-project user memory. Use it for standing preferences the user states: how to communicate (language, tone, length, formatting), how to work (planning, testing, reviews, asking first), tools and conventions they favor, environment details, stable personal context, and boundaries to respect. Do not store project-specific facts (use reflex_remember), transient task state, or anything already obvious. Project-specific rules belong in the repository's agent documentation (AGENTS.md or .ai/), which takes precedence over this file whenever they conflict. A preference saved here supersedes contradicting stored ones when memory pruning is enabled. This file applies to every project and task, with or without a .ai/ directory.",
+          input: {
+            type: "object",
+            properties: {
+              preference: {
+                type: "string",
+                description: "The standing user preference, as one self-contained sentence.",
+              },
+            },
+            required: ["preference"],
+            additionalProperties: false,
+          },
+          execute: async (input: any, context: any) => {
+            const preference = String(input?.preference ?? "").trim();
+            if (!preference) return { content: `[${USER_MEMORY_TOOL}] No preference provided.` };
+            let result: MemoryWriteResult;
+            try {
+              result = await appendUserMemoryFacts(userMemoryConfig, [preference], String(context?.sessionID ?? ""), {
+                config,
+                embeddings,
+                prune: true,
+              });
+            } catch (error: any) {
+              return { content: `[${USER_MEMORY_TOOL}] Could not write USER_REFLEX.md: ${error?.message ?? error}` };
+            }
+            if (result.added === 0) {
+              return { content: `[${USER_MEMORY_TOOL}] Not saved: the preference is already present in USER_REFLEX.md.` };
+            }
+            const pruned = result.removed.length > 0
+              ? ` Removed ${result.removed.length} superseded preference(s): ${result.removed.map((line) => clipChars(line, 160)).join("; ")}.`
+              : "";
+            return { content: `[${USER_MEMORY_TOOL}] Saved to USER_REFLEX.md; future requests in any project can retrieve it.${pruned}` };
+          },
+        });
+      });
+
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: USER_MEMORY_FORGET_TOOL,
+          description:
+            "Remove a stored user preference from USER_REFLEX.md when it is no longer applicable: a changed preference, an outdated tool choice, a boundary the user lifted, or a fact superseded by a new statement. Pass the stored preference text, or a distinctive phrase from it. If no exact preference matches, the tool lists the closest stored ones so you can retry with the exact text. Use reflex_remember_user to save the corrected preference. This file applies to every project and task.",
+          input: {
+            type: "object",
+            properties: {
+              preference: {
+                type: "string",
+                description: "The stored user preference to remove, or a distinctive phrase from it.",
+              },
+            },
+            required: ["preference"],
+            additionalProperties: false,
+          },
+          execute: async (input: any) => {
+            const preference = String(input?.preference ?? "").trim();
+            if (!preference) return { content: `[${USER_MEMORY_FORGET_TOOL}] No preference provided.` };
+            let result: MemoryForgetOutcome;
+            try {
+              result = await forgetUserMemoryFact(userMemoryConfig, preference, embeddings);
+            } catch (error: any) {
+              return { content: `[${USER_MEMORY_FORGET_TOOL}] Could not update USER_REFLEX.md: ${error?.message ?? error}` };
+            }
+            if (result.disabled) {
+              return { content: `[${USER_MEMORY_FORGET_TOOL}] Not removed: user memory is disabled.` };
+            }
+            if (result.absent) {
+              return { content: `[${USER_MEMORY_FORGET_TOOL}] No stored preferences were found in USER_REFLEX.md.` };
+            }
+            if (result.removed.length > 0) {
+              return {
+                content:
+                  `[${USER_MEMORY_FORGET_TOOL}] Removed ${result.removed.length} preference(s) from USER_REFLEX.md:\n` +
+                  result.removed.map((line) => `- ${line}`).join("\n"),
+              };
+            }
+            if (result.candidates.length > 0) {
+              return {
+                content:
+                  `[${USER_MEMORY_FORGET_TOOL}] No exact match for "${preference}". Closest stored preferences:\n` +
+                  result.candidates.map((line) => `- ${line}`).join("\n") +
+                  `\nCall the tool again with the exact text of the preference to remove.`,
+              };
+            }
+            return { content: `[${USER_MEMORY_FORGET_TOOL}] No stored preference matched "${preference}".` };
+          },
+        });
+      });
+    }
+
 
     // ==========================================
     // reflex_run: DECISION-MODEL TOOL DISPATCH (OPTIONAL FALLBACK)
@@ -1314,7 +1464,7 @@ export default Plugin.define({
           // Pool-driven: read the REAL registered tool pool and dispatch from it —
           // no hardcoded tool catalog or guessed arg shapes. Meta-tools (reflex_run
           // itself and the Code Mode infrastructure) are not dispatch targets.
-          const META = new Set(["reflex_run", TOOL_EXPOSURE_TOOL, SEMANTIC_SEARCH_TOOL, MEMORY_TOOL, MEMORY_FORGET_TOOL, "execute", "search", "skill", "question", "subagent"]);
+          const META = new Set(["reflex_run", TOOL_EXPOSURE_TOOL, SEMANTIC_SEARCH_TOOL, MEMORY_TOOL, MEMORY_FORGET_TOOL, USER_MEMORY_TOOL, USER_MEMORY_FORGET_TOOL, "execute", "search", "skill", "question", "subagent"]);
           let registered: any[] = [];
           try {
             registered = [...(await ctx.tool.list())];

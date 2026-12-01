@@ -89,6 +89,50 @@ export const DIGEST_BUCKETS: Record<string, DigestBucket> = {
   environment: { description: "Environment or configuration details — versions, paths, ports, env vars, dependencies", keywords: ["version", "config", "environment", "port", "env", "dependency", "install", "path", "node", "python", "docker"] },
   pending: { description: "Open questions, TODOs, or next steps agreed but not yet completed", keywords: ["todo", "next", "later", "pending", "open question", "remaining", "still need", "follow up", "unresolved"] },
 };
+
+// User-preference buckets for the cross-project USER_REFLEX.md memory. The
+// project digest deliberately stays about the repository; this one looks for
+// the user's standing preferences, which survive the project and the task:
+// how they want to be answered, how they want work carried out, the tools and
+// conventions they favor, their environment, stable personal context, and the
+// boundaries they do not want crossed. The same `choice` selection primitive
+// applies: candidate sentences become options and the classifier picks the
+// most representative one (or none), so only the specific preference is kept.
+// Keywords are chosen to be DISTINCTIVE per bucket. Generic preference verbs
+// ("prefer", "always", "never", "use") are deliberately absent: they appear in
+// almost every user turn, so keeping them would make every bucket claim every
+// sentence and the classifier would pick the same statement for several
+// categories. The digest also drops a sentence chosen by more than one bucket.
+export const USER_PREFERENCE_BUCKETS: Record<string, DigestBucket> = {
+  communication: {
+    description: "How the user wants answers communicated (language, tone, length, formatting, level of explanation)",
+    keywords: ["respond", "reply", "answer", "explain", "explanation", "concise", "brief", "detailed", "verbose", "tone", "language", "format", "markdown", "bullet", "short", "direct", "honest", "summarize", "summary"],
+  },
+  workflow: {
+    description: "How the user wants work carried out (planning, testing, reviewing, committing, asking before acting)",
+    keywords: ["workflow", "process", "plan", "review", "commit", "push", "confirm", "ask first", "before acting", "iterate", "verify", "approval", "autonomously", "step by step", "test suite", "run the tests", "tests first"],
+  },
+  tools: {
+    description: "Tools, libraries, commands or applications the user favors or wants avoided",
+    keywords: ["tool", "library", "framework", "package", "npm", "bun", "pnpm", "yarn", "pip", "uv", "cargo", "docker", "podman", "editor", "vim", "neovim", "vscode", "cli", "command", "instead of", "avoid"],
+  },
+  codeStyle: {
+    description: "Code style or engineering conventions the user wants followed (naming, structure, comments, typing, patterns)",
+    keywords: ["style", "naming", "convention", "comment", "typescript", "javascript", "python", "rust", "golang", "explicit", "import", "lint", "semantic", "architecture", "function", "class", "variable", "documentation", "docstring"],
+  },
+  environment: {
+    description: "The user's platform, environment or setup preferences (OS, shell, editor, device, paths, versions)",
+    keywords: ["environment", "system", "linux", "windows", "macos", "shell", "bash", "zsh", "fish", "terminal", "container", "version", "device", "distro", "arch", "nix", "fedora", "ubuntu", "debian", "desktop"],
+  },
+  personal: {
+    description: "Stable personal context or preferences unrelated to coding (language, name, accessibility, interests, constraints)",
+    keywords: ["i am", "i'm", "my name", "call me", "like", "love", "dislike", "hate", "timezone", "accessibility", "remember", "personal", "family", "schedule", "pronoun"],
+  },
+  boundaries: {
+    description: "Things the user does not want done or wants handled with care (avoid, privacy, cost, destructive actions)",
+    keywords: ["do not", "don't", "never", "avoid", "without", "must not", "forbidden", "careful", "privacy", "private", "secret", "credential", "cost", "expensive", "delete", "destructive", "stop"],
+  },
+};
 // Permission actions that carry a shell command.
 export const SHELL_ACTIONS = new Set(["bash", "shell", "terminal"]);
 
@@ -97,6 +141,8 @@ export const TOOL_EXPOSURE_TOOL = "systemone_reveal_tools";
 export const SEMANTIC_SEARCH_TOOL = "semantic_search";
 export const MEMORY_TOOL = "reflex_remember";
 export const MEMORY_FORGET_TOOL = "reflex_forget";
+export const USER_MEMORY_TOOL = "reflex_remember_user";
+export const USER_MEMORY_FORGET_TOOL = "reflex_forget_user";
 export const SKILL_TOOL = "skill";
 export function contentToText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -465,18 +511,23 @@ export async function askSystemOneChoiceMany(
 // skipped. Returns the digest lines, or an empty array when the classifier
 // gives nothing usable (the caller then keeps the batch unfolded and nothing is
 // lost outright).
-export async function buildHistoryDigest(config: SystemOneConfig, tailText: string): Promise<{ lines: string[]; cacheable: boolean }> {
+async function buildStructuredDigest(
+  config: SystemOneConfig,
+  tailText: string,
+  buckets: Record<string, DigestBucket>,
+  options: { questionPrefix: string; minSentenceChars: number; reject?: (sentence: string) => boolean },
+): Promise<{ lines: string[]; cacheable: boolean }> {
   // Split the tail into candidate sentences and score each against every bucket's
   // theme keywords. A sentence becomes a candidate for a bucket when it shares that
   // bucket's keywords.
   const sentences = tailText
     .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.replace(/^\[[A-Z]+\]:\s*/, "").trim())
-    .filter((s) => s.length > 20 && s.length < 400);
+    .filter((s) => s.length > options.minSentenceChars && s.length < 400 && !options.reject?.(s));
 
   const questionsById: Record<string, { instructions: string; criteria: Record<string, string> }> = {};
   const bucketSentences: Record<string, string[]> = {};
-  for (const [key, bucket] of Object.entries(DIGEST_BUCKETS)) {
+  for (const [key, bucket] of Object.entries(buckets)) {
     const matches = sentences
       .filter((s) => {
         const low = s.toLowerCase();
@@ -491,8 +542,9 @@ export async function buildHistoryDigest(config: SystemOneConfig, tailText: stri
     });
     criteria["none"] = "None of these capture it.";
     bucketSentences[key] = matches;
+    const description = bucket.description.charAt(0).toLowerCase() + bucket.description.slice(1);
     questionsById[key] = {
-      instructions: `From this earlier conversation, which statement best captures ${bucket.description}? Pick the single most representative one, or "none".`,
+      instructions: `${options.questionPrefix} ${description}? Pick the single most representative one, or "none".`,
       criteria,
     };
   }
@@ -500,15 +552,51 @@ export async function buildHistoryDigest(config: SystemOneConfig, tailText: stri
 
   const answers = await askSystemOneChoiceMany(config, tailText, questionsById);
 
+  // A sentence can satisfy more than one bucket's keywords. Keeping the first
+  // chosen occurrence avoids writing the same fact under several headings, and
+  // duplicate detection in the memory file then works on the fact itself.
   const lines: string[] = [];
-  for (const [key, bucket] of Object.entries(DIGEST_BUCKETS)) {
+  const chosenSentences = new Set<string>();
+  for (const [key, bucket] of Object.entries(buckets)) {
     const pick = answers[key]?.choice;
     if (!pick || pick === "none") continue;
     const idx = Number(pick.replace(/^v/, ""));
     const chosen = bucketSentences[key]?.[idx];
-    if (chosen) lines.push(`- ${bucket.description}: ${chosen}`);
+    if (!chosen) continue;
+    const sentenceKey = chosen.toLowerCase();
+    if (chosenSentences.has(sentenceKey)) continue;
+    chosenSentences.add(sentenceKey);
+    lines.push(`- ${bucket.description}: ${chosen}`);
   }
   return { lines, cacheable: Object.keys(answers).length > 0 };
+}
+
+export async function buildHistoryDigest(config: SystemOneConfig, tailText: string): Promise<{ lines: string[]; cacheable: boolean }> {
+  return buildStructuredDigest(config, tailText, DIGEST_BUCKETS, {
+    questionPrefix: "From this earlier conversation, which statement best captures",
+    minSentenceChars: 20,
+  });
+}
+
+// Credential-shaped text never becomes a preference candidate. The memory file
+// is cross-project and long-lived, so a secret pasted into one conversation
+// must not be carried into every future one; the user can still write such a
+// fact by hand if it is genuinely a preference.
+export const MEMORY_SECRET_CANDIDATE_RE =
+  /(?:api[_-]?key|secret|password|passwd|access[_-]?token|client[_-]?secret|credential)\s*[:=]\s*\S{8,}|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|\b(?:sk|pk|ghp|gho|ghu|ghs|github_pat|xox[baprs]|AKIA)[-_]?[A-Za-z0-9_-]{12,}/i;
+
+// Builds the cross-project preference digest for USER_REFLEX.md. The tail is
+// the user's own prose (never tool plumbing), the buckets are preference
+// categories, and the classifier picks the most representative statement per
+// category. Shorter sentences are considered than the project digest allows:
+// a preference is often terse ("Use bun", "No emojis").
+export async function buildUserPreferenceDigest(config: SystemOneConfig, tailText: string): Promise<{ lines: string[]; cacheable: boolean }> {
+  return buildStructuredDigest(config, tailText, USER_PREFERENCE_BUCKETS, {
+    questionPrefix:
+      "From what the user said, which statement best captures a standing preference worth remembering across projects and tasks,",
+    minSentenceChars: 8,
+    reject: (sentence) => MEMORY_SECRET_CANDIDATE_RE.test(sentence),
+  });
 }
 
 // Incremental long-term fold state per session (see COMPACT_FOLD_BATCH_MIN).
@@ -708,6 +796,8 @@ export const TOOL_CORE = new Set([
   SEMANTIC_SEARCH_TOOL,
   MEMORY_TOOL,
   MEMORY_FORGET_TOOL,
+  USER_MEMORY_TOOL,
+  USER_MEMORY_FORGET_TOOL,
 ]);
 
 // Tool exposure judges PURPOSE GROUPS, not individual tools: one decision
@@ -1446,6 +1536,10 @@ export interface RequestDecisionCache {
   // relevant). Resolved once on the first model call, then reused.
   memoryResolved: boolean;
   memoryBlock: string;
+  // Retrieved cross-project USER_REFLEX.md block for this user request. Unlike
+  // project memory it does not depend on the project or its .ai/ directory.
+  userMemoryResolved: boolean;
+  userMemoryBlock: string;
 }
 
 export function createRequestDecisionCache(promptKey: string): RequestDecisionCache {
@@ -1464,6 +1558,8 @@ export function createRequestDecisionCache(promptKey: string): RequestDecisionCa
     historyScores: new Map(),
     memoryResolved: false,
     memoryBlock: "",
+    userMemoryResolved: false,
+    userMemoryBlock: "",
   };
 }
 

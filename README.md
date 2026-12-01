@@ -30,6 +30,7 @@ automatically, so existing configurations are unaffected.
 - **Confidence level tool**: automatically suggested for *medium* and *high* complexity tasks, allows the LLM to check the confidence of its current line of thinking before finalizing a response and correct itself along the way if needed
 - **Tool exposure**: with `tools: "auto"` (enabled automatically when embeddings + tool retrieval are configured and `tools` is left unset), each prompt is given only the tools the task can use, so the request carries fewer tool schemas and saves input tokens. With an embeddings model configured, each tool is represented by its name and description, the prompt is embedded, and only the top-k closest long-tail tools are kept — the classifier's tool-group questions are skipped entirely (`toolRetrieval` option). Without embeddings, the classifier decides which tool *groups* the task actually needs (tools are judged by purpose — web, shell, edit, read, agents, other — one question per group, not per tool) and a kept group keeps its whole family. An explicit `"tools": "all"` keeps every schema. In OpenCode, request complexity, tool-group relevance, and history relevance are batched and reused across tool continuations, and history verdicts persist across requests (each old prose message is judged by the classifier at most once per session; tool outputs and reasoning blocks are never judged), while folded history is summarized incrementally into a long-term block, keeping long-session compaction latency low; simultaneous safety/edit checks are batched too. Sequential safety and edit checks remain per action because their inputs arrive only then. The always-keep set is the common core (read/search/edit/shell/task, plus the `execute`/`search`/`skill`/`question` meta-tools where the harness routes everything through them) plus `reflex_run`, `systemone_check_confidence`, `systemone_reveal_tools` and the configured `semantic_search` / memory tools. If a needed tool was trimmed, `systemone_reveal_tools` lists the agent's tool pool and restores all tool schemas for the current user request. Falls back to exposing everything if the classifier or the embeddings endpoint is unavailable
 - **Long-term project memory** (optional, with embeddings): in a repository carrying a `.ai/` directory, `.ai/LONGTERM.md` is created automatically and durable facts — user preferences, conventions, decisions, gotchas, environment details — are stored there as embedded chunks. Compaction folds old turns into that file, a background capture pass also summarizes long single-turn tool loops, and the `reflex_remember` tool appends an explicit fact. A stored fact that an explicit remember contradicts is removed when `memoryPrune` is on, and `reflex_forget` removes any fact that is no longer applicable — from its stored text, or by showing the closest matches when the wording differs — so outdated decisions do not keep being retrieved. On each new user request the prompt is embedded and only the closest chunks are injected, so the whole file never rides in context. The feature is inert without a `.ai/` directory, and the file is plain Markdown that can be edited by hand (`memory` option; retrieval bounds `memoryTopK` / `memoryMinScore`; maintenance `memoryPrune`)
+- **Cross-project user-preference memory** (optional, with embeddings): a `USER_REFLEX.md` file at a location you choose — `USER_REFLEX.md` in your Documents directory by default — keeps standing preferences (communication style, workflow, tools and conventions, environment, personal context, boundaries) and is always active, with or without a `.ai/` directory and even outside a repository. A background pass reads only your own turns and distills them into preference facts; `reflex_remember_user` and `reflex_forget_user` save and remove one explicitly. Only the chunks closest to the current request are injected, and `reflex_forget_user` lists the closest stored preferences when the wording does not match. Repository instructions and project documentation (`AGENTS.md`, anything under `.ai/`) always take precedence over user preferences when they conflict. The file is plain Markdown that can be edited, moved, backed up or copied to another machine — update `userMemoryPath` if you move it (`userMemory`, `userMemoryPath`, `userMemoryTopK` / `userMemoryMinScore`)
 - **Semantic code/docs search** (optional, with embeddings): the `semantic_search` tool indexes the project's text files by meaning, with file paths and line ranges, so the model can find the place that handles a concept without a sequence of grep/list/read round-trips. Files are chunked with overlap, the index refreshes incrementally by mtime/size, and generated/vendor directories, lockfiles and credential files are skipped (`search` option). On a conversation's initial prompt the plugin advises the model to reach for it on concept-level lookups instead of guessing grep terms (the note is shown once per conversation)
 - **Semantic answer cache** (optional, with embeddings, off by default): the opening turn of a conversation is embedded and compared against previously answered opening questions. A near-duplicate above `cacheThreshold` (default 0.95) returns the stored plain-text answer without contacting the provider. The model, system prompt, tool set and sampling options must match, and answers containing tool calls are never cached, so the cache never replays a tool invocation (`cache` option)
 - **Classification tools stay on**: the embeddings features add retrieval, they do not replace the classifier for safety, complexity, compaction, skill suggestions or loop detection — those still use the System One model. A configured embeddings endpoint only removes the classifier's tool-group questions, which the semantic top-k does better and cheaper
@@ -41,10 +42,10 @@ automatically, so existing configurations are unaffected.
 
 ### Embeddings (optional)
 
-The four semantic features above are disabled by default. Enable them by
-adding an `embeddings` object to the plugin options, pointing at any
-OpenAI-compatible embeddings endpoint (`POST <baseURL>/embeddings` with
-`{ model, input }`; llama.cpp, Ollama and LM Studio all serve that shape):
+The semantic features above are disabled by default. Enable them by adding an
+`embeddings` object to the plugin options, pointing at any OpenAI-compatible
+embeddings endpoint (`POST <baseURL>/embeddings` with `{ model, input }`;
+llama.cpp, Ollama and LM Studio all serve that shape):
 
 ```jsonc
 {
@@ -53,6 +54,7 @@ OpenAI-compatible embeddings endpoint (`POST <baseURL>/embeddings` with
     "provider": "llamacpp",
     "baseURL": "http://127.0.0.1:1123/v1",
     "model": "liquid-d1",
+    "userMemoryPath": "/home/you/Documents/USER_REFLEX.md",
     "embeddings": {
       "baseURL": "http://127.0.0.1:1118/v1",
       "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
@@ -82,17 +84,21 @@ Feature switches and tuning (defaults in parentheses):
 | `memory` | `true` | Read/write `.ai/LONGTERM.md`; inert when the repository has no `.ai/` directory |
 | `memoryTopK` / `memoryMinScore` | `4` / `0.3` | Memory chunks injected per request, and the cosine floor |
 | `memoryPrune` | `true` | Remove a stored fact when an explicitly remembered fact contradicts or supersedes it. Background capture and compaction never delete facts on their own; `reflex_forget` is always available for an explicit removal |
+| `userMemory` | `true` | Cross-project `USER_REFLEX.md` user-preference memory. Active in every project and task, independent of `.ai/`; repository agent documentation (`AGENTS.md`, `.ai/`) takes precedence on conflicts |
+| `userMemoryPath` | Documents directory | Location of `USER_REFLEX.md` (top-level option; the installer records it there). A directory gets `/USER_REFLEX.md` appended; a path ending in `.md` is used as the file. The plugin creates the file and its folder on first use, and it can be moved or backed up freely |
+| `userMemoryTopK` / `userMemoryMinScore` | `4` / `0.3` | User-preference chunks injected per request, and the cosine floor |
 | `search` | `true` | Register the `semantic_search` tool |
 | `cache` | `false` | Semantic answer cache. Opt-in because replaying an answer is a stronger intervention than retrieval |
 | `cacheThreshold` / `cacheMaxEntries` | `0.95` / `200` | Similarity needed for a cache hit, and the in-memory entry bound |
 | `timeoutMs` | `20000` | Per-request timeout for the embeddings endpoint |
 
 The semantic path fails open: if the endpoint is down, tool exposure keeps
-every tool, memory injects nothing, `semantic_search` says so, and the answer
-cache simply misses. In a repository with a `.ai/` directory, `.ai/LONGTERM.md`
-is created automatically; nothing else is created or written outside `.ai/`
-when the memory feature is enabled. The semantic answer cache lives in plugin
-memory and is cleared when OpenCode restarts.
+every tool, project and user memory inject nothing, `semantic_search` says so,
+and the answer cache simply misses. In a repository with a `.ai/` directory, `.ai/LONGTERM.md`
+is created automatically; the cross-project `USER_REFLEX.md` is created at its
+configured location (the Documents directory by default) even outside a
+repository. The semantic answer cache lives in plugin memory and is cleared
+when OpenCode restarts.
 
 ### OpenCode support
 
@@ -112,7 +118,7 @@ Or run the install script provided in this repository. It will also install the 
 ./install.sh
 ```
 
-On a fresh install it asks for the classifier provider (llama.cpp, Ollama, LM Studio, TypeSafe, OpenRouter, Vercel AI Gateway, OpenCode Zen, OpenCode Go or a custom endpoint), whether a local server runs on the same machine or a remote one (with its base URL), the classifier model, an optional API key (`{env:NAME}` supported), an optional fallback classifier model and an optional debug log path. For OpenCode Go, leave the API key blank to use the account already signed in through the OpenCode integration; the installer verifies the endpoint with that account when it can, and otherwise skips the probe with a note. Then it verifies the answers against the server itself before writing anything: the collected endpoint must answer a real System One question at `<baseURL>/systemone` with the configured model, and every field is checked against the mis-fills that leave the plugin broken silently (the model name in the apiKey field, a bare port as the baseURL, an api key identical to the model) — a plain chat or completion server on the same port is refused with the exact reason. `AGENT_REFLEX_SKIP_VERIFY=1` bypasses this probe for environments it cannot reach.
+On a fresh install it asks for the classifier provider (llama.cpp, Ollama, LM Studio, TypeSafe, OpenRouter, Vercel AI Gateway, OpenCode Zen, OpenCode Go or a custom endpoint), whether a local server runs on the same machine or a remote one (with its base URL), the classifier model, an optional API key (`{env:NAME}` supported), an optional fallback classifier model, an optional debug log path and the folder for the cross-project `USER_REFLEX.md` (the system Documents directory by default; pick somewhere easy to find, since you may want to move or back up the file later). The user-memory answer is stored as a top-level `userMemoryPath` option and takes effect once embeddings are configured. For OpenCode Go, leave the API key blank to use the account already signed in through the OpenCode integration; the installer verifies the endpoint with that account when it can, and otherwise skips the probe with a note. Then it verifies the answers against the server itself before writing anything: the collected endpoint must answer a real System One question at `<baseURL>/systemone` with the configured model, and every field is checked against the mis-fills that leave the plugin broken silently (the model name in the apiKey field, a bare port as the baseURL, an api key identical to the model) — a plain chat or completion server on the same port is refused with the exact reason. `AGENT_REFLEX_SKIP_VERIFY=1` bypasses this probe for environments it cannot reach.
 
 The OpenCode plugin installs through the OpenCode plugin CLI: `install.sh` runs `opencode plugin add github:psygreg/agent-reflex` (or `opencode plugin <spec> -g` on older CLIs), so the plugin lives in the CLI's own package install and the entry lands in the global config the standard way; the classifier options are merged into that entry (`{ "package": "github:psygreg/agent-reflex", "options": { ... } }`, keeping comments and formatting; a `.agent-reflex.bak` backup is kept next to the config and the merged file is validated before committing). Older CLIs without the standard plugin command, offline machines, or a missing JS runtime fall back to the legacy local-copy layout (`plugins/reflex` next to the config + a `./plugins/reflex` entry) — re-running the installer on such an installation migrates it to the standard package install. The skill installs through the skills CLI (`bunx`/`npx skills add`, into the CLI's own canonical path) when no copy exists yet; existing copies are detected and left untouched, so there is never a second installation path.
 

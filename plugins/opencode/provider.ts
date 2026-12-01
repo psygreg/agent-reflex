@@ -54,6 +54,11 @@ export const TOOL_RETRIEVAL_MIN_SCORE = 0.2;
 // Long-term project memory (.ai/LONGTERM.md): retrieval floor and bounds.
 export const MEMORY_TOP_K = 4;
 export const MEMORY_MIN_SCORE = 0.3;
+// Cross-project user-preference memory (USER_REFLEX.md): unlike project memory
+// it is not tied to a repository's .ai/ directory — it lives at a fixed
+// user-chosen path and applies to every project and task.
+export const USER_MEMORY_TOP_K = 4;
+export const USER_MEMORY_MIN_SCORE = 0.3;
 // Semantic answer cache: off unless explicitly enabled. Only the opening turn
 // of a conversation is cached (system prompt + tool set + model must match),
 // and only plain-text answers with no tool calls are stored.
@@ -982,6 +987,13 @@ export interface EmbeddingsConfig {
   memoryMinScore: number;
   // Remove a stored fact when an explicitly remembered fact supersedes it.
   memoryPrune: boolean;
+  // Cross-project user-preference memory in USER_REFLEX.md. Always active
+  // regardless of .ai/: the file lives at a fixed user-chosen path. An absent
+  // path falls back to USER_REFLEX.md in the system Documents directory.
+  userMemory: boolean;
+  userMemoryPath?: string;
+  userMemoryTopK: number;
+  userMemoryMinScore: number;
   // The semantic_search tool over project docs and code.
   search: boolean;
   // Semantic answer cache (opening turn, plain-text answers only).
@@ -1053,7 +1065,14 @@ export function clampNumber(value: unknown, fallback: number, min: number, max: 
   return Math.min(max, Math.max(min, n));
 }
 
-export function resolveEmbeddingsConfig(value: unknown): EmbeddingsConfig | undefined {
+export function resolveEmbeddingsConfig(
+  value: unknown,
+  // The installer records the user-memory location as a top-level option so
+  // answering its prompt never opts an installation into the embeddings group;
+  // the value is folded into the embeddings config here. A hand-written
+  // `embeddings.userMemoryPath` is accepted as well.
+  fallbackUserMemoryPath?: string,
+): EmbeddingsConfig | undefined {
   if (value === undefined || value === null || value === false) return undefined;
 
   const object = typeof value === "object" ? (value as Record<string, unknown>) : undefined;
@@ -1066,6 +1085,9 @@ export function resolveEmbeddingsConfig(value: unknown): EmbeddingsConfig | unde
       ? undefined
       : resolveEnv((object?.model as string | undefined) ?? (object?.modelId as string | undefined));
   const apiKey = object ? resolveEnv(object.apiKey as string | undefined) : undefined;
+  const userMemoryPath = resolveEnv(
+    (object?.userMemoryPath as string | undefined) ?? fallbackUserMemoryPath,
+  );
 
   return {
     baseURL: (baseURL || EMBEDDINGS_DEFAULT_BASE_URL).replace(/\/+$/, ""),
@@ -1079,6 +1101,10 @@ export function resolveEmbeddingsConfig(value: unknown): EmbeddingsConfig | unde
     memoryTopK: Math.round(clampNumber(object?.memoryTopK, MEMORY_TOP_K, 1, 16)),
     memoryMinScore: clampNumber(object?.memoryMinScore, MEMORY_MIN_SCORE, 0, 1),
     memoryPrune: object?.memoryPrune !== false,
+    userMemory: object?.userMemory !== false,
+    userMemoryPath: userMemoryPath?.trim() || undefined,
+    userMemoryTopK: Math.round(clampNumber(object?.userMemoryTopK, USER_MEMORY_TOP_K, 1, 16)),
+    userMemoryMinScore: clampNumber(object?.userMemoryMinScore, USER_MEMORY_MIN_SCORE, 0, 1),
     search: object?.search !== false,
     cache: object?.cache === true,
     cacheThreshold: clampNumber(object?.cacheThreshold, SEMANTIC_CACHE_THRESHOLD, 0.5, 1),
@@ -1096,7 +1122,10 @@ export function resolveConfig(options: Record<string, unknown>): SystemOneConfig
   const loopOpt = options.loopDetection as string | undefined;
   const skillsOpt = (options.skillSuggestions as string | undefined) ?? (options.skills as string | undefined);
   const docsOpt = options.agentDocs as string | undefined;
-  const embeddings = resolveEmbeddingsConfig(options.embeddings);
+  const embeddings = resolveEmbeddingsConfig(
+    options.embeddings,
+    typeof options.userMemoryPath === "string" ? resolveEnv(options.userMemoryPath) : undefined,
+  );
   return {
     provider,
     baseURL: baseURL.replace(/\/+$/, ""),

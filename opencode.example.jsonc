@@ -40,6 +40,17 @@
     //                  Not required for "opencode-go", which resolves the token from
     //                  the OpenCode account signed in through the OpenCode integration.
     //   debugLog       Optional file path. Appends each primary request body after rewrites.
+    //   userMemoryPath Location of the cross-project USER_REFLEX.md user-preference
+    //                  memory (default: USER_REFLEX.md in the system Documents
+    //                  directory). A directory gets /USER_REFLEX.md appended; a path
+    //                  ending in .md is used as the file. Unlike .ai/LONGTERM.md it
+    //                  is always active when embeddings are configured, with or
+    //                  without a .ai/ directory, and it is never tied to a project.
+    //                  The installer asks for this folder on a fresh install and
+    //                  stores the answer here; move the file freely and update the
+    //                  path to match. Requires the optional embeddings group.
+    //                  Repository instructions (AGENTS.md, .ai/) take precedence
+    //                  over user preferences whenever they conflict.
     //   tools          Tool exposure: "auto" narrows the tool set to what each
     //                  prompt needs (saving input tokens); "all" (the default
     //                  when embeddings are not configured) keeps every tool.
@@ -74,7 +85,8 @@
     //                  prompts. "off" disables it.
     //   embeddings     Optional OpenAI-compatible text embeddings endpoint.
     //                  Enables semantic tool retrieval, long-term project
-    //                  memory (.ai/LONGTERM.md), the semantic_search tool and
+    //                  memory (.ai/LONGTERM.md), cross-project user-preference
+    //                  memory (USER_REFLEX.md), the semantic_search tool and
     //                  the opt-in semantic answer cache. The whole group is
     //                  disabled when the key is absent. Object fields:
     //                    baseURL   default http://127.0.0.1:1118/v1
@@ -84,10 +96,15 @@
     //                    apiKey    optional, {env:NAME} supported
     //                    toolRetrieval (true), memory (true), search (true),
     //                    memoryPrune (true; remove facts an explicit
-    //                    reflex_remember supersedes), cache (false; opt-in),
-    //                    cacheThreshold (0.95), cacheMaxEntries (200),
-    //                    toolTopK (8), toolMinScore (0.2), memoryTopK (4),
+    //                    reflex_remember supersedes), userMemory (true),
+    //                    userMemoryTopK (4), userMemoryMinScore (0.3),
+    //                    cache (false; opt-in), cacheThreshold (0.95),
+    //                    cacheMaxEntries (200), toolTopK (8),
+    //                    toolMinScore (0.2), memoryTopK (4),
     //                    memoryMinScore (0.3), timeoutMs (20000)
+    //                  userMemoryPath is normally set at the options level (the
+    //                  installer writes it there); embeddings.userMemoryPath is
+    //                  accepted as an alias.
     //                  Configuring embeddings also opts into automatic tool
     //                  exposure when "tools" is unset; an explicit
     //                  "tools": "all" still keeps every schema.
@@ -109,22 +126,27 @@
     },
 
     // Same classifier plus the optional embeddings features: semantic tool
-    // retrieval, .ai/LONGTERM.md project memory, the semantic_search tool and
-    // (when "cache": true) the semantic answer cache. Point baseURL at any
-    // OpenAI-compatible embeddings server; 1118 is this project's test default.
-    // The model may be omitted to auto-discover the first one served.
+    // retrieval, .ai/LONGTERM.md project memory, cross-project USER_REFLEX.md
+    // user-preference memory, the semantic_search tool and (when "cache": true)
+    // the semantic answer cache. Point baseURL at any OpenAI-compatible
+    // embeddings server; 1118 is this project's test default. The model may be
+    // omitted to auto-discover the first one served. userMemoryPath is a
+    // top-level option: a directory (USER_REFLEX.md is appended) or a full
+    // file path, stored somewhere the user can easily find and move it.
     // {
     //   "package": "github:psygreg/agent-reflex",
     //   "options": {
     //     "provider": "llamacpp",
     //     "baseURL": "http://127.0.0.1:1123/v1",
     //     "model": "liquid-d1",
+    //     "userMemoryPath": "~/Documents/USER_REFLEX.md",
     //     "embeddings": {
     //       "baseURL": "http://127.0.0.1:1118/v1",
     //       "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
     //       "toolRetrieval": true,
     //       "memory": true,
     //       "memoryPrune": true,
+    //       "userMemory": true,
     //       "search": true,
     //       "cache": false
     //     }
