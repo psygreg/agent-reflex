@@ -1,8 +1,3 @@
-# Python bytecode / build artifacts (Hermes plugin, install-time python snippets)
-__pycache__/
-*.py[cod]
-*$py.class
-
 # Node / Bun (install.sh JS merge, skills CLI)
 node_modules/
 bun.lock

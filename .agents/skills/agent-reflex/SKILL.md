@@ -7,9 +7,7 @@ description: Brief on the agent-reflex plugin's capabilities, and install or upd
 
 An OpenCode plugin that adds a small System One decision model (Jev, nimble, d1,
 liquid-d1...) as a classifier to the agent loop. This skill briefs the user on
-its capabilities and installs or updates it. The installer also installs the
-Claude Code, Codex, Hermes, Qwen Code, Antigravity, Pi and MiMo Code ports when
-their CLIs are present.
+its capabilities and installs or updates it.
 
 ## Locate the installer
 
@@ -31,9 +29,15 @@ git clone https://github.com/psygreg/agent-reflex /tmp/agent-reflex
 The plugin needs a System One decision model as its classifier, served at
 `<baseURL>/systemone`: local llama.cpp (0.6+)/Ollama (0.35+)/LM Studio
 (0.4.26+), or TypeSafe's Jev through the TypeSafe API, OpenRouter, the Vercel
-AI Gateway or OpenCode Zen. A `fallbackModel` option retries the classifier when
-the primary model rejects requests (e.g. a free-model window closing). Every
-capability below is driven by this classifier.
+AI Gateway, OpenCode Zen or OpenCode Go. A `fallbackModel` option retries the
+classifier when the primary model rejects requests (e.g. a free-model window
+closing). Every capability below is driven by this classifier.
+
+OpenCode Go's Jev (`provider: "opencode-go"`, model `jev-1.14`) is opt-in and
+uses the OpenCode account signed in through the OpenCode integration — no
+separate API key is required, and usage is billed to the Go subscription. An
+explicit `apiKey` still wins. The preset is never selected automatically, and
+no other provider reads the account credential.
 
 ## Capabilities (brief the user with this)
 
@@ -105,40 +109,15 @@ capability below is driven by this classifier.
   checks the repository root for agent guidance (`AGENTS.md` or a `.ai/`
   directory) and, when one exists, injects a one-line note telling the model
   to read it before starting the task — once per conversation, never re-fed
-  on later prompts (OpenCode only).
+  on later prompts.
 
-Which features actually reach the agent — and with what caveat — is per agent:
-see the support table below.
+## OpenCode support
 
-## Agent support
-
-Eight agents are supported: OpenCode (the reference) plus the ports below. The
-same features run in Claude Code (`plugins/claude-code`), Codex
-(`plugins/codex`), Hermes (`plugins/hermes`), Qwen Code (`plugins/qwen-code`),
-Antigravity (`plugins/antigravity`), Pi (`plugins/pi`) and MiMo Code
-(`plugins/mimocode`), which the installer sets up when each CLI is
-present. The classifier config is shared (`agent-reflex.jsonc`, same option
-names), so the user answers the classifier questions once.
-
-Which features reach each agent — and with what caveat — is in the table below.
-Dynamic effort needs the plugin to rewrite the model request, and history
-compaction needs it to rewrite the message list — both only reach agents whose hook
-API allows that rewrite. OpenCode, Pi and MiMo Code all share the same
-decision-driven compaction (Pi and MiMo Code gate it behind `AGENT_REFLEX_PRUNE=1`):
-
-| Agent | Guardrail | Post-edit checks | Compaction guidance | Dynamic effort | History compaction | Tool exposure | Tool dispatch | Key caveat |
-|---|---|---|---|---|---|---|---|---|
-| OpenCode | hard block | inline | built-in | full (per-model dialects) | decision-driven | yes | yes (`reflex_run`) | Reference implementation; everything works. |
-| Pi | hard block | inline | via `context` | full (`setThinkingLevel`) | opt-in decision-driven | yes (`setActiveTools`) | yes (`reflex_run`) | Pi translates the effort level per model itself. |
-| MiMo Code | hard block | inline | compacting hook | token cap only | opt-in decision-driven | no | no | `chat.params` has `maxTokens` but no `reasoning_effort`. |
-| Claude Code | hard block | inline | fact-extraction guidance | no | digest guidance only | no | no | `PreCompact` extracts fact buckets from the transcript to steer the summary, but cannot rewrite the message list. |
-| Qwen Code | hard block | inline | fact-extraction guidance | no | digest guidance only | no | no | Same hook limits as Claude Code. |
-| Codex | hard block | inline | inert | no | no | no | no | Compaction hook can only cancel compaction; edits via `apply_patch` (V4A). |
-| Antigravity | hard block | one turn late | inert | no | no | no | no | `PostToolUse` cannot inject context (antigravity-cli#808). |
-| Hermes | wrapper tool | inline | none | no | no | no | no | Hooks cannot block a tool call; guardrail is a `safe_run` wrapper. |
-
-When installing or updating, tell the user which caveats apply to their agent and
-point them at the port's own README (`plugins/<agent>/README.md`) for details.
+agent-reflex is an OpenCode plugin; OpenCode is the only supported harness.
+Every capability above works there: the guardrail is a hard block, post-edit
+checks run inline, compaction is decision-driven, dynamic effort speaks each
+model's own dialect, tool exposure can remove schemas from the request, and
+`reflex_run` dispatches tools through the decision model.
 
 ## Updating an existing installation
 
@@ -150,16 +129,7 @@ closed:
 bash ../../../install.sh </dev/null
 ```
 
-- Only the agent-port plugin files are refreshed: the Claude Code plugin
-  files under `~/.claude/plugins/agent-reflex/`, the Codex plugin files
-  under `~/.codex/plugins/agent-reflex/`, the Hermes plugin files under
-  `~/.hermes/plugins/agent-reflex/`, the Qwen Code extension files under
-  `~/.qwen/extensions/agent-reflex/`, the Antigravity plugin files under
-  `~/.gemini/config/plugins/agent-reflex/`, the Pi extension files under
-  `~/.pi/agent/extensions/agent-reflex/`, and the MiMo Code hook files
-  under `~/.config/mimocode/hooks/` and `~/.config/mimocode/tools/` — and
-  their `agent-reflex.jsonc` is left untouched.
-- The OpenCode side is NOT copied on updates: with the standard install the
+- The OpenCode plugin is NOT copied on updates: with the standard install the
   plugin lives in the opencode CLI's package install (`opencode plugin add
   github:psygreg/agent-reflex`), so the CLI tracks it (unpinned package
   plugins refresh on server startup; `opencode plugin update agent-reflex`
@@ -180,16 +150,19 @@ stdin, so collect them from the user in chat first, then pipe them in one
 line each. The exact order:
 
 1. Provider: `1` llamacpp, `2` ollama, `3` lmstudio, `4` typesafe,
-   `5` openrouter, `6` vercel, `7` opencode (OpenCode Zen), `8` custom.
+   `5` openrouter, `6` vercel, `7` opencode (OpenCode Zen),
+   `8` opencode-go (OpenCode Go, Jev), `9` custom.
 2. Providers 1-3 only: "Server runs on this machine?" — `Y` or `n`. If `n`,
    the next answer is the remote base URL including `/v1`
-   (e.g. `http://192.168.1.10:8080/v1`). Provider 8 (custom) takes the base
+   (e.g. `http://192.168.1.10:8080/v1`). Provider 9 (custom) takes the base
    URL here directly.
 3. Classifier model. An empty answer takes the preset default (`nimble`,
-   `jev-latest`, `~typesafe/jev-latest`, `typesafe-ai/jev`, `jev-1.13`);
-   required for llamacpp and lmstudio (their models are free-form ids).
+   `jev-latest`, `~typesafe/jev-latest`, `typesafe-ai/jev`, `jev-1.13`,
+   `jev-1.14`); required for llamacpp and lmstudio (their models are
+   free-form ids).
 4. API key, optional, `{env:NAME}` substitution supported and preferred over
-   literal keys.
+   literal keys. For OpenCode Go, leave it blank to use the account signed in
+   through the OpenCode integration; an explicit key still overrides it.
 5. Fallback classifier model on the same endpoint, optional.
 6. Debug log file path, optional.
 
@@ -197,6 +170,12 @@ Example — Jev through the TypeSafe API with the key from the environment:
 
 ```sh
 printf '4\n\n{env:TYPESAFE_API_KEY}\n\n\n' | bash ../../../install.sh
+```
+
+Example — Jev through OpenCode Go with the signed-in account:
+
+```sh
+printf '8\n\n\n\n\n' | bash ../../../install.sh
 ```
 
 (Colors are automatic and turn off by themselves when output is not a
@@ -213,6 +192,10 @@ port as the baseURL, an api key identical to the model id) stop the install
 with the exact fix named. When that happens, correct the answers with the
 user and re-run — do NOT bypass the check (`AGENT_REFLEX_SKIP_VERIFY=1`)
 unless the user asks for it and no other environment can reach the endpoint.
+For OpenCode Go the probe uses the token of the signed-in OpenCode account
+when one is available; if there is no valid account credential (or the CLI
+has no `auth export`), the installer skips verification with a note instead
+of failing — the plugin resolves the credential at runtime.
 
 The plugin installs through the OpenCode plugin CLI itself as a standard
 package (`opencode plugin add github:psygreg/agent-reflex`; the installer
