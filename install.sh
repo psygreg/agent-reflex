@@ -9,13 +9,10 @@
 # as a standard package when that CLI is present: the CLI installs the package
 # and adds the entry to the global config, and the installer merges the
 # classifier options into that entry. The repo's agent skill (agent-reflex) is
-# installed when it is not installed yet, and each agent port (Claude Code,
-# Codex, Hermes, Qwen Code, Antigravity, Pi, MiMo Code) only when that agent's
-# CLI is present — anything absent is skipped entirely. Re-running only updates
-# the plugin: an existing installation is detected (local-copy install →
-# migrated to the standard package install), the configured options and an
-# already-installed skill are left untouched, and a missing skill is still
-# installed.
+# installed when it is not installed yet. Re-running only updates the plugin:
+# an existing installation is detected (local-copy install → migrated to the
+# standard package install), the configured options and an already-installed
+# skill are left untouched, and a missing skill is still installed.
 #
 # Requires bash and, for the config merge and the System One endpoint
 # verification, bun, node (bundled with npm) or deno — the plugin needs a
@@ -27,13 +24,6 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_SRC="$REPO_DIR/plugins/opencode"
-CC_PLUGIN_SRC="$REPO_DIR/plugins/claude-code"
-CX_PLUGIN_SRC="$REPO_DIR/plugins/codex"
-HX_PLUGIN_SRC="$REPO_DIR/plugins/hermes"
-QX_PLUGIN_SRC="$REPO_DIR/plugins/qwen-code"
-AX_PLUGIN_SRC="$REPO_DIR/plugins/antigravity"
-PX_PLUGIN_SRC="$REPO_DIR/plugins/pi"
-MX_PLUGIN_SRC="$REPO_DIR/plugins/mimocode"
 SKILL_SRC="$REPO_DIR/.agents/skills/agent-reflex"
 
 # The plugin installs through the OpenCode plugin CLI as a standard package
@@ -92,10 +82,7 @@ msg() { echo "${BOLD}${CYAN}[agent-reflex]${RESET}: $*"; }
 warn() { echo "${BOLD}${YELLOW}[agent-reflex]${RESET}: ${BOLD}$*${RESET}"; }
 err() { echo "${BOLD}${RED}[agent-reflex]${RESET}: $*" >&2; }
 
-# True when at least one of the given CLI binaries is on PATH. Agent ports are
-# installed only for agents that are actually present, so a machine running just
-# one agent does not collect plugin files and classifier configs for the others.
-# Aliases are accepted (e.g. Antigravity: antigravity/gemini; MiMo Code: mimocode/mimo).
+# True when one of the given CLI binaries is on PATH.
 have_cli() {
   local c
   for c in "$@"; do
@@ -156,6 +143,47 @@ check_field_shuffles() {
   return 0
 }
 
+# Reads the bearer token of the signed-in OpenCode account for the OpenCode Go
+# preset. OpenCode Go has no separate installer-visible API key: the token lives
+# in the OpenCode credential store, and `auth export` is the CLI surface for it.
+# Prints nothing when OpenCode is absent, no account is signed in, the stored
+# token is expired (the plugin resolves it at runtime), or the CLI predates
+# `auth export`. The secret is only ever passed to the probe through the
+# environment; it is never printed.
+opencode_go_access_token() {
+  local cli="" raw token
+  if command -v opencode2 >/dev/null 2>&1; then
+    cli="opencode2"
+  elif command -v opencode >/dev/null 2>&1; then
+    cli="opencode"
+  fi
+  [ -n "$cli" ] || return 0
+  raw="$("$cli" auth export 2>/dev/null)" || return 0
+
+  token="$(printf '%s' "$raw" | $JS_RUNTIME '
+let input = "";
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  try {
+    const list = JSON.parse(input);
+    const entry = Array.isArray(list)
+      ? list.find((item) => item && (item.integrationID === "opencode" || item.integrationID === "opencode-go") && item.active !== false)
+      : null;
+    const value = entry && entry.value;
+    if (!value) return;
+    if (value.type === "oauth" && value.access) {
+      // Only a currently valid token can verify the endpoint; an expired one is
+      // refreshed by the plugin itself and is not an install error.
+      if (value.expires && value.expires <= Date.now() + 60_000) return;
+      process.stdout.write(value.access);
+    } else if (value.type === "key" && value.key) {
+      process.stdout.write(value.key);
+    }
+  } catch {}
+});' 2>/dev/null)"
+  printf '%s' "$token"
+}
+
 # Verifies that the configured endpoint actually serves the System One shape:
 # asks one real classification question at <baseURL>/systemone and requires the
 # typed decision back (answers.<id>.noul, a number in [0, 1]). A plain chat or
@@ -180,11 +208,25 @@ verify_systemone() {
     return 1
   fi
 
+  local probe_key
+  probe_key="$(probe_env_value "$apiKey")"
+  if [ "$provider" = "opencode-go" ] && [ -z "$probe_key" ]; then
+    probe_key="$(opencode_go_access_token)"
+    if [ -n "$probe_key" ]; then
+      msg "Using the signed-in OpenCode account to verify the OpenCode Go endpoint."
+    else
+      warn "No valid OpenCode account credential found (or the CLI has no 'auth export')."
+      warn "Sign in through the OpenCode integration, then verify the endpoint later."
+      VERIFY_STATE="skipped"
+      return 0
+    fi
+  fi
+
   if AR_PROBE_BASE_URL="$baseURL" \
   AR_PROBE_PROVIDER="$provider" \
   AR_PROBE_PRESET_URL="${PRESET_URL[$provider]-}" \
   AR_PROBE_MODEL="$model" \
-  AR_PROBE_API_KEY="$(probe_env_value "$apiKey")" \
+  AR_PROBE_API_KEY="$probe_key" \
   $JS_RUNTIME '
 (async () => {
   const die = (message) => { console.error(message); process.exit(1); };
@@ -261,7 +303,7 @@ verify_systemone() {
       console.error("A plain chat/completion server is not a System One model: the plugin needs");
       console.error("llama.cpp 0.6+, Ollama 0.35+ or LM Studio 0.4.26+ with a decision model");
       console.error("(Jev, nimble, d1, liquid-d1...), or a remote System One provider");
-      console.error("(TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen).");
+      console.error("(TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen, OpenCode Go).");
       console.error("Older local runtime versions simply do not have the API yet — update the server.");
       console.error(snippet ? `Server response: ${snippet}` : "");
     } else if (response.status === 401 || response.status === 403) {
@@ -772,6 +814,7 @@ declare -A PRESET_URL=(
   [openrouter]="https://openrouter.ai/api/v1"
   [vercel]="https://ai-gateway.vercel.sh/typesafe/v1"
   [opencode]="https://opencode.ai/zen/v1"
+  [opencode-go]="https://opencode.ai/inference/go/systemone/v1"
 )
 declare -A PRESET_MODEL=(
   [llamacpp]=""
@@ -781,6 +824,7 @@ declare -A PRESET_MODEL=(
   [openrouter]="~typesafe/jev-latest"
   [vercel]="typesafe-ai/jev"
   [opencode]="jev-1.13"
+  [opencode-go]="jev-1.14"
 )
 declare -A PRESET_HINT=(
   [llamacpp]="the decision model your llama-server serves (e.g. liquid-d1, kev)"
@@ -790,6 +834,7 @@ declare -A PRESET_HINT=(
   [openrouter]="typesafe/jev-1.14 or ~typesafe/jev-latest"
   [vercel]="typesafe-ai/jev"
   [opencode]="jev-1.13, or the limited-time free jev-1.13-free"
+  [opencode-go]="jev-1.14, billed to the signed-in OpenCode Go subscription"
 )
 
 update_files() {
@@ -828,223 +873,6 @@ install_skill() {
   else
     warn "Skill agent-reflex not installed — the skills CLI failed:"
     printf '%s\n' "$output" | sed 's/^/  /'
-  fi
-}
-
-# ---------------------------------------------------------------
-# AGENT PORTS (plugins/claude-code, plugins/codex).
-# ---------------------------------------------------------------
-# Both agent plugins load from a local directory or a marketplace. This
-# installer keeps one installation path per agent: it copies the plugin into the
-# agent's plugins directory and, when that agent's CLI is available, registers it
-# so hooks load. The classifier config is written to agent-reflex.jsonc in each
-# plugin root (same option names as the OpenCode plugin), so the user configures
-# the classifier once and every agent shares it.
-#
-# install_agent_port SRC DEST LABEL CLI_CMD...
-#   SRC        repo plugin source dir
-#   DEST       installed plugin dir (contains agent-reflex.jsonc)
-#   LABEL      display name (Claude Code, Codex, ...)
-#   CLI_CMD... command prefix to register the plugin (empty => copy only)
-install_agent_port() {
-  local src="$1" dest="$2" label="$3"; shift 3
-  local cfg="$dest/agent-reflex.jsonc"
-  [ -d "$src" ] || { warn "plugins/${src##*/} not found — skipping ${label} install."; return 0; }
-
-  # Copy plugin files, preserving an existing classifier config across the copy.
-  mkdir -p "$dest"
-  local keep=""
-  if [ -f "$cfg" ]; then
-    keep="$(mktemp)"
-    cp "$cfg" "$keep"
-  fi
-  cp -R "$src"/. "$dest"/
-  # Keep test harnesses out of the install dir (harmless, but not part of the plugin).
-  rm -f "$dest"/test.ts "$dest"/test.js 2>/dev/null || true
-  if [ -n "$keep" ]; then
-    cp "$keep" "$cfg"
-    rm -f "$keep"
-  fi
-  chmod +x "$dest"/scripts/*.sh 2>/dev/null || true
-  msg "${label} plugin files copied to ${DIM}${dest}${RESET}"
-
-  # Write the shared classifier config when absent (a non-empty $1 = provider is
-  # passed via _AR_PROVIDER from the caller; empty means update mode, skip).
-  if [ -n "${_AR_PROVIDER:-}" ] && [ ! -f "$cfg" ]; then
-    mkdir -p "$dest"
-    {
-      echo "{"
-      echo "  // System One classifier shared with the OpenCode plugin."
-      echo "  // Option names match plugins/opencode (provider/baseURL/model/apiKey/...)."
-      printf '  "provider": "%s",\n' "$_AR_PROVIDER"
-      [ -n "${_AR_BASEURL:-}" ] && printf '  "baseURL": "%s",\n' "$_AR_BASEURL"
-      [ -n "${_AR_MODEL:-}" ] && printf '  "model": "%s",\n' "$_AR_MODEL"
-      [ -n "${_AR_APIKEY:-}" ] && printf '  "apiKey": "%s",\n' "$_AR_APIKEY"
-      [ -n "${_AR_FALLBACK:-}" ] && printf '  "fallbackModel": "%s",\n' "$_AR_FALLBACK"
-      [ -n "${_AR_DEBUG:-}" ] && printf '  "debugLog": "%s",\n' "$_AR_DEBUG"
-      echo "}"
-    } > "$cfg" 2>/dev/null
-    # Trim a possible trailing comma before } or ].
-    if command -v python3 >/dev/null 2>&1; then
-      python3 - "$cfg" <<'PY' 2>/dev/null || true
-import re, sys
-p = sys.argv[1]; s = open(p, encoding="utf-8").read()
-s = re.sub(r',(\s*[}\]])', r'\1', s)
-open(p, "w", encoding="utf-8").write(s)
-PY
-    fi
-    msg "${label} classifier config written to ${DIM}${cfg}${RESET}"
-  elif [ -f "$cfg" ]; then
-    msg "${label} classifier config left untouched (${DIM}${cfg}${RESET})"
-  fi
-
-  # Register with the agent CLI when present; otherwise print manual steps.
-  [ "$#" -gt 0 ] || return 0
-  if ! command -v "$1" >/dev/null 2>&1; then
-    warn "${label} CLI ($1) not found — plugin files are copied to"
-    warn "  ${dest}"
-    warn "but not registered. Register it manually:"
-    warn "  $* ${dest}"
-    return 0
-  fi
-  local out
-  if out=$("$@" "$dest" 2>&1); then
-    msg "${label} plugin registered through the $1 CLI."
-  else
-    warn "${label} plugin copied but not registered (the $1 install command"
-    warn "differed). Register it manually:"
-    warn "  $* ${dest}"
-    printf '%s\n' "$out" | sed 's/^/  /'
-  fi
-}
-
-install_agent_ports() {
-  # Each port is installed only when that agent's CLI is present; a missing agent
-  # is skipped with no output (no files copied, no config written).
-  # Claude Code: register via `claude plugin install <dir>`.
-  if have_cli claude; then
-    install_agent_port "$CC_PLUGIN_SRC" "$HOME/.claude/plugins/agent-reflex" "Claude Code" claude plugin install
-  fi
-  # Codex: register via `codex plugin install <dir>`.
-  if have_cli codex; then
-    install_agent_port "$CX_PLUGIN_SRC" "$HOME/.codex/plugins/agent-reflex" "Codex" codex plugin install
-  fi
-  # Hermes: copy the plugin, then enable it in config.yaml (Hermes has no
-  # install command — plugins are discovered by directory but disabled by
-  # default until listed under plugins.enabled).
-  if have_cli hermes; then
-    install_agent_port "$HX_PLUGIN_SRC" "$HOME/.hermes/plugins/agent-reflex" "Hermes"
-    enable_hermes_plugin
-  fi
-  # Qwen Code: copy the plugin files + config, then register via
-  # `qwen extensions install <dir>` (Qwen loads extensions from ~/.qwen/extensions).
-  if have_cli qwen; then
-    install_agent_port "$QX_PLUGIN_SRC" "$HOME/.qwen/extensions/agent-reflex" "Qwen Code" qwen extensions install
-  fi
-  # Antigravity: copy into the global plugin dir (discovered by directory, no
-  # install command and no enable gate — like Hermes but without plugins.enabled).
-  if have_cli antigravity gemini; then
-    install_agent_port "$AX_PLUGIN_SRC" "$HOME/.gemini/config/plugins/agent-reflex" "Antigravity"
-  fi
-  # Pi: copy into the extensions dir (auto-discovered by index.ts at the extension
-  # root, no install command and no enable gate). Pi loads it via its jiti TS loader.
-  if have_cli pi; then
-    install_agent_port "$PX_PLUGIN_SRC" "$HOME/.pi/agent/extensions/agent-reflex" "Pi"
-  fi
-  if have_cli mimocode mimo; then
-    install_mimocode_port
-  fi
-}
-
-# MiMo Code is file-hook based: it loads hooks/*.ts and tools/*.ts from its config
-# dirs (the "plugin" array does NOT execute module code). So the hook module and its
-# two helpers go in hooks/, the confidence tool in tools/, and the classifier config
-# next to the hooks. Mirrors install_agent_port's config-preservation rules.
-install_mimocode_port() {
-  local src="$MX_PLUGIN_SRC"
-  [ -d "$src" ] || { warn "plugins/mimocode not found — skipping MiMo Code install."; return 0; }
-
-  local hooks_dir="$HOME/.config/mimocode/hooks"
-  local tools_dir="$HOME/.config/mimocode/tools"
-  local cfg="$hooks_dir/agent-reflex.jsonc"
-
-  mkdir -p "$hooks_dir" "$tools_dir"
-  # Preserve an existing classifier config across the copy.
-  local keep=""
-  if [ -f "$cfg" ]; then
-    keep="$(mktemp)"
-    cp "$cfg" "$keep"
-  fi
-  cp "$src"/index.ts "$src"/classifier.ts "$src"/check.ts "$hooks_dir"/
-  cp "$src"/tools.ts "$tools_dir"/agent-reflex-confidence.ts
-  rm -f "$hooks_dir"/test.ts "$tools_dir"/test.ts 2>/dev/null || true
-  if [ -n "$keep" ]; then
-    cp "$keep" "$cfg"
-    rm -f "$keep"
-  fi
-  msg "MiMo Code hook files copied to ${DIM}${hooks_dir}${RESET} and ${DIM}${tools_dir}${RESET}"
-
-  # Write the shared classifier config when absent (a non-empty _AR_PROVIDER means
-  # fresh install; empty means update mode, skip).
-  if [ -n "${_AR_PROVIDER:-}" ] && [ ! -f "$cfg" ]; then
-    {
-      echo "{"
-      echo "  // System One classifier shared with the OpenCode plugin."
-      echo "  // Option names match plugins/opencode (provider/baseURL/model/apiKey/...)."
-      printf '  "provider": "%s",\n' "$_AR_PROVIDER"
-      [ -n "${_AR_BASEURL:-}" ] && printf '  "baseURL": "%s",\n' "$_AR_BASEURL"
-      [ -n "${_AR_MODEL:-}" ] && printf '  "model": "%s",\n' "$_AR_MODEL"
-      [ -n "${_AR_APIKEY:-}" ] && printf '  "apiKey": "%s",\n' "$_AR_APIKEY"
-      [ -n "${_AR_FALLBACK:-}" ] && printf '  "fallbackModel": "%s",\n' "$_AR_FALLBACK"
-      [ -n "${_AR_DEBUG:-}" ] && printf '  "debugLog": "%s",\n' "$_AR_DEBUG"
-      echo "}"
-    } > "$cfg" 2>/dev/null
-    if command -v python3 >/dev/null 2>&1; then
-      python3 - "$cfg" <<'PY' 2>/dev/null || true
-import re, sys
-p = sys.argv[1]; s = open(p, encoding="utf-8").read()
-s = re.sub(r',(\s*[}\]])', r'\1', s)
-open(p, "w", encoding="utf-8").write(s)
-PY
-    fi
-    msg "MiMo Code classifier config written to ${DIM}${cfg}${RESET}"
-  elif [ -f "$cfg" ]; then
-    msg "MiMo Code classifier config left untouched (${DIM}${cfg}${RESET})"
-  fi
-  msg "MiMo Code loads these automatically (file hooks); restart it if they were already open."
-}
-
-# Adds "agent-reflex" to plugins.enabled in ~/.hermes/config.yaml (creating the
-# file/section as needed). Hermes refuses to load a plugin that is not enabled.
-enable_hermes_plugin() {
-  local cfg="$HOME/.hermes/config.yaml"
-  mkdir -p "$HOME/.hermes"
-  if [ ! -f "$cfg" ]; then
-    printf 'plugins:\n  enabled:\n    - agent-reflex\n' > "$cfg"
-    msg "Hermes plugin enabled in ${DIM}${cfg}${RESET}"
-    return 0
-  fi
-  if grep -qE '(^|[[:space:]])-[[:space:]]*agent-reflex[[:space:]]*$' "$cfg" 2>/dev/null; then
-    msg "Hermes plugin already enabled — left untouched."
-    return 0
-  fi
-  # Insert under an existing plugins.enabled list, or append a new block.
-  if grep -qE '^[[:space:]]*enabled:[[:space:]]*$' "$cfg" 2>/dev/null; then
-    # Append "- agent-reflex" to the first enabled: list block.
-    awk '
-      /^[[:space:]]*enabled:[[:space:]]*$/ && !done { print; print "    - agent-reflex"; done=1; next }
-      { print }
-    ' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
-    msg "Hermes plugin enabled in ${DIM}${cfg}${RESET}"
-  elif grep -qE '^[[:space:]]*plugins:[[:space:]]*$' "$cfg" 2>/dev/null; then
-    awk '
-      /^[[:space:]]*plugins:[[:space:]]*$/ && !done { print; print "  enabled:"; print "    - agent-reflex"; done=1; next }
-      { print }
-    ' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
-    msg "Hermes plugin enabled in ${DIM}${cfg}${RESET}"
-  else
-    printf '\nplugins:\n  enabled:\n    - agent-reflex\n' >> "$cfg"
-    msg "Hermes plugin enabled in ${DIM}${cfg}${RESET}"
   fi
 }
 
@@ -1096,7 +924,6 @@ if [ "$legacy_install" = 1 ] || [ "$standard_install" = 1 ]; then
     update_files
   fi
   install_skill
-  install_agent_ports
   msg "Existing installation detected — options left untouched."
   if [ "$migrated" = 1 ]; then
     msg "Restart OpenCode ${BOLD}(opencode service restart)${RESET} to load the standard plugin."
@@ -1113,14 +940,12 @@ fi
     die "plugins/opencode not found next to install.sh — run from the repository root."
   fi
 
-# The classifier options below configure OpenCode's plugin and each agent port's
-# shared config. When none of that software is installed there is nothing to
-# configure and nothing to copy, so stop before prompting instead of collecting
-# answers that would be discarded.
-if ! have_cli opencode claude codex hermes qwen antigravity gemini pi mimocode mimo; then
+# The classifier options below configure OpenCode's plugin. When OpenCode is not
+# installed there is nothing to configure and nothing to copy, so stop before
+# prompting instead of collecting answers that would be discarded.
+if ! have_cli opencode; then
   echo
-  warn "No supported agent CLI found on PATH (opencode, claude, codex, hermes,"
-  warn "qwen, antigravity/gemini, pi, mimocode/mimo) — nothing to install."
+  warn "The opencode CLI was not found on PATH — nothing to install."
   exit 0
 fi
 
@@ -1148,8 +973,9 @@ echo "  ${CYAN}4)${RESET} ${BOLD}typesafe${RESET}    ${DIM}TypeSafe API, Jev (ap
 echo "  ${CYAN}5)${RESET} ${BOLD}openrouter${RESET}  ${DIM}OpenRouter${RESET}"
 echo "  ${CYAN}6)${RESET} ${BOLD}vercel${RESET}      ${DIM}Vercel AI Gateway${RESET}"
 echo "  ${CYAN}7)${RESET} ${BOLD}opencode${RESET}    ${DIM}OpenCode Zen${RESET}"
-echo "  ${CYAN}8)${RESET} ${BOLD}custom${RESET}      ${DIM}any other System One endpoint${RESET}"
-ask choice "${BOLD}Provider${RESET} ${DIM}[1-8]${RESET}: "
+echo "  ${CYAN}8)${RESET} ${BOLD}opencode-go${RESET} ${DIM}OpenCode Go, Jev (uses your signed-in account)${RESET}"
+echo "  ${CYAN}9)${RESET} ${BOLD}custom${RESET}      ${DIM}any other System One endpoint${RESET}"
+ask choice "${BOLD}Provider${RESET} ${DIM}[1-9]${RESET}: "
 case "$choice" in
   1) provider="llamacpp" ;;
   2) provider="ollama" ;;
@@ -1158,7 +984,8 @@ case "$choice" in
   5) provider="openrouter" ;;
   6) provider="vercel" ;;
   7) provider="opencode" ;;
-  8) provider="custom" ;;
+  8) provider="opencode-go" ;;
+  9) provider="custom" ;;
   *) die "Invalid choice." ;;
 esac
 
@@ -1200,6 +1027,12 @@ case "$provider" in
   llamacpp|ollama|lmstudio)
     ask apiKey "${BOLD}API key for the server, if it requires one${RESET} ${DIM}(optional, {env:NAME} supported)${RESET}: "
     ;;
+  opencode-go)
+    ask apiKey "${BOLD}API key${RESET} ${DIM}(optional, blank uses your signed-in OpenCode account)${RESET}: "
+    if [ -z "$apiKey" ]; then
+      msg "OpenCode Go will use the account signed in through the OpenCode integration."
+    fi
+    ;;
   *)
     ask apiKey "${BOLD}API key${RESET} ${DIM}({env:NAME} supported, e.g. {env:TYPESAFE_API_KEY})${RESET}: "
     if [ -z "$apiKey" ]; then
@@ -1232,12 +1065,6 @@ fi
 # Install the standard plugin package, the skill, and merge the config entry.
 # ---------------------------------------------------------------
 install_skill
-
-# Agent ports: register each plugin and write its shared classifier config. The
-# answers collected above are passed via _AR_* so every agent shares one config.
-_AR_PROVIDER="$provider" _AR_BASEURL="$baseURL" _AR_MODEL="$model" \
-_AR_APIKEY="$apiKey" _AR_FALLBACK="$fallbackModel" _AR_DEBUG="$debugLog" \
-  install_agent_ports
 
 make_entry() {
   PLUGIN_PROVIDER="$provider" \
@@ -1533,24 +1360,9 @@ if have_cli opencode; then
     echo
     msg "${BOLD}${GREEN}Installed through the opencode CLI (standard plugin package).${RESET}"
     msg "Restart OpenCode ${BOLD}(opencode service restart)${RESET} to load the plugin."
-    # Only mention the agent ports that were actually installed (their CLI is present).
-    if have_cli claude && have_cli codex; then
-      msg "The Claude Code and Codex ports are under ${DIM}~/.claude/plugins/agent-reflex${RESET} and ${DIM}~/.codex/plugins/agent-reflex${RESET} — register them with their CLIs if not already enabled."
-    elif have_cli claude; then
-      msg "The Claude Code port is under ${DIM}~/.claude/plugins/agent-reflex${RESET} — register it with the claude CLI if not already enabled."
-    elif have_cli codex; then
-      msg "The Codex port is under ${DIM}~/.codex/plugins/agent-reflex${RESET} — register it with the codex CLI if not already enabled."
-    fi
   elif [ "$merged" = 1 ]; then
     echo
     msg "${BOLD}${GREEN}Installed (local-copy fallback).${RESET} Restart OpenCode ${BOLD}(opencode service restart)${RESET} to load the plugin."
-    if have_cli claude && have_cli codex; then
-      msg "The Claude Code and Codex ports are under ${DIM}~/.claude/plugins/agent-reflex${RESET} and ${DIM}~/.codex/plugins/agent-reflex${RESET} — register them with their CLIs if not already enabled."
-    elif have_cli claude; then
-      msg "The Claude Code port is under ${DIM}~/.claude/plugins/agent-reflex${RESET} — register it with the claude CLI if not already enabled."
-    elif have_cli codex; then
-      msg "The Codex port is under ${DIM}~/.codex/plugins/agent-reflex${RESET} — register it with the codex CLI if not already enabled."
-    fi
   else
     if [ "${legacy_path:-0}" = 1 ]; then
       manual_entry "$LEGACY_PACKAGE"
@@ -1559,9 +1371,7 @@ if have_cli opencode; then
     fi
   fi
 else
-  # No OpenCode on this machine: its plugin copy and config entry are skipped
-  # entirely (silent, like the other absent agents). The skill and any detected
-  # agent ports were still installed above.
+  # No OpenCode on this machine: only the skill was installed above.
   echo
-  msg "${BOLD}${GREEN}Installed.${RESET}"
+  msg "${BOLD}${GREEN}Installed the skill.${RESET}"
 fi

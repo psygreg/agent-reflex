@@ -6,8 +6,8 @@
     // also carry these options when the plugin was registered manually.
     // Options:
     //   provider       llamacpp | ollama | lmstudio | typesafe | openrouter | vercel |
-    //                  opencode | custom. Sets the default baseURL. Every preset
-    //                  serves the classifier at <baseURL>/systemone:
+    //                  opencode | opencode-go | custom. Sets the default baseURL.
+    //                  Every preset serves the classifier at <baseURL>/systemone:
     //                    llamacpp   http://127.0.0.1:8080/v1 (llama.cpp server with
     //                               decision-model support, model like "kev" or
     //                               any decision GGUF served)
@@ -23,6 +23,10 @@
     //                               (Vercel AI Gateway, model like "typesafe-ai/jev")
     //                    opencode  https://opencode.ai/zen/v1 (OpenCode Zen, model
     //                               like "jev-1.13" or "jev-1.13-free")
+    //                    opencode-go  https://opencode.ai/inference/go/systemone/v1
+    //                               (OpenCode Go, Jev; uses the account signed in
+    //                               through the OpenCode integration, no separate
+    //                               API key, billed to the Go subscription)
     //   baseURL        Base URL of a System One endpoint. Overrides the provider
     //                  default. The classifier is always asked through the System
     //                  One shape (model, state, questions) at <baseURL>/systemone:
@@ -33,6 +37,8 @@
     //                  request — e.g. when a limited-time free model window
     //                  closes ("jev-1.13-free" falling back to "jev-1.13").
     //   apiKey         Optional Bearer token. Use "{env:NAME}" instead of a literal key.
+    //                  Not required for "opencode-go", which resolves the token from
+    //                  the OpenCode account signed in through the OpenCode integration.
     //   debugLog       Optional file path. Appends each primary request body after rewrites.
     //   tools          Tool exposure: "auto" (default) narrows the tool set to what
     //                  each prompt needs (saving input tokens). Tools are judged
@@ -159,6 +165,19 @@
     //     "model": "jev-1.13-free",
     //     "fallbackModel": "jev-1.13",
     //     "apiKey": "{env:OPENCODE_ZEN_API_KEY}"
+    //   }
+    // },
+
+    // Classifier on OpenCode Go's Jev, billed to the OpenCode Go subscription.
+    // This preset is opt-in and disabled by default: no other provider reads the
+    // OpenCode account. It uses the account signed in through the OpenCode
+    // integration (`/connect` or `opencode auth login`), so no separate API key
+    // is needed. An explicit apiKey, if set, takes precedence.
+    // {
+    //   "package": "./plugins/reflex",
+    //   "options": {
+    //     "provider": "opencode-go",
+    //     "model": "jev-1.14"
     //   }
     // },
 

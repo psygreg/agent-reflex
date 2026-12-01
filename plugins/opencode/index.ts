@@ -8,6 +8,7 @@ type ProviderPreset =
   | "openrouter"
   | "vercel"
   | "opencode"
+  | "opencode-go"
   | "custom";
 
 // Default base URLs per provider preset. Every preset below serves the same
@@ -15,8 +16,12 @@ type ProviderPreset =
 // the local runtimes' System One APIs (llama.cpp's, Ollama's and LM Studio's
 // /v1/systemone endpoints — Ollama 0.35 and LM Studio 0.4.26 onwards), the
 // TypeSafe API (Jev), OpenRouter's System One surface, the Vercel AI Gateway's
-// TypeSafe-compatible surface and OpenCode Zen. "custom" (or an omitted
-// preset) needs an explicit baseURL.
+// TypeSafe-compatible surface, OpenCode Zen, and OpenCode Go's Jev endpoint.
+// "custom" (or an omitted preset) needs an explicit baseURL.
+//
+// "opencode-go" is opt-in: it reads the signed-in OpenCode account credential
+// through the plugin context instead of requiring an API key, so it stays
+// disabled unless the user selects that provider on purpose.
 const PRESET_BASE_URLS: Record<string, string | undefined> = {
   llamacpp: "http://127.0.0.1:8080/v1",
   ollama: "http://127.0.0.1:11434/v1",
@@ -25,6 +30,7 @@ const PRESET_BASE_URLS: Record<string, string | undefined> = {
   openrouter: "https://openrouter.ai/api/v1",
   vercel: "https://ai-gateway.vercel.sh/typesafe/v1",
   opencode: "https://opencode.ai/zen/v1",
+  "opencode-go": "https://opencode.ai/inference/go/systemone/v1",
 };
 
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -978,6 +984,7 @@ const SKILL_TOOL = "skill";
 type EffortDialect = "anthropic" | "openai" | "zai" | "mimo" | "gemini" | "qwen" | "kimi" | "grok" | "minimax" | "local";
 
 interface SystemOneConfig {
+  provider: ProviderPreset;
   baseURL: string;
   model: string;
   // Optional classifier fallback: retried once (same endpoint and key) when the
@@ -985,6 +992,11 @@ interface SystemOneConfig {
   // window closes.
   fallbackModel?: string;
   apiKey?: string;
+  // Resolves the bearer token at request time for providers that use the
+  // signed-in OpenCode account instead of a configured API key (OpenCode Go).
+  // It is only attached when that provider is explicitly selected, so the
+  // credential lookup is never reached by the default configuration.
+  resolveApiKey?: () => Promise<string | undefined>;
   debugLog?: string;
   // Tool exposure: "auto" (default) lets System One decide which tools the task
   // needs and drops the rest from the request; "all" disables filtering and keeps
@@ -1010,9 +1022,8 @@ interface SystemOneConfig {
   agentDocs: "auto" | "off";
 }
 
-// Resolves an {env:NAME} placeholder to the environment value. Matches the
-// resolveEnv helper in the mimocode/pi ports and ar_resolve_env in the shell
-// ports, so every agent resolves the same config string the same way.
+// Resolves an {env:NAME} placeholder to the environment value. The config
+// string is otherwise used as written.
 function resolveEnv(value: string | undefined): string | undefined {
   if (typeof value === "string") {
     const m = /^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value);
@@ -1032,6 +1043,7 @@ function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null
   const skillsOpt = (options.skillSuggestions as string | undefined) ?? (options.skills as string | undefined);
   const docsOpt = options.agentDocs as string | undefined;
   return {
+    provider,
     baseURL: baseURL.replace(/\/+$/, ""),
     model,
     fallbackModel: typeof options.fallbackModel === "string" ? options.fallbackModel : undefined,
@@ -1045,6 +1057,81 @@ function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null
 }
 
 const LOOP_DETECTION_DEFAULT: SystemOneConfig["loopDetection"] = "auto";
+
+// The OpenCode Go Jev preset has no standalone API key: its bearer token is the
+// access token of the OpenCode account signed in through the OpenCode
+// integration. The host exposes the active connection's credential to plugins,
+// so the token is read from there and cached in memory until it nears expiry.
+// This resolver is only attached for the explicitly selected "opencode-go"
+// provider; every other preset keeps its configured apiKey (or no auth).
+function createOpenCodeGoTokenProvider(ctx: any): () => Promise<string | undefined> {
+  let cached: { token: string; expires: number } | undefined;
+  let warned = false;
+
+  return async () => {
+    if (cached && cached.expires > Date.now() + 60_000) return cached.token;
+
+    const connection =
+      (await ctx?.integration?.connection?.active?.("opencode")) ??
+      (await ctx?.integration?.connection?.active?.("opencode-go"));
+    if (!connection) {
+      if (!warned) {
+        warned = true;
+        console.warn(
+          "[System One]: OpenCode Go selected but no OpenCode account is connected. " +
+            "Sign in with the OpenCode integration or set an apiKey.",
+        );
+      }
+      return undefined;
+    }
+
+    const credential = await ctx.integration.connection.resolve(connection);
+    if (!credential) return undefined;
+
+    // A key credential (a personal OpenCode API key) works the same way.
+    if (credential.type === "key" && credential.key) {
+      cached = { token: credential.key, expires: Number.MAX_SAFE_INTEGER };
+      return credential.key;
+    }
+
+    if (credential.type === "oauth" && credential.access) {
+      const expires = Number(credential.expires) || 0;
+      if (expires > 0 && expires <= Date.now() + 60_000 && !warned) {
+        warned = true;
+        console.warn(
+          "[System One]: The OpenCode Go credential is expired. " +
+            "Sign in again with the OpenCode integration; requests continue unauthenticated until then.",
+        );
+      }
+      cached = { token: credential.access, expires };
+      return credential.access;
+    }
+
+    return undefined;
+  };
+}
+
+// Bearer token for a System One request: the configured apiKey wins, then the
+// selected provider's account-based resolver. Undefined keeps the request
+// unauthenticated (fail-open) instead of throwing.
+async function systemOneApiKey(config: SystemOneConfig): Promise<string | undefined> {
+  if (config.apiKey) return config.apiKey;
+  if (!config.resolveApiKey) return undefined;
+  try {
+    return await config.resolveApiKey();
+  } catch (error: any) {
+    console.warn(`[System One]: OpenCode account credential unavailable (${error?.message ?? error}).`);
+    return undefined;
+  }
+}
+
+async function systemOneHeaders(config: SystemOneConfig): Promise<Record<string, string>> {
+  const apiKey = await systemOneApiKey(config);
+  return {
+    "Content-Type": "application/json",
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+  };
+}
 
 function contentToText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -1103,8 +1190,9 @@ function latestUserPromptKey(messages: any[]): string {
 }
 
 // Asks a yes/no question to a System One endpoint (the local runtimes' System One
-// API, the TypeSafe API, OpenRouter, the Vercel AI Gateway or OpenCode Zen — all
-// serve the same shape at <baseURL>/systemone) and returns P(YES) in [0, 1].
+// API, the TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen or
+// OpenCode Go — all serve the same shape at <baseURL>/systemone) and returns
+// P(YES) in [0, 1].
 // Returns null when the model gives no usable number. System One models return
 // typed decisions, never text, so every classifier request uses this shape.
 // When the primary model rejects the request (e.g. a limited-time free model
@@ -1114,10 +1202,7 @@ async function askSystemOne(config: SystemOneConfig, state: string, question: st
   const ask = async (model: string): Promise<number | null> => {
     const response = await fetch(`${config.baseURL}/systemone`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(config.apiKey ? { "Authorization": `Bearer ${config.apiKey}` } : {}),
-      },
+      headers: await systemOneHeaders(config),
       body: JSON.stringify({
         model,
         state,
@@ -1169,10 +1254,7 @@ async function askSystemOneMany(config: SystemOneConfig, state: string, question
 
     const response = await fetch(`${config.baseURL}/systemone`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(config.apiKey ? { "Authorization": `Bearer ${config.apiKey}` } : {}),
-      },
+      headers: await systemOneHeaders(config),
       body: JSON.stringify({ model, state, questions }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
@@ -1298,10 +1380,7 @@ async function askSystemOneChoice(
   const ask = async (model: string): Promise<ChoiceAnswer | null> => {
     const response = await fetch(`${config.baseURL}/systemone`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(config.apiKey ? { "Authorization": `Bearer ${config.apiKey}` } : {}),
-      },
+      headers: await systemOneHeaders(config),
       body: JSON.stringify({
         model,
         state,
@@ -1367,10 +1446,7 @@ async function askSystemOneChoiceMany(
     }
     const response = await fetch(`${config.baseURL}/systemone`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(config.apiKey ? { "Authorization": `Bearer ${config.apiKey}` } : {}),
-      },
+      headers: await systemOneHeaders(config),
       body: JSON.stringify({ model, state, questions }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
@@ -2004,89 +2080,6 @@ function buildArgsFromSchema(schema: any, task: string, target: string): { args:
   }
 
   return { args, missing, fallback: false };
-}
-
-// Tool-call pairing: a provider request must keep an assistant message with
-// tool_calls together with its matching tool result(s). If compaction keeps one
-// half while folding the other into the digest, the API rejects the request
-// with "Cannot resolve tool name for tool_call_id=...". These helpers identify
-// which tool-call ids a message participates in, so both halves can be treated
-// as atomic (either both survive verbatim or both fold into the digest).
-function toolCallLinkIds(msg: any): string[] {
-  const ids: string[] = [];
-  const messageToolId = msg?.tool_call_id ?? msg?.toolCallId ?? msg?.tool_use_id ?? msg?.toolUseId;
-  if (messageToolId) ids.push(String(messageToolId));
-  for (const call of msg?.tool_calls ?? []) {
-    const id = call?.id ?? call?.tool_call_id;
-    if (id) ids.push(String(id));
-  }
-  const parts = Array.isArray(msg?.content) ? msg.content : [];
-  for (const p of parts) {
-    if (!["tool_use", "tool-call", "tool_result", "tool-result"].includes(String(p?.type))) continue;
-    const id = p?.id ?? p?.tool_call_id ?? p?.tool_use_id ?? p?.toolCallId ?? p?.toolUseId;
-    if (id) ids.push(String(id));
-  }
-  return ids;
-}
-
-function isToolCallPairMember(msg: any): boolean {
-  if (msg?.role === "tool") return true;
-  if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) return true;
-  const parts = Array.isArray(msg?.content) ? msg.content : [];
-  return parts.some((p: any) => ["tool_use", "tool-call", "tool_result", "tool-result"].includes(String(p?.type)));
-}
-
-// Expands a preserved-index set so no tool-call pair is ever split: every
-// preserved pair member drags in the messages sharing its tool-call ids, and
-// pair members whose partner already sits in the keep window are forced in too.
-// `pairMembers` must cover ALL messages (distant past + recent window).
-// NOTE: the opencode compaction no longer calls this — preserved copies are
-// stripped of tool parts entirely (see preservedVerbatimCopy), so no pair can
-// be split by preservation; dropOrphanToolParts remains the validity guard.
-// Kept for the mimocode port and any future consumer that preserves pair
-// halves verbatim instead of stripping them.
-function closeToolCallPairs(
-  preservedIdx: Set<number>,
-  distantPast: any[],
-  recentPast: any[]
-): void {
-  const all = [...distantPast, ...recentPast];
-  // A call and its result share one tool-call id, so an id maps to EVERY message
-  // that carries it (both halves), not just the last one. Keeping only the last
-  // index would hide the distant half of a pair whose result sits in the recent
-  // window, dropping the call while sending its result -> orphaned result.
-  const idToIdx = new Map<string, number[]>();
-  for (let i = 0; i < all.length; i++) {
-    for (const id of toolCallLinkIds(all[i])) {
-      const list = idToIdx.get(id);
-      if (list) list.push(i);
-      else idToIdx.set(id, [i]);
-    }
-  }
-  // Pairs cut by the keep-window boundary: the recent half is always sent, so
-  // the distant half must survive verbatim as well.
-  for (let j = distantPast.length; j < all.length; j++) {
-    for (const id of toolCallLinkIds(all[j])) {
-      for (const i of idToIdx.get(id) ?? []) {
-        if (i < distantPast.length) preservedIdx.add(i);
-      }
-    }
-  }
-  // Fixpoint: a preserved call's result is preserved, and that result's call too.
-  let grown = true;
-  while (grown) {
-    grown = false;
-    for (const i of [...preservedIdx]) {
-      for (const id of toolCallLinkIds(all[i])) {
-        for (const j of idToIdx.get(id) ?? []) {
-          if (!preservedIdx.has(j)) {
-            preservedIdx.add(j);
-            grown = true;
-          }
-        }
-      }
-    }
-  }
 }
 
 const CALL_PART_TYPES = ["tool_use", "tool-call"];
@@ -2735,6 +2728,13 @@ export default Plugin.define({
     if (!config) {
       console.warn("[System One Orchestrator]: Missing 'model' or 'baseURL' in plugin options. Orchestration disabled.");
       return;
+    }
+    // OpenCode Go's decision models are sold through the OpenCode account, not a
+    // separate API key. Resolve its bearer token from the signed-in integration
+    // only when that provider was explicitly selected; every other preset is
+    // untouched.
+    if (config.provider === "opencode-go" && !config.apiKey) {
+      config.resolveApiKey = createOpenCodeGoTokenProvider(ctx);
     }
 
     // DEPRECATED options, accepted for compatibility and ignored:
