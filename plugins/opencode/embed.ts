@@ -1,0 +1,1631 @@
+// Embedding-model features.
+//
+// The OpenAI-compatible embeddings client plus the semantic answer cache,
+// long-term memory, semantic search and semantic tool retrieval built on it.
+
+import { EMBEDDINGS_TIMEOUT_MS, SEMANTIC_CACHE_TTL_MS } from "./provider";
+import type { EmbeddingsConfig, SystemOneConfig } from "./provider";
+import {
+  DIGEST_BUCKETS,
+  MEMORY_FORGET_TOOL,
+  askSystemOneManyChunked,
+  buildHistoryDigest,
+  contentToText,
+  historyMessageKey,
+  isFoldBlock,
+  isStructuralMessage,
+  proseOfMessage,
+} from "./decision";
+import type { ToolExposurePlan } from "./decision";
+
+export const EMBEDDINGS_MAX_BATCH = 16;
+export const EMBEDDINGS_MAX_INPUT_CHARS = 8_000;
+export const EMBEDDINGS_CACHE_MAX = 8_000;
+// A failed endpoint is not hammered on every model call: after a failure the
+// client waits this long before trying again. Retrieval then fails open.
+export const EMBEDDINGS_RETRY_MS = 30_000;
+
+// Long-term project memory (.ai/LONGTERM.md): chunking and rendering bounds.
+export const MEMORY_MAX_CHARS = 1_800;
+export const MEMORY_CHUNK_CHARS = 900;
+export const MEMORY_FACT_MAX_CHARS = 500;
+export const MEMORY_MAX_CHUNKS = 2_000;
+export const MEMORY_MAX_FILE_BYTES = 2 * 1024 * 1024;
+// Automatic capture independent of compaction. A long single-turn agent loop
+// (one user message, dozens of tool continuations) never reaches the
+// compaction path, but it still has durable facts worth memory. The capture
+// pass keeps the newest messages out of the extraction window, batches the
+// older prose, and runs the same digest primitive the compaction fold uses.
+export const MEMORY_CAPTURE_KEEP_RECENT = 20;
+export const MEMORY_CAPTURE_BATCH_MIN = 6;
+export const MEMORY_CAPTURE_BATCH_CHARS = 6_000;
+export const MEMORY_CAPTURE_MAX_PENDING = 60;
+
+// Memory maintenance. There are two removal paths:
+//  - the reflex_forget tool removes a fact the model names explicitly (exact,
+//    substring, or semantic candidates when the wording differs);
+//  - an explicitly remembered fact can supersede related stored facts. The
+//    candidate pairs are narrowed with embeddings first, then one classifier
+//    question per pair decides whether the older fact would now mislead future
+//    work. Only pairs above the confirmation threshold are deleted.
+// Background capture and compaction never delete contradictions on their own:
+// their facts come from older turns, so a newer stored fact is the safer one.
+export const MEMORY_PRUNE_MIN_SIMILARITY = 0.55;
+export const MEMORY_PRUNE_CONFIRM_SCORE = 0.85;
+export const MEMORY_PRUNE_MAX_SCAN = 400;
+export const MEMORY_PRUNE_MAX_NEW_FACTS = 8;
+export const MEMORY_PRUNE_MAX_PER_FACT = 3;
+export const MEMORY_PRUNE_MAX_PAIRS = 12;
+export const MEMORY_FORGET_MIN_SIMILARITY = 0.55;
+export const MEMORY_FORGET_MAX_SCAN = 500;
+export const MEMORY_FORGET_MAX_CANDIDATES = 5;
+
+// Semantic code/docs search bounds. The index is built on first use and then
+// refreshed incrementally (files whose mtime/size did not change keep their
+// vectors), so repeated searches do not re-embed the repository.
+export const SEARCH_FILE_MAX_BYTES = 512 * 1024;
+export const SEARCH_TOTAL_CHARS = 6 * 1024 * 1024;
+export const SEARCH_CHUNK_CHARS = 2_400;
+export const SEARCH_CHUNK_OVERLAP_LINES = 8;
+export const SEARCH_DEFAULT_TOP_K = 6;
+export const SEARCH_MAX_TOP_K = 20;
+export const SEARCH_INDEX_TTL_MS = 60 * 1_000;
+// ============ EMBEDDINGS CLIENT ============
+// One small OpenAI-compatible client shared by every semantic feature. Vectors
+// are L2-normalized on arrival, so cosine similarity is a plain dot product.
+// Embeddings are cached by text content; a prompt is the only input that
+// changes between requests, while tool descriptions and memory chunks are
+// embedded once and then served from memory.
+
+// Stable non-cryptographic key for cache lookups (FNV-1a, two accumulators so
+// long texts do not collide through a single 32-bit state).
+export function hashText(text: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a ^= c;
+    a = Math.imul(a, 0x01000193);
+    b ^= c + i;
+    b = Math.imul(b, 0x85ebca6b);
+  }
+  return `${(a >>> 0).toString(36)}${(b >>> 0).toString(36)}`;
+}
+
+export function normalizeVector(vector: ArrayLike<number>): number[] | null {
+  const out = Array.from(vector, (v) => Number(v));
+  if (out.length === 0 || out.some((v) => !Number.isFinite(v))) return null;
+  let norm = 0;
+  for (const v of out) norm += v * v;
+  norm = Math.sqrt(norm);
+  if (!Number.isFinite(norm) || norm === 0) return null;
+  return out.map((v) => v / norm);
+}
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  if (a.length !== b.length) return 0;
+  let dot = 0;
+  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+  return dot;
+}
+
+export function embeddingInput(text: string): string {
+  return String(text ?? "").replace(/\s+/g, " ").trim().slice(0, EMBEDDINGS_MAX_INPUT_CHARS);
+}
+
+export interface EmbeddingClient {
+  readonly config: EmbeddingsConfig;
+  embed(texts: string[]): Promise<Array<number[] | null>>;
+  embedOne(text: string): Promise<number[] | null>;
+}
+
+export function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient {
+  const cache = new Map<string, number[]>();
+  let resolvedModel: string | undefined = config.model;
+  let modelDiscovery: Promise<string | undefined> | null = null;
+  let unavailableUntil = 0;
+  let warned = false;
+  let announced = false;
+
+  const headers = (): Record<string, string> => ({
+    "Content-Type": "application/json",
+    ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+  });
+
+  const remember = (key: string, vector: number[]) => {
+    cache.set(key, vector);
+    while (cache.size > EMBEDDINGS_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  };
+
+  const discoverModel = async (): Promise<string | undefined> => {
+    if (resolvedModel) return resolvedModel;
+    if (!modelDiscovery) {
+      modelDiscovery = (async () => {
+        try {
+          const response = await fetch(`${config.baseURL}/models`, {
+            headers: headers(),
+            signal: AbortSignal.timeout(config.timeoutMs ?? EMBEDDINGS_TIMEOUT_MS),
+          });
+          if (!response.ok) return undefined;
+          const data = (await response.json()) as any;
+          const first = data?.data?.[0] ?? data?.models?.[0];
+          const id = first?.id ?? first?.model ?? first?.name;
+          return typeof id === "string" && id ? id : undefined;
+        } catch {
+          return undefined;
+        }
+      })();
+    }
+    resolvedModel = await modelDiscovery;
+    // A failed discovery must be retried after the client's cooldown rather
+    // than pinning "no model" for the whole process lifetime.
+    if (!resolvedModel) modelDiscovery = null;
+    return resolvedModel;
+  };
+
+  const requestBatch = async (texts: string[]): Promise<Array<number[] | null>> => {
+    const model = await discoverModel();
+    if (!model) throw new Error("no embeddings model configured or discoverable at <baseURL>/models");
+
+    const response = await fetch(`${config.baseURL}/embeddings`, {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ model, input: texts }),
+      signal: AbortSignal.timeout(config.timeoutMs ?? EMBEDDINGS_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(`embeddings endpoint ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+    }
+
+    const data = (await response.json()) as any;
+    const rows: any[] = Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.embeddings)
+        ? data.embeddings
+        : Array.isArray(data)
+          ? data
+          : [];
+    const ordered = rows
+      .map((row, index) => ({ row, index: Number.isFinite(Number(row?.index)) ? Number(row.index) : index }))
+      .sort((a, b) => a.index - b.index);
+
+    return texts.map((_, i) => {
+      const embedding = ordered[i]?.row?.embedding ?? ordered[i]?.row;
+      return Array.isArray(embedding) ? normalizeVector(embedding) : null;
+    });
+  };
+
+  const embed = async (texts: string[]): Promise<Array<number[] | null>> => {
+    if (texts.length === 0) return [];
+    const prepared = texts.map(embeddingInput);
+    const keys = prepared.map((text) => (text ? hashText(text) : ""));
+    const out: Array<number[] | null> = prepared.map((text, i) => (text ? cache.get(keys[i]) ?? null : null));
+
+    // Only texts not already cached need the endpoint.
+    const missing = new Set<string>();
+    for (let i = 0; i < prepared.length; i++) {
+      if (!prepared[i] || out[i]) continue;
+      missing.add(keys[i]);
+    }
+    if (missing.size === 0) return out;
+
+    if (Date.now() < unavailableUntil) return out;
+
+    const textByKey = new Map<string, string>();
+    for (let i = 0; i < prepared.length; i++) {
+      if (prepared[i] && !out[i]) textByKey.set(keys[i], prepared[i]);
+    }
+    const missingEntries = [...textByKey.entries()];
+    const batches: Array<Array<[string, string]>> = [];
+    for (let offset = 0; offset < missingEntries.length; offset += EMBEDDINGS_MAX_BATCH) {
+      batches.push(missingEntries.slice(offset, offset + EMBEDDINGS_MAX_BATCH));
+    }
+
+    try {
+      // A handful of requests in flight keeps first-use indexing of a real
+      // repository from serializing hundreds of small round-trips.
+      let next = 0;
+      const workers = Array.from({ length: Math.min(4, batches.length) }, async () => {
+        for (;;) {
+          const batch = batches[next++];
+          if (!batch) return;
+          const vectors = await requestBatch(batch.map(([, text]) => text));
+          vectors.forEach((vector, i) => {
+            if (vector) remember(batch[i][0], vector);
+          });
+        }
+      });
+      await Promise.all(workers);
+      if (!announced) {
+        announced = true;
+        console.log(`[System One Embeddings]: Connected to ${config.baseURL} (model ${await discoverModel()}).`);
+      }
+    } catch (error: any) {
+      // Fail open: retrieval simply contributes nothing while the endpoint is
+      // unavailable, and is retried after a short cooldown.
+      unavailableUntil = Date.now() + EMBEDDINGS_RETRY_MS;
+      if (!warned) {
+        warned = true;
+        console.warn(
+          `[System One Embeddings]: ${config.baseURL} is unavailable (${error?.message ?? error}); semantic features stay disabled for ${Math.round(EMBEDDINGS_RETRY_MS / 1000)}s.`,
+        );
+      }
+      return texts.map(() => null);
+    }
+
+    return prepared.map((text, i) => (text ? cache.get(keys[i]) ?? null : null));
+  };
+
+  return {
+    config,
+    embed,
+    async embedOne(text: string): Promise<number[] | null> {
+      const results = await embed([text]);
+      return results[0] ?? null;
+    },
+  };
+}
+
+// ============ SEMANTIC ANSWER CACHE ============
+// Optional and off by default. The opening turn of a conversation is the only
+// cacheable shape: no assistant/tool history, a plain-text user question, and
+// the same model, system prompt and tool definitions as the request that
+// stored the answer. Near-duplicate questions (cosine >= threshold) return the
+// stored plain-text answer without calling the provider at all. Answers that
+// contain a tool call are never stored.
+
+export interface SemanticCacheEntry {
+  scope: string;
+  query: string;
+  vector: number[];
+  answer: string;
+  createdAt: number;
+}
+
+// Shared by every wrapper instance: the language hook may run once per model
+// load or per request depending on the host, and the cache must survive either.
+export const semanticCacheEntries: SemanticCacheEntry[] = [];
+// Avoid stacking proxies if the host feeds a model back through the hook: a
+// wrapper can be reused for the same underlying model instance.
+export const semanticCacheWrappers = new WeakMap<object, any>();
+
+export const CACHED_USAGE = {
+  inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 0, text: 0, reasoning: 0 },
+};
+
+export interface SemanticCacheRequestInfo {
+  query: string;
+  scope: string;
+}
+
+export function cachedRequestInfo(
+  options: any,
+  modelId: string,
+  project: string,
+  provider: string,
+): SemanticCacheRequestInfo | null {
+  const prompt = Array.isArray(options?.prompt) ? options.prompt : [];
+  if (prompt.length === 0) return null;
+
+  const users = prompt.filter((message: any) => message?.role === "user");
+  const hasHistory = prompt.some((message: any) => message?.role === "assistant" || message?.role === "tool");
+  if (hasHistory || users.length !== 1) return null;
+
+  const parts = Array.isArray(users[0]?.content) ? users[0].content : [];
+  if (parts.length === 0 || !parts.every((part: any) => part?.type === "text")) return null;
+  const query = parts.map((part: any) => String(part?.text ?? "")).join("\n").trim();
+  if (!query || query.length > 4_000) return null;
+
+  const system = prompt
+    .filter((message: any) => message?.role === "system")
+    .map((message: any) => String(message?.content ?? ""))
+    .join("\n");
+  const tools = (Array.isArray(options?.tools) ? options.tools : [])
+    .map((tool: any) => `${String(tool?.name ?? "")}:${String(tool?.description ?? "")}`)
+    .sort()
+    .join("\n");
+  const sampling = {
+    maxOutputTokens: options?.maxOutputTokens,
+    temperature: options?.temperature,
+    topP: options?.topP,
+    topK: options?.topK,
+    responseFormat: options?.responseFormat,
+    stopSequences: options?.stopSequences,
+  };
+  let samplingKey: string;
+  try {
+    samplingKey = JSON.stringify(sampling);
+  } catch {
+    samplingKey = "";
+  }
+  return { query, scope: hashText(`${project}\n${provider}\n${modelId}\n${system}\n${samplingKey}\n${tools}`) };
+}
+
+export function textFromGenerateResult(result: any): string {
+  const content = Array.isArray(result?.content) ? result.content : [];
+  if (content.some((part: any) => part?.type !== "text" && part?.type !== "reasoning")) return "";
+  return content
+    .filter((part: any) => part?.type === "text" && typeof part?.text === "string")
+    .map((part: any) => part.text)
+    .join("")
+    .trim();
+}
+
+export function syntheticGenerateResult(answer: string): any {
+  return {
+    content: [{ type: "text", text: answer }],
+    finishReason: { unified: "stop", raw: "stop" },
+    usage: CACHED_USAGE,
+    warnings: [],
+  };
+}
+
+export function syntheticTextStream(answer: string): ReadableStream<any> {
+  const id = `semantic-cache-${hashText(answer)}`;
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id });
+      controller.enqueue({ type: "text-delta", id, delta: answer });
+      controller.enqueue({ type: "text-end", id });
+      controller.enqueue({
+        type: "finish",
+        usage: CACHED_USAGE,
+        finishReason: { unified: "stop", raw: "stop" },
+      });
+      controller.close();
+    },
+  });
+}
+
+// Wraps a LanguageModelV3 so its doGenerate/doStream paths consult the semantic
+// cache. A miss delegates to the real model and stores the plain-text answer;
+// tool-call answers are ignored, so the cache never replays a tool invocation.
+export function wrapLanguageModelWithSemanticCache(
+  model: any,
+  client: EmbeddingClient,
+  cfg: EmbeddingsConfig,
+  project: string,
+): any {
+  if (!model || typeof model !== "object") return model;
+  const existing = semanticCacheWrappers.get(model);
+  if (existing) return existing;
+
+  const prune = () => {
+    const cutoff = Date.now() - SEMANTIC_CACHE_TTL_MS;
+    for (let i = semanticCacheEntries.length - 1; i >= 0; i--) {
+      if (semanticCacheEntries[i].createdAt < cutoff) semanticCacheEntries.splice(i, 1);
+    }
+    while (semanticCacheEntries.length > cfg.cacheMaxEntries) semanticCacheEntries.shift();
+  };
+
+  const lookup = async (info: SemanticCacheRequestInfo): Promise<{ answer?: string; vector: number[] | null }> => {
+    prune();
+    // Nothing stored yet: skip the embedding call entirely, the miss path will
+    // embed only when it actually has an answer worth storing.
+    if (semanticCacheEntries.length === 0) return { vector: null };
+    const vector = await client.embedOne(info.query);
+    if (!vector) return { vector: null };
+    let best: { entry: SemanticCacheEntry; score: number } | null = null;
+    for (const entry of semanticCacheEntries) {
+      if (entry.scope !== info.scope) continue;
+      const score = cosineSimilarity(vector, entry.vector);
+      if (!best || score > best.score) best = { entry, score };
+    }
+    if (best && best.score >= cfg.cacheThreshold) return { answer: best.entry.answer, vector };
+    return { vector };
+  };
+
+  const store = (info: SemanticCacheRequestInfo, vector: number[], answer: string) => {
+    const text = answer.trim();
+    if (!text) return;
+    semanticCacheEntries.push({ scope: info.scope, query: info.query, vector, answer: text, createdAt: Date.now() });
+    prune();
+    console.log(`[System One Cache]: Stored answer for a future near-duplicate query (${semanticCacheEntries.length} entries).`);
+  };
+
+  const doGenerate = async (options: any): Promise<any> => {
+    const info = cachedRequestInfo(options, String(model.modelId ?? ""), project, String(model.provider ?? ""));
+    let vector: number[] | null = null;
+    if (info) {
+      const hit = await lookup(info);
+      vector = hit.vector;
+      if (hit.answer) {
+        console.log("[System One Cache]: Reused a cached answer (generate), provider call skipped.");
+        return syntheticGenerateResult(hit.answer);
+      }
+    }
+
+    const result = await model.doGenerate(options);
+    if (info && result?.finishReason?.unified === "stop") {
+      const answer = textFromGenerateResult(result);
+      if (answer) {
+        const storedVector = vector ?? (await client.embedOne(info.query));
+        if (storedVector) store(info, storedVector, answer);
+      }
+    }
+    return result;
+  };
+
+  const doStream = async (options: any): Promise<any> => {
+    const info = cachedRequestInfo(options, String(model.modelId ?? ""), project, String(model.provider ?? ""));
+    let vector: number[] | null = null;
+    if (info) {
+      const hit = await lookup(info);
+      vector = hit.vector;
+      if (hit.answer) {
+        console.log("[System One Cache]: Reused a cached answer (stream), provider call skipped.");
+        return { stream: syntheticTextStream(hit.answer) };
+      }
+    }
+
+    const result = await model.doStream(options);
+    if (!info || !result?.stream || typeof result.stream.tee !== "function") return result;
+
+    // Tee: the consumer receives one branch untouched while the other is
+    // drained to collect the plain text for the cache.
+    const [visible, background] = result.stream.tee();
+    void (async () => {
+      const reader = background.getReader();
+      let text = "";
+      let toolCall = false;
+      let finish: string | null = null;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const part = value as any;
+          if (part?.type === "text-delta") text += String(part.delta ?? "");
+          else if (part?.type === "tool-input-start" || part?.type === "tool-call" || part?.type === "tool-result") toolCall = true;
+          else if (part?.type === "finish") finish = String(part?.finishReason?.unified ?? "");
+        }
+      } catch {
+        return;
+      }
+      if (toolCall || finish !== "stop" || !text.trim()) return;
+      const storedVector = vector ?? (await client.embedOne(info.query));
+      if (storedVector) store(info, storedVector, text);
+    })().catch(() => {
+      // The cache must never affect a stream the model is already producing.
+    });
+
+    return { ...result, stream: visible };
+  };
+
+  // Proxy so any provider-specific surface beyond the three core members still
+  // reaches the real model.
+  const wrapped = new Proxy(model, {
+    get(target, property, receiver) {
+      if (property === "doGenerate") return doGenerate;
+      if (property === "doStream") return doStream;
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  semanticCacheWrappers.set(model, wrapped);
+  semanticCacheWrappers.set(wrapped as object, wrapped);
+  return wrapped;
+}
+
+// ============ LONG-TERM PROJECT MEMORY (.ai/LONGTERM.md) ============
+// A repository that carries a .ai/ directory can keep durable project facts in
+// .ai/LONGTERM.md. The file stays human-readable Markdown: every `##` section is
+// a memory chunk. New facts are appended by the compaction fold (old turns,
+// compressed into the structured digest) and by the reflex_remember tool (an
+// explicit user preference or learned fact). At each new user request the
+// prompt is embedded, the closest chunks are retrieved, and only those are
+// injected — the whole file is never carried in context.
+//
+// The directory is the switch: without .ai/ the feature does nothing and never
+// creates files. Retrieval is fail-open to silence.
+
+export const LONGTERM_HEADER =
+  "# LONGTERM\n\n" +
+  "<!-- Project long-term memory read by agent-reflex. Facts are appended automatically and can be edited by hand. -->\n";
+
+export interface LongTermChunk {
+  title: string;
+  text: string;
+}
+
+export const longTermCache = new Map<string, { mtimeMs: number; size: number; chunks: LongTermChunk[] }>();
+export const memoryWriteQueues = new Map<string, Promise<void>>();
+
+// Per-session progress for the automatic capture pass. `captured` holds message
+// identities already summarized into LONGTERM.md; `pending` holds aged-out prose
+// waiting for a batch; `inFlight` prevents two continuations from running the
+// same digest concurrently.
+export interface MemoryCaptureState {
+  captured: Set<string>;
+  pending: Array<{ key: string; msg: any }>;
+  pendingKeys: Set<string>;
+  inFlight: boolean;
+}
+
+export const memoryCaptureBySession = new Map<string, MemoryCaptureState>();
+
+// Resolves the project's .ai/ directory, or undefined when the repository does
+// not opt in. Only a directory counts: a stray file named .ai never enables it.
+export async function projectAIDirectory(root: string | undefined): Promise<string | undefined> {
+  if (!root) return undefined;
+  try {
+    const { stat } = await import("node:fs/promises");
+    if ((await stat(`${root}/.ai`)).isDirectory()) return `${root}/.ai`;
+  } catch {
+    // no .ai directory: memory stays off for this project
+  }
+  return undefined;
+}
+
+// Creates the memory file as soon as a .ai/ project opts in. A header-only
+// file is intentional: it makes the feature visible and gives the automatic
+// capture pass a destination, without inventing facts. An existing file (even
+// a user-edited one) is never touched. A repo without .ai/ is never changed.
+export async function ensureProjectMemoryFile(root: string | undefined): Promise<boolean> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return false;
+  const file = `${dir}/LONGTERM.md`;
+  try {
+    const { stat, writeFile } = await import("node:fs/promises");
+    try {
+      const info = await stat(file);
+      if (info.isFile()) return true;
+    } catch {
+      // absent: create it below
+    }
+    await writeFile(file, LONGTERM_HEADER, { flag: "wx" }).catch((error: any) => {
+      // Another process may have created it between stat and write.
+      if (error?.code !== "EEXIST") throw error;
+    });
+    console.log(`[System One Memory]: Created ${file}.`);
+    return true;
+  } catch (error: any) {
+    console.warn(`[System One Memory]: Could not create ${file} (${error?.message ?? error}).`);
+    return false;
+  }
+}
+
+// Splits a Markdown memory file into chunks. Section headings are titles; the
+// body is split into paragraph-sized chunks so a long section still retrieves
+// at paragraph granularity. HTML comments (the managed-file notice) are ignored.
+export function parseMemoryChunks(markdown: string): LongTermChunk[] {
+  const clean = markdown.replace(/<!--[\s\S]*?-->/g, "");
+  const sections: Array<{ title: string; lines: string[] }> = [];
+  let current: { title: string; lines: string[] } | null = null;
+
+  for (const line of clean.split(/\r?\n/)) {
+    const heading = /^##\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      if (current) sections.push(current);
+      current = { title: heading[1], lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  if (current) sections.push(current);
+
+  // A file with no `##` sections still works: its text becomes one section,
+  // with the top-level `# LONGTERM` heading dropped.
+  if (sections.length === 0) {
+    const body = clean.replace(/^#\s+.*$/m, "").trim();
+    if (body) sections.push({ title: "General", lines: body.split(/\r?\n/) });
+  }
+
+  const chunks: LongTermChunk[] = [];
+  const seen = new Set<string>();
+  const push = (title: string, text: string) => {
+    const value = text.trim();
+    if (!value) return;
+    const key = `${title}\n${value}`.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    chunks.push({ title, text: value });
+  };
+
+  for (const section of sections) {
+    const body = section.lines.join("\n").trim();
+    if (!body) continue;
+    const blocks = body.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
+    if (blocks.length === 0) continue;
+
+    // A section written as a bullet list is split per bullet, so a remembered
+    // fact retrieves on its own instead of dragging its neighbours along.
+    const bulletLines = blocks
+      .flatMap((block) => block.split(/\r?\n/))
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (bulletLines.length > 0 && bulletLines.every((line) => /^[-*+]\s+/.test(line))) {
+      for (const line of bulletLines) push(section.title, line.replace(/^[-*+]\s+/, ""));
+      continue;
+    }
+
+    let buffer = "";
+    const flush = () => {
+      const text = buffer.trim();
+      buffer = "";
+      if (!text) return;
+      push(section.title, text);
+    };
+    for (const block of blocks) {
+      if (buffer && buffer.length + block.length + 2 > MEMORY_CHUNK_CHARS) flush();
+      buffer = buffer ? `${buffer}\n${block}` : block;
+      while (buffer.length > MEMORY_CHUNK_CHARS * 2) {
+        push(section.title, buffer.slice(0, MEMORY_CHUNK_CHARS));
+        buffer = buffer.slice(MEMORY_CHUNK_CHARS);
+      }
+    }
+    flush();
+  }
+  return chunks.slice(0, MEMORY_MAX_CHUNKS);
+}
+
+// A removable unit of the memory file: one bullet (the format the plugin
+// writes) or one paragraph (a hand-edited fact). `start` and `end` are line
+// indexes into the original text, so removal can leave every other line
+// untouched.
+export interface MemoryUnit {
+  start: number;
+  end: number;
+  text: string;
+  bullet: boolean;
+}
+
+export const MEMORY_BULLET_RE = /^(?:[-*+]|\d+[.)])\s+/;
+
+export function parseMemoryUnits(markdown: string): MemoryUnit[] {
+  const lines = markdown.split(/\r?\n/);
+  const units: MemoryUnit[] = [];
+  let inComment = false;
+  let paragraph: { start: number; lines: string[] } | null = null;
+
+  const flushParagraph = () => {
+    if (!paragraph) return;
+    const text = paragraph.lines.join("\n").trim();
+    if (text) {
+      units.push({
+        start: paragraph.start,
+        end: paragraph.start + paragraph.lines.length,
+        text,
+        bullet: false,
+      });
+    }
+    paragraph = null;
+  };
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index].trim();
+    if (inComment) {
+      if (line.includes("-->")) inComment = false;
+      continue;
+    }
+    if (line.startsWith("<!--")) {
+      flushParagraph();
+      if (!line.includes("-->")) inComment = true;
+      continue;
+    }
+    if (!line) {
+      flushParagraph();
+      continue;
+    }
+    if (/^#{1,6}\s+/.test(line)) {
+      flushParagraph();
+      // Headings separate units; `###`+ stay inside their `##` section, so
+      // bullets below them remain removable rather than being skipped.
+      continue;
+    }
+    if (MEMORY_BULLET_RE.test(line)) {
+      flushParagraph();
+      units.push({
+        start: index,
+        end: index + 1,
+        text: line.replace(MEMORY_BULLET_RE, "").trim(),
+        bullet: true,
+      });
+      continue;
+    }
+    if (!paragraph) paragraph = { start: index, lines: [] };
+    paragraph.lines.push(line);
+  }
+  flushParagraph();
+  return units.filter((unit) => unit.text.length > 0);
+}
+
+// Rewrites the memory file without the given units. A `##` section left with
+// only headings or blank lines is dropped, blank runs are collapsed, and every
+// other line stays intact apart from line-ending normalization and whitespace
+// cleanup at the end.
+export function removeMemoryUnits(markdown: string, units: MemoryUnit[]): string {
+  const lines = markdown.split(/\r?\n/);
+  const remove = new Set<number>();
+  for (const unit of units) {
+    for (let index = unit.start; index < unit.end; index++) remove.add(index);
+  }
+  const remaining = lines.filter((_, index) => !remove.has(index));
+
+  const kept: string[] = [];
+  for (let index = 0; index < remaining.length; ) {
+    const line = remaining[index];
+    if (/^##\s+/.test(line)) {
+      let end = index + 1;
+      while (end < remaining.length && !/^#{1,2}\s+/.test(remaining[end])) end++;
+      const body = remaining.slice(index + 1, end);
+      const hasContent = body.some((entry) => entry.trim() && !/^#{1,6}\s+/.test(entry.trim()));
+      if (!hasContent) {
+        index = end;
+        continue;
+      }
+      kept.push(...remaining.slice(index, end));
+      index = end;
+      continue;
+    }
+    kept.push(line);
+    index++;
+  }
+
+  const collapsed: string[] = [];
+  for (const line of kept) {
+    if (!line.trim() && collapsed.length > 0 && !collapsed[collapsed.length - 1].trim()) continue;
+    collapsed.push(line);
+  }
+  while (collapsed.length > 0 && !collapsed[collapsed.length - 1].trim()) collapsed.pop();
+  return `${collapsed.join("\n")}\n`;
+}
+
+// The closest stored facts to a free-form query. Used only to point the model
+// at the exact text when reflex_forget cannot find a literal match; semantic
+// similarity alone never deletes anything.
+export async function closestMemoryUnits(
+  client: EmbeddingClient,
+  query: string,
+  units: MemoryUnit[],
+  limit: number,
+): Promise<Array<{ unit: MemoryUnit; score: number }>> {
+  const scan = units.slice(-MEMORY_FORGET_MAX_SCAN);
+  if (scan.length === 0) return [];
+  let vectors: Array<number[] | null>;
+  try {
+    vectors = await client.embed([query, ...scan.map((unit) => unit.text)]);
+  } catch {
+    return [];
+  }
+  const queryVector = vectors[0];
+  if (!queryVector) return [];
+  return scan
+    .map((unit, index) => ({
+      unit,
+      score: vectors[index + 1] ? cosineSimilarity(queryVector, vectors[index + 1] as number[]) : -1,
+    }))
+    .filter((match) => match.score >= MEMORY_FORGET_MIN_SIMILARITY)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+}
+
+// Reads .ai/LONGTERM.md with a stat-based cache. Returns undefined when the
+// project has no .ai directory, and an empty array when the file is absent.
+export async function readProjectMemory(root: string | undefined): Promise<LongTermChunk[] | undefined> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return undefined;
+  const file = `${dir}/LONGTERM.md`;
+  try {
+    const { stat, readFile } = await import("node:fs/promises");
+    const info = await stat(file);
+    if (!info.isFile() || info.size > MEMORY_MAX_FILE_BYTES) return [];
+    const cached = longTermCache.get(file);
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.chunks;
+    const chunks = parseMemoryChunks(await readFile(file, "utf8"));
+    longTermCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, chunks });
+    return chunks;
+  } catch {
+    return [];
+  }
+}
+
+// Embeds the prompt and the memory chunks, and renders only the closest ones
+// within a character budget. Returns "" when nothing clears the relevance floor.
+export async function retrieveProjectMemory(
+  client: EmbeddingClient,
+  root: string,
+  prompt: string,
+  cfg: EmbeddingsConfig,
+): Promise<string> {
+  const chunks = await readProjectMemory(root);
+  if (!chunks || chunks.length === 0) return "";
+
+  const vectors = await client.embed([prompt, ...chunks.map((chunk) => `${chunk.title}\n${chunk.text}`)]);
+  const promptVector = vectors[0];
+  if (!promptVector) return "";
+
+  const matches = chunks
+    .map((chunk, index) => ({
+      chunk,
+      score: vectors[index + 1] ? cosineSimilarity(promptVector, vectors[index + 1] as number[]) : -1,
+    }))
+    .filter((match) => match.score >= cfg.memoryMinScore)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, cfg.memoryTopK);
+  if (matches.length === 0) return "";
+
+  const lines: string[] = [];
+  let used = 0;
+  for (const { chunk } of matches) {
+    const line = `- [${chunk.title}] ${chunk.text.replace(/\s+/g, " ").trim()}`;
+    if (used + line.length + 1 > MEMORY_MAX_CHARS) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  if (lines.length === 0) return "";
+
+  console.log(`[System One Memory]: Retrieved ${lines.length} long-term chunk(s) from .ai/LONGTERM.md.`);
+  return (
+    `[Long-term project memory] Relevant facts recorded in .ai/LONGTERM.md for this project ` +
+    `(retrieved for this request; the file is available if you need more):\n${lines.join("\n")}\n` +
+    `If a fact above is no longer applicable, remove it with the \`${MEMORY_FORGET_TOOL}\` tool instead of carrying it forward.`
+  );
+}
+
+// Serializes writes per file so concurrent sessions cannot interleave sections.
+export function queueMemoryWrite<T>(file: string, task: () => Promise<T>): Promise<T> {
+  const previous = memoryWriteQueues.get(file) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  memoryWriteQueues.set(file, run.then(() => undefined, () => undefined));
+  return run;
+}
+
+export function normalizeMemoryLine(value: string): string {
+  return value
+    .trim()
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+// Strips the digest's bucket label from a fact line. The long-term file keeps
+// the fact itself, not seven near-duplicate copies of the same sentence under
+// different headings; duplicate detection then works on the fact text.
+export const DIGEST_BUCKET_PREFIXES = Object.values(DIGEST_BUCKETS).map((bucket) => `${bucket.description}: `);
+
+export function memoryFactText(line: string): string {
+  let text = line.trim().replace(/^-+\s*/, "");
+  for (const prefix of DIGEST_BUCKET_PREFIXES) {
+    if (text.startsWith(prefix)) {
+      text = text.slice(prefix.length);
+      break;
+    }
+  }
+  return text.trim();
+}
+
+// Removes stored bullet facts that an explicitly remembered fact supersedes.
+// Embeddings narrow the candidates to related facts, then one classifier
+// question per pair does the actual judgement: this is a deletion path, so the
+// confirmation bar is high and a missing answer keeps the fact. Returns the
+// rewritten file text and the removed fact texts (empty when nothing changed).
+export async function pruneSupersededMemoryFacts(
+  config: SystemOneConfig,
+  client: EmbeddingClient,
+  markdown: string,
+  newFacts: string[],
+): Promise<{ text: string; removed: string[] }> {
+  const unchanged = { text: markdown, removed: [] as string[] };
+  if (!config.embeddings?.memoryPrune) return unchanged;
+  const facts = newFacts
+    .map((fact) => fact.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .slice(0, MEMORY_PRUNE_MAX_NEW_FACTS);
+  const units = parseMemoryUnits(markdown).filter((unit) => unit.bullet && unit.text.trim());
+  if (facts.length === 0 || units.length === 0) return unchanged;
+  const scan = units.slice(-MEMORY_PRUNE_MAX_SCAN);
+
+  let vectors: Array<number[] | null>;
+  try {
+    vectors = await client.embed([...facts, ...scan.map((unit) => unit.text)]);
+  } catch {
+    return unchanged;
+  }
+  const factVectors = vectors.slice(0, facts.length);
+  const unitVectors = vectors.slice(facts.length);
+
+  // Build every related (new fact, older fact) pair, then pick strongest first:
+  // an older fact is judged against the new fact that relates to it most, and a
+  // single new fact cannot delete an unbounded set of older facts.
+  const candidates: Array<{ factIndex: number; fact: string; unit: MemoryUnit; score: number }> = [];
+  for (let factIndex = 0; factIndex < facts.length; factIndex++) {
+    const factVector = factVectors[factIndex];
+    if (!factVector) continue;
+    for (let unitIndex = 0; unitIndex < scan.length; unitIndex++) {
+      const unitVector = unitVectors[unitIndex];
+      if (!unitVector) continue;
+      const score = cosineSimilarity(factVector, unitVector);
+      if (score < MEMORY_PRUNE_MIN_SIMILARITY) continue;
+      candidates.push({ factIndex, fact: facts[factIndex], unit: scan[unitIndex], score });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+
+  const chosenUnits = new Set<number>();
+  const perFact = new Map<number, number>();
+  const selected: typeof candidates = [];
+  for (const candidate of candidates) {
+    if (chosenUnits.has(candidate.unit.start)) continue;
+    if ((perFact.get(candidate.factIndex) ?? 0) >= MEMORY_PRUNE_MAX_PER_FACT) continue;
+    chosenUnits.add(candidate.unit.start);
+    perFact.set(candidate.factIndex, (perFact.get(candidate.factIndex) ?? 0) + 1);
+    selected.push(candidate);
+    if (selected.length >= MEMORY_PRUNE_MAX_PAIRS) break;
+  }
+  if (selected.length === 0) return unchanged;
+
+  const questionsById: Record<string, string> = {};
+  selected.forEach((pair, index) => {
+    questionsById[`prune_${index}`] =
+      `Newly recorded project fact:\n"${pair.fact}"\n\n` +
+      `Older stored project fact:\n"${pair.unit.text}"\n\n` +
+      `Does the newly recorded fact contradict, replace, or otherwise make the older fact obsolete? ` +
+      `Answer YES only if keeping the older fact would now mislead future work. ` +
+      `Answer NO if both facts remain true or the older fact is still useful.`;
+  });
+
+  let answers: Record<string, number>;
+  try {
+    answers = await askSystemOneManyChunked(
+      config,
+      "Project memory maintenance: new durable facts were just recorded. Decide which older stored facts are now obsolete.",
+      questionsById,
+    );
+  } catch {
+    return unchanged; // classifier unavailable: keep every fact
+  }
+
+  const confirmed: MemoryUnit[] = [];
+  selected.forEach((pair, index) => {
+    if ((answers[`prune_${index}`] ?? 0) >= MEMORY_PRUNE_CONFIRM_SCORE) confirmed.push(pair.unit);
+  });
+  if (confirmed.length === 0) return unchanged;
+
+  const unique = [...new Map(confirmed.map((unit) => [unit.start, unit])).values()];
+  return { text: removeMemoryUnits(markdown, unique), removed: unique.map((unit) => unit.text) };
+}
+
+export interface MemoryWriteContext {
+  config?: SystemOneConfig;
+  embeddings?: EmbeddingClient | null;
+  // Only an explicit reflex_remember may delete older facts. Background capture
+  // and compaction write facts extracted from older turns, so removing a stored
+  // fact on their word could delete a newer correction another session saved.
+  prune?: boolean;
+}
+
+export interface MemoryWriteResult {
+  added: number;
+  removed: string[];
+}
+
+// Appends facts as one dated section. Duplicate lines are dropped (a fact the
+// memory already carries is not written again), the file is created with its
+// header on first use, and a missing .ai directory means no write at all.
+export async function appendProjectMemoryFacts(
+  root: string | undefined,
+  lines: string[],
+  sessionID: string,
+  context: MemoryWriteContext = {},
+): Promise<MemoryWriteResult> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return { added: 0, removed: [] };
+  const facts = lines
+    .map(memoryFactText)
+    .filter(Boolean)
+    .map((line) => (line.length > MEMORY_FACT_MAX_CHARS ? `${line.slice(0, MEMORY_FACT_MAX_CHARS)}…` : line));
+  if (facts.length === 0) return { added: 0, removed: [] };
+
+  const file = `${dir}/LONGTERM.md`;
+  return queueMemoryWrite(file, async () => {
+    const { readFile, writeFile } = await import("node:fs/promises");
+    const existing = await readFile(file, "utf8").catch(() => "");
+    const seen = new Set(existing.split(/\r?\n/).map(normalizeMemoryLine));
+    const fresh: string[] = [];
+    for (const fact of facts) {
+      const key = normalizeMemoryLine(fact);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      fresh.push(`- ${fact}`);
+    }
+    if (fresh.length === 0) return { added: 0, removed: [] };
+
+    let base = existing;
+    let removed: string[] = [];
+    if (context.prune && context.config && context.embeddings) {
+      try {
+        const addedFacts = fresh.map((line) => line.replace(/^-+\s*/, ""));
+        const pruned = await pruneSupersededMemoryFacts(context.config, context.embeddings, existing, addedFacts);
+        if (pruned.removed.length > 0) {
+          base = pruned.text;
+          removed = pruned.removed;
+          console.log(`[System One Memory]: Removed ${pruned.removed.length} superseded fact(s) from .ai/LONGTERM.md.`);
+        }
+      } catch (error: any) {
+        // Maintenance is additive: a failed check never blocks the new fact.
+        console.warn(`[System One Memory]: Supersession check failed (${error?.message ?? error}); keeping existing facts.`);
+      }
+    }
+
+    const date = new Date().toISOString().slice(0, 16).replace("T", " ");
+    const session = sessionID ? ` — session ${sessionID.slice(0, 8)}` : "";
+    const header = base.trim() ? `${base.replace(/\s+$/, "")}\n` : LONGTERM_HEADER;
+    const section = `\n## ${date}${session}\n${fresh.join("\n")}\n`;
+    await writeFile(file, `${header}${section}`);
+    longTermCache.delete(file);
+    console.log(`[System One Memory]: Added ${fresh.length} fact(s) to .ai/LONGTERM.md.`);
+    return { added: fresh.length, removed };
+  });
+}
+
+// Removes a fact named by the model. Literal matches (exact, then a unique
+// substring) are deleted directly; when the wording does not match, the closest
+// stored facts are returned so the model can retry with the exact text. The
+// semantic path never deletes on its own.
+export interface MemoryForgetOutcome {
+  disabled: boolean;
+  absent: boolean;
+  removed: string[];
+  candidates: string[];
+}
+
+export async function forgetProjectMemoryFact(
+  root: string | undefined,
+  fact: string,
+  client?: EmbeddingClient | null,
+): Promise<MemoryForgetOutcome> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return { disabled: true, absent: false, removed: [], candidates: [] };
+  const query = normalizeMemoryLine(fact);
+  if (!query) return { disabled: false, absent: false, removed: [], candidates: [] };
+  const file = `${dir}/LONGTERM.md`;
+
+  return queueMemoryWrite(file, async () => {
+    const { readFile, writeFile } = await import("node:fs/promises");
+    const existing = await readFile(file, "utf8").catch(() => undefined);
+    if (existing === undefined) return { disabled: false, absent: true, removed: [], candidates: [] };
+    const units = parseMemoryUnits(existing);
+
+    let matches = units.filter((unit) => normalizeMemoryLine(unit.text) === query);
+    if (matches.length === 0) {
+      const partial = units.filter((unit) => {
+        const key = normalizeMemoryLine(unit.text);
+        return (query.length >= 8 && key.includes(query)) || (key.length >= 16 && query.includes(key));
+      });
+      if (partial.length === 1) {
+        matches = partial;
+      } else if (partial.length > 1) {
+        return {
+          disabled: false,
+          absent: false,
+          removed: [],
+          candidates: partial.slice(0, MEMORY_FORGET_MAX_CANDIDATES).map((unit) => unit.text),
+        };
+      }
+    }
+
+    if (matches.length === 0) {
+      const closest = client ? await closestMemoryUnits(client, fact.trim(), units, MEMORY_FORGET_MAX_CANDIDATES) : [];
+      return { disabled: false, absent: false, removed: [], candidates: closest.map((match) => match.unit.text) };
+    }
+
+    await writeFile(file, removeMemoryUnits(existing, matches));
+    longTermCache.delete(file);
+    console.log(`[System One Memory]: Removed ${matches.length} fact(s) from .ai/LONGTERM.md.`);
+    return { disabled: false, absent: false, removed: matches.map((unit) => unit.text), candidates: [] };
+  });
+}
+
+// Automatic capture for sessions that never reach the compaction path. The
+// newest messages stay out of the extraction window; older prose is buffered
+// and folded through the same structured digest in batches. Facts are written
+// to .ai/LONGTERM.md, so a long single-turn agent loop still produces durable
+// project memory. Runs in the background: it never delays the model call, and
+// `inFlight` prevents duplicate digests from concurrent continuations.
+export async function captureProjectMemory(
+  config: SystemOneConfig,
+  root: string | undefined,
+  sessionID: string,
+  messages: any[],
+  skipKeys?: Set<string>,
+): Promise<number> {
+  if (!config.embeddings?.memory || !root || messages.length === 0) return 0;
+  const dir = await projectAIDirectory(root);
+  if (!dir) return 0;
+
+  let state = memoryCaptureBySession.get(sessionID);
+  if (!state) {
+    state = { captured: new Set(), pending: [], pendingKeys: new Set(), inFlight: false };
+    memoryCaptureBySession.set(sessionID, state);
+  }
+
+  const cutoff = Math.max(0, messages.length - MEMORY_CAPTURE_KEEP_RECENT);
+  for (let i = 0; i < cutoff; i++) {
+    const message = messages[i];
+    if (isStructuralMessage(message) || isFoldBlock(message)) continue;
+    const key = historyMessageKey(message);
+    if (state.captured.has(key) || state.pendingKeys.has(key) || skipKeys?.has(key)) continue;
+    state.pending.push({ key, msg: message });
+    state.pendingKeys.add(key);
+  }
+  // Bound the buffer if the classifier stayed unavailable for a long time.
+  // The oldest overflow is dropped from memory capture rather than growing the
+  // process without limit; memory is best-effort, the session is not.
+  if (state.pending.length > MEMORY_CAPTURE_MAX_PENDING) {
+    const overflow = state.pending.splice(0, state.pending.length - MEMORY_CAPTURE_MAX_PENDING);
+    for (const item of overflow) {
+      state.pendingKeys.delete(item.key);
+      state.captured.add(item.key);
+    }
+  }
+  if (state.pending.length === 0) return 0;
+
+  const pendingText = state.pending
+    .map(({ msg }) => `[${String(msg.role).toUpperCase()}]: ${proseOfMessage(msg) || contentToText(msg.content)}`)
+    .join("\n")
+    .slice(0, 12_000);
+  if (state.pending.length < MEMORY_CAPTURE_BATCH_MIN && pendingText.length < MEMORY_CAPTURE_BATCH_CHARS) {
+    return 0;
+  }
+
+  let digest: { lines: string[]; cacheable: boolean };
+  try {
+    digest = await buildHistoryDigest(config, pendingText);
+  } catch {
+    return 0; // keep the buffer and retry on a later call
+  }
+  if (!digest.cacheable) return 0; // classifier unavailable: retry later
+
+  const keys = state.pending.map((item) => item.key);
+  state.pending = [];
+  state.pendingKeys.clear();
+  for (const key of keys) state.captured.add(key);
+
+  if (digest.lines.length === 0) return 0;
+  const result = await appendProjectMemoryFacts(root, digest.lines, sessionID);
+  const written = result.added;
+  if (written > 0) {
+    console.log(`[System One Memory]: Captured ${written} fact(s) from ${keys.length} session message(s).`);
+  }
+  return written;
+}
+
+export function scheduleProjectMemoryCapture(
+  config: SystemOneConfig,
+  root: string | undefined,
+  sessionID: string,
+  messages: any[],
+  skipKeys?: Set<string>,
+): void {
+  if (!config.embeddings?.memory || !root) return;
+  let state = memoryCaptureBySession.get(sessionID);
+  if (!state) {
+    state = { captured: new Set(), pending: [], pendingKeys: new Set(), inFlight: false };
+    memoryCaptureBySession.set(sessionID, state);
+  }
+  if (state.inFlight) return;
+  state.inFlight = true;
+  void captureProjectMemory(config, root, sessionID, messages, skipKeys)
+    .catch(() => {
+      // Memory capture is additive; a failure never affects the session.
+    })
+    .finally(() => {
+      const current = memoryCaptureBySession.get(sessionID);
+      if (current) current.inFlight = false;
+    });
+}
+
+// ============ SEMANTIC CODE/DOCS SEARCH ============
+// The semantic_search tool answers "where is this concept handled?" without the
+// agent walking directories or reading whole files. The project is chunked by
+// lines, chunks are embedded on first use, and only the closest few are
+// returned with their path and line range. The index lives in plugin memory and
+// refreshes incrementally: unchanged files keep their vectors, changed files
+// are re-chunked and re-embedded. Heavy/generated directories are skipped and
+// the whole index is bounded in files, bytes and chunks.
+
+export const SEARCH_SKIP_DIRS = new Set([
+  ".git", "node_modules", "vendor", "dist", "build", "target", "out", "coverage",
+  ".next", ".nuxt", ".cache", ".turbo", ".venv", "venv", "env", "__pycache__",
+  ".pytest_cache", ".mypy_cache", ".gradle", ".idea", ".vscode-test", "Pods",
+]);
+export const SEARCH_SKIP_HIDDEN = new Set([".github", ".ai", ".agents", ".claude", ".cursor"]);
+export const SEARCH_SKIP_FILES = new Set([
+  "package-lock.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml",
+  "Cargo.lock", "poetry.lock", "composer.lock", "Gemfile.lock",
+]);
+export const SEARCH_BINARY_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff", ".psd",
+  ".pdf", ".zip", ".gz", ".tar", ".bz2", ".xz", ".7z", ".rar", ".jar", ".war",
+  ".mp3", ".mp4", ".wav", ".ogg", ".flac", ".webm", ".mov", ".avi", ".mkv",
+  ".woff", ".woff2", ".ttf", ".otf", ".eot", ".exe", ".dll", ".so", ".dylib",
+  ".bin", ".class", ".o", ".a", ".obj", ".lib", ".pyc", ".pyo", ".db", ".sqlite",
+  ".sqlite3", ".parquet", ".arrow", ".gguf", ".safetensors",
+]);
+
+export interface SearchChunk {
+  path: string;
+  start: number;
+  end: number;
+  text: string;
+  vector: number[] | null;
+}
+
+export interface SearchFileState {
+  mtimeMs: number;
+  size: number;
+  chunks: SearchChunk[];
+}
+
+export interface SearchIndexState {
+  root: string;
+  files: Map<string, SearchFileState>;
+  builtAt: number;
+  building: Promise<void> | null;
+  totalChars: number;
+}
+
+export const searchIndexes = new Map<string, SearchIndexState>();
+
+export function isSearchableFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (name === "LONGTERM.md") return false; // project memory has its own retrieval path
+  if (SEARCH_SKIP_FILES.has(name)) return false;
+  // Never index credential material: semantic search must not become a path
+  // around the shell guardrail's "do not leak environment keys" rule.
+  if (/^\.env(?:\.|$)/i.test(name)) return false;
+  if (/^(id_rsa|id_dsa|id_ecdsa|id_ed25519)/i.test(name)) return false;
+  if (/\.(pem|key|p12|pfx|crt|cer|jks|keystore)$/i.test(name)) return false;
+  if (/^(credentials|secrets?|kubeconfig)(?:\.|$)/i.test(name)) return false;
+  if (/^(?:\.npmrc|\.netrc|\.pgpass)$/i.test(name)) return false;
+  if (/\.(?:secret|secrets)$/i.test(name)) return false;
+  if (lower.endsWith(".min.js") || lower.endsWith(".min.css") || lower.endsWith(".map")) return false;
+  const dot = lower.lastIndexOf(".");
+  const ext = dot > 0 ? lower.slice(dot) : "";
+  return !SEARCH_BINARY_EXTENSIONS.has(ext);
+}
+
+// Walks the project, returning relative path -> absolute path/metadata. Hidden
+// directories are skipped except the few that commonly carry project guidance.
+export async function walkSearchableProject(root: string): Promise<Map<string, { absolute: string; mtimeMs: number; size: number }>> {
+  const { readdir, stat } = await import("node:fs/promises");
+  const { join, relative } = await import("node:path");
+  const found = new Map<string, { absolute: string; mtimeMs: number; size: number }>();
+  const stack: string[] = [root];
+
+  while (stack.length > 0) {
+    const directory = stack.pop() as string;
+    let entries: any[];
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+    for (const entry of entries) {
+      const name = String(entry.name);
+      const absolute = join(directory, name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (SEARCH_SKIP_DIRS.has(name)) continue;
+        if (name.startsWith(".") && !SEARCH_SKIP_HIDDEN.has(name)) continue;
+        stack.push(absolute);
+        continue;
+      }
+      if (!entry.isFile() || !isSearchableFile(name)) continue;
+      try {
+        const info = await stat(absolute);
+        if (!info.isFile() || info.size <= 0 || info.size > SEARCH_FILE_MAX_BYTES) continue;
+        found.set(relative(root, absolute), { absolute, mtimeMs: info.mtimeMs, size: info.size });
+        if (found.size >= 8_000) return found;
+      } catch {
+        // unreadable: skip it
+      }
+    }
+  }
+  return found;
+}
+
+// Splits a file's text into overlapping line chunks. A single very long line
+// (minified data that slipped through) is clipped rather than embedded whole.
+export function chunkSearchText(content: string): Array<{ start: number; end: number; text: string }> {
+  const lines = content.split(/\r?\n/);
+  const chunks: Array<{ start: number; end: number; text: string }> = [];
+  let start = 0;
+
+  while (start < lines.length) {
+    let end = start;
+    let chars = 0;
+    while (end < lines.length) {
+      const length = Math.min(lines[end].length, SEARCH_CHUNK_CHARS * 2) + 1;
+      if (end > start && chars + length > SEARCH_CHUNK_CHARS) break;
+      chars += length;
+      end++;
+    }
+    const text = lines
+      .slice(start, Math.min(end, lines.length))
+      .map((line) => (line.length > SEARCH_CHUNK_CHARS * 2 ? line.slice(0, SEARCH_CHUNK_CHARS * 2) : line))
+      .join("\n")
+      .trim();
+    if (text) chunks.push({ start: start + 1, end: Math.min(end, lines.length), text });
+    if (end >= lines.length) break;
+    start = Math.max(end - SEARCH_CHUNK_OVERLAP_LINES, start + 1);
+  }
+  return chunks;
+}
+
+export async function refreshSearchIndex(root: string, client: EmbeddingClient): Promise<SearchIndexState> {
+  let state = searchIndexes.get(root);
+  if (!state) {
+    state = { root, files: new Map(), builtAt: 0, building: null, totalChars: 0 };
+    searchIndexes.set(root, state);
+  }
+  if (state.building) {
+    await state.building;
+    return state;
+  }
+  if (Date.now() - state.builtAt < SEARCH_INDEX_TTL_MS) return state;
+
+  const current = state;
+  current.building = (async () => {
+    const { readFile } = await import("node:fs/promises");
+    const discovered = await walkSearchableProject(root);
+    const nextFiles = new Map<string, SearchFileState>();
+    const pending: Array<{
+      relativePath: string;
+      mtimeMs: number;
+      size: number;
+      chunks: Array<{ start: number; end: number; text: string }>;
+    }> = [];
+    let totalChars = 0;
+
+    // Phase 1: reuse unchanged files, read/chunk changed ones. No embedding
+    // call yet, so the whole new corpus can go out in one bounded batch.
+    for (const [relativePath, info] of discovered) {
+      if (totalChars >= SEARCH_TOTAL_CHARS) break;
+      const cached = current.files.get(relativePath);
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        const chars = cached.chunks.reduce((n, chunk) => n + chunk.text.length, 0);
+        if (totalChars + chars > SEARCH_TOTAL_CHARS) continue;
+        nextFiles.set(relativePath, cached);
+        totalChars += chars;
+        continue;
+      }
+
+      let content: string;
+      try {
+        content = await readFile(info.absolute, "utf8");
+      } catch {
+        continue;
+      }
+      if (content.includes("\0")) continue; // binary data with a text extension
+      const chunks = chunkSearchText(content);
+      if (chunks.length === 0) continue;
+      const chars = chunks.reduce((n, chunk) => n + chunk.text.length, 0);
+      if (totalChars + chars > SEARCH_TOTAL_CHARS) continue;
+      pending.push({ relativePath, mtimeMs: info.mtimeMs, size: info.size, chunks });
+      totalChars += chars;
+    }
+
+    // Phase 2: embed every new chunk in one call. The client batches and runs
+    // a few requests in parallel, so first-use indexing stays responsive.
+    if (pending.length > 0) {
+      const documents: string[] = [];
+      for (const file of pending) {
+        for (const chunk of file.chunks) documents.push(`${file.relativePath}\n${chunk.text}`);
+      }
+      const vectors = await client.embed(documents);
+      if (vectors.length > 0 && vectors.every((vector) => !vector)) {
+        throw new Error("embeddings endpoint unavailable while indexing");
+      }
+      let cursor = 0;
+      for (const file of pending) {
+        const stored: SearchChunk[] = file.chunks.map((chunk) => ({
+          path: file.relativePath,
+          start: chunk.start,
+          end: chunk.end,
+          text: chunk.text,
+          vector: vectors[cursor++] ?? null,
+        }));
+        nextFiles.set(file.relativePath, { mtimeMs: file.mtimeMs, size: file.size, chunks: stored });
+      }
+    }
+
+    current.files = nextFiles;
+    current.totalChars = totalChars;
+    current.builtAt = Date.now();
+    const chunkCount = [...nextFiles.values()].reduce((n, file) => n + file.chunks.length, 0);
+    console.log(`[System One Search]: Index ready: ${nextFiles.size} files, ${chunkCount} chunks.`);
+  })().finally(() => {
+    current.building = null;
+  });
+
+  await current.building;
+  return state;
+}
+
+// Renders semantic matches for the model. Each result names the file and the
+// exact line range so a follow-up read can jump straight there.
+export async function semanticSearchProject(
+  client: EmbeddingClient,
+  root: string | undefined,
+  query: string,
+  topK: number,
+  scopePath?: string,
+): Promise<string> {
+  if (!root) return "No project directory is available for semantic search.";
+  const trimmedQuery = query.trim();
+  if (!trimmedQuery) return "No search query provided.";
+
+  let scope = "";
+  if (scopePath) {
+    const { resolve, relative, isAbsolute } = await import("node:path");
+    const absolute = isAbsolute(scopePath) ? scopePath : resolve(root, scopePath);
+    const rel = relative(root, absolute);
+    if (rel.startsWith("..")) return `The path \`${scopePath}\` is outside the project.`;
+    scope = rel === "" ? "" : rel.replace(/\/+$/, "");
+  }
+
+  let state: SearchIndexState;
+  try {
+    state = await refreshSearchIndex(root, client);
+  } catch (error: any) {
+    return `[semantic_search] Indexing failed (${error?.message ?? error}). Use grep/glob instead.`;
+  }
+
+  const candidates: SearchChunk[] = [];
+  for (const file of state.files.values()) {
+    for (const chunk of file.chunks) {
+      if (chunk.vector && (!scope || chunk.path === scope || chunk.path.startsWith(`${scope}/`))) {
+        candidates.push(chunk);
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    return "[semantic_search] No indexable text was found in the project (or the embeddings endpoint is unavailable). Use grep/glob instead.";
+  }
+
+  const queryVector = await client.embedOne(trimmedQuery);
+  if (!queryVector) {
+    return "[semantic_search] The embeddings endpoint is unavailable right now. Use grep/glob instead, or retry later.";
+  }
+
+  const matches = candidates
+    .map((chunk) => ({ chunk, score: cosineSimilarity(queryVector, chunk.vector as number[]) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topK);
+
+  const output: string[] = [];
+  let used = 0;
+  for (const { chunk, score } of matches) {
+    const header = `### ${chunk.path}:${chunk.start}-${chunk.end} (similarity ${score.toFixed(3)})`;
+    const snippet = chunk.text.length > 900 ? `${chunk.text.slice(0, 900)}\n… [chunk truncated]` : chunk.text;
+    const block = `${header}\n\`\`\`\n${snippet}\n\`\`\``;
+    if (used + block.length > 12_000) break;
+    output.push(block);
+    used += block.length + 2;
+  }
+  if (output.length === 0) return "[semantic_search] No semantically similar content found.";
+
+  return (
+    `[semantic_search] ${output.length} closest chunk(s) for "${trimmedQuery}":\n\n` +
+    output.join("\n\n") +
+    "\n\nFor exact identifiers, prefer grep; for whole files, use read."
+  );
+}
+
+// ============ SEMANTIC TOOL RETRIEVAL ============
+// Replaces the classifier's purpose-group questions when an embeddings model is
+// configured: every candidate tool is represented by its name + description,
+// the user prompt is embedded, and only the top-k closest tools survive the
+// request. The always-keep core and tools already used in the session are not
+// part of the competition (the caller filters them out), so the model never
+// loses its direct read/search/edit/shell surface or a tool it is mid-use in.
+// Fail-open: if the embeddings endpoint is down, every tool stays exposed.
+
+export interface SemanticToolSelection {
+  scores: Map<string, number>;
+  keep: Set<string>;
+  failed: boolean;
+}
+
+export async function selectToolsSemantically(
+  client: EmbeddingClient,
+  tools: Record<string, any>,
+  prompt: string,
+  candidates: string[],
+  cfg: EmbeddingsConfig,
+): Promise<SemanticToolSelection> {
+  const scores = new Map<string, number>();
+  const keep = new Set<string>();
+  if (candidates.length === 0 || !prompt.trim()) return { scores, keep, failed: false };
+
+  const documents = candidates.map((name) => {
+    const description = String(tools?.[name]?.description ?? "").replace(/\s+/g, " ").trim();
+    return `${name}: ${description || "(no description)"}`.slice(0, 1_200);
+  });
+
+  let promptVector: number[] | null = null;
+  let toolVectors: Array<number[] | null> = [];
+  try {
+    const vectors = await client.embed([prompt, ...documents]);
+    promptVector = vectors[0] ?? null;
+    toolVectors = vectors.slice(1);
+  } catch {
+    return { scores, keep, failed: true };
+  }
+  if (!promptVector) return { scores, keep, failed: true };
+  // A partially answered batch must not silently drop the tools whose vectors
+  // are missing: fail open for the whole selection instead.
+  if (toolVectors.some((vector) => !vector)) return { scores, keep, failed: true };
+
+  const ranked: Array<{ name: string; score: number }> = [];
+  candidates.forEach((name, index) => {
+    const vector = toolVectors[index];
+    if (!vector) return;
+    const score = cosineSimilarity(promptVector as number[], vector);
+    scores.set(name, score);
+    ranked.push({ name, score });
+  });
+
+  // A tool named verbatim in the prompt is always kept, even when the semantic
+  // score is low (the user explicitly asked for it by name).
+  const lowerPrompt = prompt.toLowerCase();
+  for (const name of candidates) {
+    if (name.length >= 3 && new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(lowerPrompt)) {
+      keep.add(name);
+    }
+  }
+
+  ranked.sort((a, b) => b.score - a.score);
+  let added = 0;
+  for (const item of ranked) {
+    if (added >= cfg.toolTopK) break;
+    if (item.score >= cfg.toolMinScore) {
+      keep.add(item.name);
+      added++;
+    }
+  }
+  // Never strand the model completely: the best few candidates ride along even
+  // below the floor, capped so an unrelated prompt cannot pull a hundred MCP
+  // schemas back in.
+  for (const item of ranked.slice(0, Math.min(3, ranked.length))) {
+    keep.add(item.name);
+  }
+
+  return { scores, keep, failed: false };
+}
+
+// Applies the embedding-based tool selection. Only the candidate (non-core,
+// unused) tools are affected; `keep` names the ones the prompt is closest to.
+// A failed selection fails open by touching nothing.
+export function applySemanticToolExposure(
+  tools: Record<string, unknown>,
+  plan: ToolExposurePlan,
+  selection: { keep: Set<string>; scores: Map<string, number>; failed: boolean },
+): void {
+  if (selection.failed) {
+    console.log(`[System One Tools]: Embeddings unavailable; keeping all ${Object.keys(tools).length} tools (fail-open).`);
+    return;
+  }
+  const ranked = [...selection.scores.entries()].sort((a, b) => b[1] - a[1]);
+  for (const name of plan.candidates) {
+    if (name in tools && !selection.keep.has(name)) delete tools[name];
+  }
+  const top = ranked
+    .filter(([name]) => selection.keep.has(name))
+    .slice(0, 6)
+    .map(([name, score]) => `${name}=${score.toFixed(2)}`)
+    .join(", ");
+  console.log(
+    `[System One Tools]: Exposed ${Object.keys(tools).length}/${plan.allNames.length} tools (semantic top-k${top ? `: ${top}` : ""}).`,
+  );
+}

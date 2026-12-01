@@ -6,7 +6,7 @@
 
 agent-reflex is an **OpenCode V2 plugin** that puts a small **System One decision model** in the agent loop as a classifier. It is not a model provider: it asks a separate decision model typed questions at `<baseURL>/systemone` (`noul` probabilities and `choice` selections), then uses those answers to shape what the main model sees. Most capabilities consume those verdicts (the agent-docs nudge is a plain filesystem stat); every classifier or embeddings feature fails open.
 
-The runtime plugin is a single ESM module loaded directly by OpenCode — there is no build step. The repository also ships a Bash installer, an annotated configuration reference, and an agent skill that briefs other agents and drives the installer.
+The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider configuration and effort dialects; `decision.ts` holds the System One client and classifier-driven primitives; `embed.ts` holds the embeddings client and semantic features. The repository also ships a Bash installer, an annotated configuration reference, and an agent skill that briefs other agents and drives the installer.
 
 | Capability | Trigger | Decision input | Effect |
 |---|---|---|---|
@@ -30,7 +30,11 @@ The runtime plugin is a single ESM module loaded directly by OpenCode — there 
 agent-reflex/
 ├── package.json              # npm package identity; exports["."] → plugins/opencode/index.ts
 ├── tsconfig.json             # ES2022, strict, noEmit; includes plugins/**/*.ts
-├── plugins/opencode/index.ts # The entire runtime plugin (single ESM module)
+├── plugins/opencode/
+│   ├── index.ts              # Entry: Plugin.define, hook/tool wiring, agent-docs nudge
+│   ├── provider.ts           # Presets, options, credentials, effort dialects
+│   ├── decision.ts           # System One client and classifier-driven primitives
+│   └── embed.ts              # Embeddings client and semantic features
 ├── install.sh                # Interactive installer/updater and JSONC config merger
 ├── opencode.example.jsonc    # Annotated configuration reference for every provider preset
 ├── README.md                 # User-facing capabilities, requirements and install instructions
@@ -52,15 +56,15 @@ agent-reflex/
 ```
 OpenCode loads the package entry
   package.json exports["."] = plugins/opencode/index.ts
-  └─> Plugin.define({ id: "agent-reflex", setup(ctx) })
-        ├─> resolveConfig(ctx.options)
+  └─> Plugin.define({ id: "agent-reflex", setup(ctx) })          # index.ts
+        ├─> resolveConfig(ctx.options)                            # provider.ts
         │     └─ missing model/baseURL → warn and disable orchestration
-        ├─> createEmbeddingClient(...)           # only when embeddings is configured
-        ├─> ensureProjectMemoryFile(...)         # only when memory + .ai/ exist
+        ├─> createEmbeddingClient(...)                            # embed.ts; only when embeddings is configured
+        ├─> ensureProjectMemoryFile(...)                          # embed.ts; only when memory + .ai/ exist
         └─> register hooks and tools:
               ctx.session.hook("context")        # per model call
               ctx.aisdk.hook("language")         # optional answer-cache wrapper
-              ctx.session.hook("http.request")   # effort rewrite + optional debug log
+              ctx.session.hook("http.request")   # effort rewrite (provider.ts) + optional debug log
               ctx.tool.transform(...)            # confidence, reveal, search, memory, reflex_run
               ctx.permission.hook("evaluate")    # shell guardrail
               ctx.tool.hook("execute.after")     # loop guard + edit checks
@@ -87,32 +91,42 @@ Tool continuations of the same request:
   reuse the cached complexity/tool/history verdicts; no compaction, no new batch
 ```
 
-Per-session decisions live in module-level maps for the lifetime of the plugin process. A restarted server or a resumed session in a new process starts with empty caches and re-derives them on the next request.
+Per-session decisions live in module-level maps for the lifetime of the plugin process (session orchestration state in `index.ts`; semantic caches in `embed.ts`). A restarted server or a resumed session in a new process starts with empty caches and re-derives them on the next request.
 
-## 4. Module map — `plugins/opencode/index.ts`
+## 4. Module map — `plugins/opencode/`
 
-| Area | Key symbols | Role |
-|---|---|---|
-| Provider presets | `ProviderPreset`, `PRESET_BASE_URLS` | Maps the named presets (`llamacpp`, `ollama`, `lmstudio`, `typesafe`, `openrouter`, `vercel`, `opencode`, `opencode-go`) to default System One base URLs; `custom` requires an explicit `baseURL` |
-| Configuration | `SystemOneConfig`, `EmbeddingsConfig`, `resolveConfig`, `resolveEmbeddingsConfig`, `resolveEnv`, `clampNumber` | Parses plugin options, resolves `{env:NAME}`, normalizes bounds, and derives feature defaults |
-| Complexity / levels | `LEVEL_REQUEST`, `EffortLevel`, `classifyComplexity`, `hasUserEffortOverride`, `hasExplicitEffortOptions` | Maps a complexity score to `simple`/`medium`/`high` and detects user-selected variants or effort settings that must win |
-| Effort dialects | `parseGlmModel`, `parseMimoModel`, `parseGeminiModel`, `parseQwenModel`, `parseKimiModel`, `parseGrokModel`, `parseMiniMaxModel`, `applyZaiLevel`, `applyOpenAiLevel`, `applyMimoLevel`, `applyGeminiLevel`, `applyQwenLevel`, `applyKimiLevel`, `applyGrokLevel`, `applyMiniMaxLevel`, `isAnthropicMessagesEndpoint`, `isOpenRouterUrl`, `OPENCODE_GO_URL`, `detectBackend`, `detectLocalServer`, `LOCAL_EFFORT` | Detects the requested model's dialect and rewrites each primary request in the fields that model actually accepts |
-| Message utilities | `contentToText`, `proseOfMessage`, `isStructuralMessage`, `latestUserMessage`, `latestUserPromptKey`, `historyMessageKey`, `isFoldBlock`, `recentProseContext` | Normalizes transcript shapes and separates prose from tool/reasoning plumbing |
-| System One client | `askSystemOne`, `askSystemOneMany`, `askSystemOneManyChunked`, `createSystemOneDecisionBatcher`, `askSystemOneChoice`, `askSystemOneChoiceMany`, `systemOneHeaders`, `systemOneApiKey`, `createOpenCodeGoTokenProvider` | Typed decision calls, fallback model retry, 12 ms coalescing of parallel checks, batched `choice` extraction |
-| History compaction | `COMPACT_*`, `DIGEST_BUCKETS`, `buildHistoryDigest`, `mergeHistoryBlock`, `HistoryFoldState`, `preservedVerbatimCopy`, `withoutToolParts`, `dropOrphanToolParts` | Incremental fold of old prose into a bounded digest and safe tool-call/result pairing |
-| Skill suggestions | `SkillCandidate`, `SkillSuggestion`, `skillSuggestQuestion`, `skillSuggestionLine`, `buildSkillSuggestionBlock`, `loadedSkillIds`, `skillToolArgs` | Judges the skill catalog on the opening prompt when the `skill` tool is exposed, and nudges only matches the model has not loaded |
-| Agent-docs / orientation note | `AgentDocsFound`, `detectAgentDocs`, `buildAgentDocsNote`, `buildSemanticSearchNote`, `buildProjectNote` | Stat-only detection of root `AGENTS.md` / `.ai/`, the one-shot pointer note, and the semantic-search advice; skipped for subagent sessions |
-| Long-term memory | `LONGTERM_HEADER`, `projectAIDirectory`, `ensureProjectMemoryFile`, `parseMemoryChunks`, `readProjectMemory`, `retrieveProjectMemory`, `queueMemoryWrite`, `appendProjectMemoryFacts`, `captureProjectMemory`, `scheduleProjectMemoryCapture` | `.ai/LONGTERM.md` creation, chunking, retrieval, deduplicated writes and background capture |
-| Memory maintenance | `MemoryUnit`, `parseMemoryUnits`, `removeMemoryUnits`, `closestMemoryUnits`, `forgetProjectMemoryFact`, `pruneSupersededMemoryFacts`, `MemoryWriteContext`, `MemoryWriteResult`, `MemoryForgetOutcome` | Line-preserving fact removal, the `reflex_forget` path with semantic candidates, and classifier-confirmed supersession on explicit writes |
-| Semantic search | `SEARCH_*`, `isSearchableFile`, `walkSearchableProject`, `chunkSearchText`, `refreshSearchIndex`, `semanticSearchProject` | Incremental in-memory index over project text with credential/vendor filtering |
-| Embeddings client | `hashText`, `normalizeVector`, `cosineSimilarity`, `embeddingInput`, `createEmbeddingClient` | OpenAI-compatible `POST <baseURL>/embeddings` client with model discovery, batching, caching and cooldown |
-| Semantic cache | `SEMANTIC_CACHE_*`, `SemanticCacheEntry`, `cachedRequestInfo`, `syntheticGenerateResult`, `syntheticTextStream`, `wrapLanguageModelWithSemanticCache` | Opening-turn near-duplicate answer reuse through the AISDK language-model wrapper |
-| Tool exposure | `TOOL_CORE`, `TOOL_GROUPS`, `ToolGroup`, `planToolExposure`, `applyToolExposure`, `groupCandidates`, `TOOL_TIERS`, `tierForScore` | Keeps the core, judges long-tail tools by purpose group, and falls back to a complexity tier |
-| Semantic tool retrieval | `SemanticToolSelection`, `selectToolsSemantically`, `applySemanticToolExposure` | Replaces group questions with embedding top-k when an embeddings model is configured |
-| `reflex_run` dispatch | `ToolCandidate`, `fitTools`, `describeToolSchema`, `inferPropsFromDescription`, `buildArgsFromSchema`, `renderToolOutput`, `truncateOutput`, `isDangerousCommandGuarded` | Schema-fit selection, argument construction, guardrail, dispatch and output rendering |
-| Loop detection | `LOOP_*`, `LoopCall`, `LoopCandidate`, `canonicalJson`, `loopCallKey`, `findExactLoop`, `findLoopCandidate`, `checkLoopAndBuildWarning`, `buildLoopWarning` | Deterministic repeated-call detection plus classifier judgement for varying output |
-| Edit checks | `EDIT_TOOLS`, `TS_EXTENSIONS`, `COMMAND_PARSERS`, `runParser`, `findSyntaxErrors`, `excerptAroundEdit` | Parser checks after edits and a bounded classifier bug check on medium/high |
-| Plugin setup | `Plugin.define`, `setup` | Wires configuration, semantic clients, all hooks, all tools and per-session state |
+The runtime is split by responsibility. `index.ts` is the only entry point and the orchestration layer; capability dependencies flow one way: `index.ts` → `provider.ts` / `decision.ts` / `embed.ts`, with `embed.ts` → `decision.ts` → `provider.ts`. No capability module imports `index.ts`.
+
+| File | Role |
+|---|---|
+| `index.ts` | `Plugin.define` and `setup`: reads configuration, creates the shared semantic client, registers every hook and tool, owns per-session state, and keeps the stat-only agent-docs / semantic-search orientation note |
+| `provider.ts` | Provider presets, plugin-option resolution, bearer-token resolution (including the OpenCode Go account resolver), complexity levels, and the per-request effort dialect of the primary model |
+| `decision.ts` | System One client and the primitives every classifier feature shares: transcript utilities, batched `noul`/`choice` calls, history digest, skill questions, tool exposure, loop fingerprints, edit-check parser helpers and `reflex_run` dispatch helpers |
+| `embed.ts` | OpenAI-compatible embeddings client and every feature built on it: semantic answer cache, `.ai/LONGTERM.md` memory, semantic search and semantic tool retrieval |
+
+| Area | Module | Key symbols | Role |
+|---|---|---|---|
+| Provider presets | `provider.ts` | `ProviderPreset`, `PRESET_BASE_URLS` | Maps the named presets (`llamacpp`, `ollama`, `lmstudio`, `typesafe`, `openrouter`, `vercel`, `opencode`, `opencode-go`) to default System One base URLs; `custom` requires an explicit `baseURL` |
+| Configuration | `provider.ts` | `SystemOneConfig`, `EmbeddingsConfig`, `resolveConfig`, `resolveEmbeddingsConfig`, `resolveEnv`, `clampNumber` | Parses plugin options, resolves `{env:NAME}`, normalizes bounds, and derives feature defaults |
+| Credentials | `provider.ts` | `systemOneApiKey`, `systemOneHeaders`, `createOpenCodeGoTokenProvider` | Configured key first, then the opt-in OpenCode account resolver; an unavailable credential leaves the request unauthenticated |
+| Complexity / levels | `provider.ts` | `LEVEL_REQUEST`, `EffortLevel`, `classifyComplexity`, `hasUserEffortOverride`, `hasExplicitEffortOptions` | Maps a complexity score to `simple`/`medium`/`high` and detects user-selected variants or effort settings that must win |
+| Effort dialects | `provider.ts` | `parseGlmModel`, `parseMimoModel`, `parseGeminiModel`, `parseQwenModel`, `parseKimiModel`, `parseGrokModel`, `parseMiniMaxModel`, `applyZaiLevel`, `applyOpenAiLevel`, `applyMimoLevel`, `applyGeminiLevel`, `applyQwenLevel`, `applyKimiLevel`, `applyGrokLevel`, `applyMiniMaxLevel`, `applyEffortToRequest`, `isAnthropicMessagesEndpoint`, `isOpenRouterUrl`, `OPENCODE_GO_URL`, `detectBackend`, `detectLocalServer`, `LOCAL_EFFORT` | Detects the requested model's dialect and rewrites each primary request in the fields that model actually accepts |
+| Message utilities | `decision.ts` | `contentToText`, `proseOfMessage`, `isStructuralMessage`, `latestUserMessage`, `latestUserPromptKey`, `historyMessageKey`, `isFoldBlock`, `recentProseContext` | Normalizes transcript shapes and separates prose from tool/reasoning plumbing |
+| System One client | `decision.ts` | `askSystemOne`, `askSystemOneMany`, `askSystemOneManyChunked`, `createSystemOneDecisionBatcher`, `askSystemOneChoice`, `askSystemOneChoiceMany` | Typed decision calls, fallback model retry, 12 ms coalescing of parallel checks, batched `choice` extraction |
+| History compaction | `decision.ts` | `COMPACT_*`, `DIGEST_BUCKETS`, `buildHistoryDigest`, `mergeHistoryBlock`, `HistoryFoldState`, `preservedVerbatimCopy`, `withoutToolParts`, `dropOrphanToolParts` | Incremental fold of old prose into a bounded digest and safe tool-call/result pairing |
+| Skill suggestions | `decision.ts` | `SkillCandidate`, `SkillSuggestion`, `skillSuggestQuestion`, `skillSuggestionLine`, `buildSkillSuggestionBlock`, `loadedSkillIds`, `skillToolArgs` | Judges the skill catalog on the opening prompt when the `skill` tool is exposed, and nudges only matches the model has not loaded |
+| Agent-docs / orientation note | `index.ts` | `AgentDocsFound`, `detectAgentDocs`, `buildAgentDocsNote`, `buildSemanticSearchNote`, `buildProjectNote` | Stat-only detection of root `AGENTS.md` / `.ai/`, the one-shot pointer note, and the semantic-search advice; skipped for subagent sessions |
+| Long-term memory | `embed.ts` | `LONGTERM_HEADER`, `projectAIDirectory`, `ensureProjectMemoryFile`, `parseMemoryChunks`, `readProjectMemory`, `retrieveProjectMemory`, `queueMemoryWrite`, `appendProjectMemoryFacts`, `captureProjectMemory`, `scheduleProjectMemoryCapture` | `.ai/LONGTERM.md` creation, chunking, retrieval, deduplicated writes and background capture |
+| Memory maintenance | `embed.ts` | `MemoryUnit`, `parseMemoryUnits`, `removeMemoryUnits`, `closestMemoryUnits`, `forgetProjectMemoryFact`, `pruneSupersededMemoryFacts`, `MemoryWriteContext`, `MemoryWriteResult`, `MemoryForgetOutcome` | Line-preserving fact removal, the `reflex_forget` path with semantic candidates, and classifier-confirmed supersession on explicit writes |
+| Semantic search | `embed.ts` | `SEARCH_*`, `isSearchableFile`, `walkSearchableProject`, `chunkSearchText`, `refreshSearchIndex`, `semanticSearchProject` | Incremental in-memory index over project text with credential/vendor filtering |
+| Embeddings client | `embed.ts` | `hashText`, `normalizeVector`, `cosineSimilarity`, `embeddingInput`, `createEmbeddingClient` | OpenAI-compatible `POST <baseURL>/embeddings` client with model discovery, batching, caching and cooldown |
+| Semantic cache | `embed.ts` | `SEMANTIC_CACHE_*`, `SemanticCacheEntry`, `cachedRequestInfo`, `syntheticGenerateResult`, `syntheticTextStream`, `wrapLanguageModelWithSemanticCache` | Opening-turn near-duplicate answer reuse through the AISDK language-model wrapper |
+| Tool exposure | `decision.ts` | `TOOL_CORE`, `TOOL_GROUPS`, `ToolGroup`, `planToolExposure`, `applyToolExposure`, `groupCandidates`, `TOOL_TIERS`, `tierForScore` | Keeps the core, judges long-tail tools by purpose group, and falls back to a complexity tier |
+| Semantic tool retrieval | `embed.ts` | `SemanticToolSelection`, `selectToolsSemantically`, `applySemanticToolExposure` | Replaces group questions with embedding top-k when an embeddings model is configured |
+| `reflex_run` dispatch | `decision.ts` | `ToolCandidate`, `fitTools`, `describeToolSchema`, `inferPropsFromDescription`, `buildArgsFromSchema`, `renderToolOutput`, `truncateOutput`, `isDangerousCommandGuarded` | Schema-fit selection, argument construction, guardrail, dispatch and output rendering; `index.ts` registers the tool |
+| Loop detection | `decision.ts` | `LOOP_*`, `LoopCall`, `LoopCandidate`, `canonicalJson`, `loopCallKey`, `findExactLoop`, `findLoopCandidate`, `checkLoopAndBuildWarning`, `buildLoopWarning` | Deterministic repeated-call detection plus classifier judgement for varying output |
+| Edit checks | `decision.ts` | `EDIT_TOOLS`, `TS_EXTENSIONS`, `COMMAND_PARSERS`, `runParser`, `findSyntaxErrors`, `excerptAroundEdit` | Parser checks after edits and a bounded classifier bug check on medium/high |
+| Plugin setup | `index.ts` | `Plugin.define`, `setup` | Wires configuration, semantic clients, all hooks, all tools and per-session state |
 
 ## 5. Hook and tool surface
 
@@ -183,7 +197,7 @@ If the agent has an explicit non-default variant or effort option, the plugin do
 | MiniMax | MiniMax-M3 onwards | Anthropic messages: `thinking.type: adaptive` (M3) + `output_config.effort` (M3.1+); chat: `thinking.type` (M3) + `reasoning_effort` (M3.1+); OpenRouter: `reasoning.effort`; Responses: `reasoning.effort`; `none` is never sent |
 | Local | Loopback or private-network host | llama.cpp/Ollama: top-level `reasoning_effort`; llama.cpp additionally `chat_template_kwargs.enable_thinking`; LM Studio stays untouched |
 
-The model dialect is detected per request from `event.model` (falling back to the body's `model`), so a gateway proxying many models never sends one model's fields to another. `detectLocalServer` probes `/v1/models` once per origin and caches the result. OpenCode Go's route is recognized by `OPENCODE_GO_URL`; that provider ignores `event.options.maxTokens`, so the GLM, MiMo and Gemini appliers enforce the level cap on the wire (`max_completion_tokens` / `maxOutputTokens`).
+The model dialect is detected per request from `event.model` (falling back to the body's `model`), so a gateway proxying many models never sends one model's fields to another. `applyEffortToRequest` dispatches the detected dialect and rewrites the body; `detectLocalServer` probes `/v1/models` once per origin and caches the result. OpenCode Go's route is recognized by `OPENCODE_GO_URL`; that provider ignores `event.options.maxTokens`, so the GLM, MiMo and Gemini appliers enforce the level cap on the wire (`max_completion_tokens` / `maxOutputTokens`).
 
 ## 8. History compaction
 
@@ -257,7 +271,7 @@ All semantic features share one client; the whole group is inert unless `embeddi
 | `debugLog` option | Plugin | Optional append-only log of primary request bodies after effort rewrites, permission evaluations and guard scores |
 | Legacy `plugins/reflex/index.ts` | `install.sh` (fallback only) | Local copy of the plugin used only when the standard package install is unavailable |
 
-Everything else is process memory. The plugin keeps per-session maps for the effort level, dynamic-effort flag, request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, project orientation note and loop-guard state; process-wide maps hold the semantic answer cache, memory capture state, long-term chunk cache, search indexes and local-server probes.
+Everything else is process memory. The plugin keeps per-session maps in `index.ts` for the effort level, dynamic-effort flag, request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, project orientation note and loop-guard state; `embed.ts` holds the semantic answer cache, memory capture state, long-term chunk cache and search indexes; `provider.ts` holds the local-server probe cache.
 
 ## 13. Installer (`install.sh`)
 
@@ -345,7 +359,7 @@ The invariant is consistent: classifier and embeddings failures degrade features
 ## 17. Compatibility and development
 
 - **Harness:** OpenCode V2 only. The package declares `@opencode/plugin >=2` as a peer dependency and uses `Plugin.define` plus the V2 context domains; there are no V1 hooks or other-agent shims.
-- **TypeScript:** ES2022 modules, `strict: true`, `noEmit`. The runtime imports only the host API and Node/Bun globals; heavy optional parsers such as `typescript` are loaded with dynamic `import()` and their absence degrades the edit check.
+- **TypeScript:** ES2022 modules, `strict: true`, `noEmit`. The runtime is four ESM modules under `plugins/opencode/`; keep the dependency direction `index.ts` → `decision.ts` / `embed.ts` / `provider.ts`, with `embed.ts` → `decision.ts` → `provider.ts`. The runtime imports only the host API and Node/Bun globals; heavy optional parsers such as `typescript` are loaded with dynamic `import()` and their absence degrades the edit check.
 - **Bash:** `install.sh` requires Bash 4.0+ for associative arrays (macOS's system Bash 3.2 is too old) and targets Unix-like environments with `read -r -p`; it disables color when stdout is not a TTY or `NO_COLOR` is set.
 - **Checks:** `bun run check` runs `tsc --noEmit` over `plugins/**/*.ts`. There is no committed test suite; temporary harnesses are required by `AGENTS.md` for every change.
 - **No build:** OpenCode loads the TypeScript entry directly. `package.json` has no build script; the `files` list determines what the package CLI publishes.
@@ -354,11 +368,11 @@ The invariant is consistent: classifier and embeddings failures degrade features
 
 | To add… | Change |
 |---|---|
-| A new classifier question | Add it to the batched request in the `context` hook, add the cache field to `RequestDecisionCache`, and define the fail-open default when the answer is `null` |
-| A new effort dialect | Add a model parser and an in-place applier, wire it into `detectBackend`, add any per-level constants, and document the fields in this file and the example config |
-| A new embeddings feature | Add the config field in `resolveEmbeddingsConfig`, use the shared client, keep the failure path silent, and register a tool only if the feature is user-invoked |
-| A new provider preset | Add to `PRESET_BASE_URLS`, then to `install.sh` `PRESET_URL` / `PRESET_MODEL` / `PRESET_HINT` and the provider prompt case; update the README and `opencode.example.jsonc` |
-| A new tool | Register it through `ctx.tool.transform`; add it to `TOOL_CORE` if it must never be trimmed, and to the `reflex_run` meta-tool exclusion set if it must not be dispatched |
+| A new classifier question | Add it to the batched request in the `context` hook (`index.ts`), add the cache field to `RequestDecisionCache` (`decision.ts`), and define the fail-open default when the answer is `null` |
+| A new effort dialect | Add a model parser and an in-place applier in `provider.ts`, wire it into `detectBackend`, add any per-level constants, and document the fields in this file and the example config |
+| A new embeddings feature | Add the config field in `resolveEmbeddingsConfig` (`provider.ts`), build it on the shared client in `embed.ts`, keep the failure path silent, and register a tool in `index.ts` only if the feature is user-invoked |
+| A new provider preset | Add to `PRESET_BASE_URLS` (`provider.ts`), then to `install.sh` `PRESET_URL` / `PRESET_MODEL` / `PRESET_HINT` and the provider prompt case; update the README and `opencode.example.jsonc` |
+| A new tool | Register it through `ctx.tool.transform` in `index.ts`; add it to `TOOL_CORE` in `decision.ts` if it must never be trimmed, and to the `reflex_run` meta-tool exclusion set if it must not be dispatched |
 | A new file written by the plugin | Keep it inside `.ai/` unless it is the explicit `debugLog`; document the path here and in the memory feature's opt-in rules |
 
 ## 19. Known limitations
@@ -368,4 +382,4 @@ The invariant is consistent: classifier and embeddings failures degrade features
 - The semantic answer cache is process memory only and is cleared when OpenCode restarts.
 - The semantic search index is process memory only; it rebuilds after a restart.
 - Memory maintenance scans the most recent 500 units for `reflex_forget` candidates and 400 stored bullets for supersession, so very large memory files are cleaned incrementally from the newest end; an older fact can still be removed explicitly by its text.
-- The plugin is currently one module; navigating it relies on the section banners and the module map above rather than file boundaries.
+- The `context` hook remains the orchestration point in `index.ts`: it combines the decision and embedding verdicts into one request. The capability implementations live in `decision.ts` and `embed.ts`, so extending a feature usually means editing the owning module and wiring it in `index.ts`.
