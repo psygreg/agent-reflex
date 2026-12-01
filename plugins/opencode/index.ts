@@ -79,6 +79,25 @@ const MEMORY_CAPTURE_BATCH_MIN = 6;
 const MEMORY_CAPTURE_BATCH_CHARS = 6_000;
 const MEMORY_CAPTURE_MAX_PENDING = 60;
 
+// Memory maintenance. There are two removal paths:
+//  - the reflex_forget tool removes a fact the model names explicitly (exact,
+//    substring, or semantic candidates when the wording differs);
+//  - an explicitly remembered fact can supersede related stored facts. The
+//    candidate pairs are narrowed with embeddings first, then one classifier
+//    question per pair decides whether the older fact would now mislead future
+//    work. Only pairs above the confirmation threshold are deleted.
+// Background capture and compaction never delete contradictions on their own:
+// their facts come from older turns, so a newer stored fact is the safer one.
+const MEMORY_PRUNE_MIN_SIMILARITY = 0.55;
+const MEMORY_PRUNE_CONFIRM_SCORE = 0.85;
+const MEMORY_PRUNE_MAX_SCAN = 400;
+const MEMORY_PRUNE_MAX_NEW_FACTS = 8;
+const MEMORY_PRUNE_MAX_PER_FACT = 3;
+const MEMORY_PRUNE_MAX_PAIRS = 12;
+const MEMORY_FORGET_MIN_SIMILARITY = 0.55;
+const MEMORY_FORGET_MAX_SCAN = 500;
+const MEMORY_FORGET_MAX_CANDIDATES = 5;
+
 // Semantic answer cache: off unless explicitly enabled. Only the opening turn
 // of a conversation is cached (system prompt + tool set + model must match),
 // and only plain-text answers with no tool calls are stored.
@@ -1037,6 +1056,7 @@ const CONFIDENCE_TOOL = "systemone_check_confidence";
 const TOOL_EXPOSURE_TOOL = "systemone_reveal_tools";
 const SEMANTIC_SEARCH_TOOL = "semantic_search";
 const MEMORY_TOOL = "reflex_remember";
+const MEMORY_FORGET_TOOL = "reflex_forget";
 const SKILL_TOOL = "skill";
 
 // Effort dialect a primary request may speak, decided per request from the model
@@ -1065,6 +1085,8 @@ interface EmbeddingsConfig {
   memory: boolean;
   memoryTopK: number;
   memoryMinScore: number;
+  // Remove a stored fact when an explicitly remembered fact supersedes it.
+  memoryPrune: boolean;
   // The semantic_search tool over project docs and code.
   search: boolean;
   // Semantic answer cache (opening turn, plain-text answers only).
@@ -1161,6 +1183,7 @@ function resolveEmbeddingsConfig(value: unknown): EmbeddingsConfig | undefined {
     memory: object?.memory !== false,
     memoryTopK: Math.round(clampNumber(object?.memoryTopK, MEMORY_TOP_K, 1, 16)),
     memoryMinScore: clampNumber(object?.memoryMinScore, MEMORY_MIN_SCORE, 0, 1),
+    memoryPrune: object?.memoryPrune !== false,
     search: object?.search !== false,
     cache: object?.cache === true,
     cacheThreshold: clampNumber(object?.cacheThreshold, SEMANTIC_CACHE_THRESHOLD, 0.5, 1),
@@ -2360,6 +2383,39 @@ function buildAgentDocsNote(found: AgentDocsFound): string {
   );
 }
 
+// Tells the model that semantic retrieval is available and when it beats the
+// literal search tools. The tool schema alone says what the tool does; this
+// note says to reach for it first on concept-level lookups, which is the
+// behavior that actually saves the grep/list/read round-trips.
+function buildSemanticSearchNote(): string {
+  return (
+    `[Semantic search]: The \`${SEMANTIC_SEARCH_TOOL}\` tool is available in this project. ` +
+    `Use it when you need to find where a concept, behavior or decision is handled but do not know the exact identifier: ` +
+    `describe the intent in natural language instead of guessing grep terms. ` +
+    `Reach for grep when you already know the exact text to match, and read when you need a whole file. ` +
+    `This note is shown only on this initial prompt and is not repeated later.`
+  );
+}
+
+interface ProjectNoteOptions {
+  agentDocs: boolean;
+  semanticSearch: boolean;
+}
+
+// The opening-turn orientation note. It combines the guidance pointer and the
+// semantic-search advice into one system message, so the model pays for the
+// pointers once per conversation instead of on every prompt. Each part is
+// independently gated and an empty combination produces no note at all.
+function buildProjectNote(found: AgentDocsFound, options: ProjectNoteOptions): string {
+  const parts: string[] = [];
+  if (options.agentDocs) {
+    const docs = buildAgentDocsNote(found);
+    if (docs) parts.push(docs);
+  }
+  if (options.semanticSearch) parts.push(buildSemanticSearchNote());
+  return parts.join("\n\n");
+}
+
 // ============ LONG-TERM PROJECT MEMORY (.ai/LONGTERM.md) ============
 // A repository that carries a .ai/ directory can keep durable project facts in
 // .ai/LONGTERM.md. The file stays human-readable Markdown: every `##` section is
@@ -2512,6 +2568,147 @@ function parseMemoryChunks(markdown: string): LongTermChunk[] {
   return chunks.slice(0, MEMORY_MAX_CHUNKS);
 }
 
+// A removable unit of the memory file: one bullet (the format the plugin
+// writes) or one paragraph (a hand-edited fact). `start` and `end` are line
+// indexes into the original text, so removal can leave every other line
+// untouched.
+interface MemoryUnit {
+  start: number;
+  end: number;
+  text: string;
+  bullet: boolean;
+}
+
+const MEMORY_BULLET_RE = /^(?:[-*+]|\d+[.)])\s+/;
+
+function parseMemoryUnits(markdown: string): MemoryUnit[] {
+  const lines = markdown.split(/\r?\n/);
+  const units: MemoryUnit[] = [];
+  let inComment = false;
+  let paragraph: { start: number; lines: string[] } | null = null;
+
+  const flushParagraph = () => {
+    if (!paragraph) return;
+    const text = paragraph.lines.join("\n").trim();
+    if (text) {
+      units.push({
+        start: paragraph.start,
+        end: paragraph.start + paragraph.lines.length,
+        text,
+        bullet: false,
+      });
+    }
+    paragraph = null;
+  };
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index].trim();
+    if (inComment) {
+      if (line.includes("-->")) inComment = false;
+      continue;
+    }
+    if (line.startsWith("<!--")) {
+      flushParagraph();
+      if (!line.includes("-->")) inComment = true;
+      continue;
+    }
+    if (!line) {
+      flushParagraph();
+      continue;
+    }
+    if (/^#{1,6}\s+/.test(line)) {
+      flushParagraph();
+      // Headings separate units; `###`+ stay inside their `##` section, so
+      // bullets below them remain removable rather than being skipped.
+      continue;
+    }
+    if (MEMORY_BULLET_RE.test(line)) {
+      flushParagraph();
+      units.push({
+        start: index,
+        end: index + 1,
+        text: line.replace(MEMORY_BULLET_RE, "").trim(),
+        bullet: true,
+      });
+      continue;
+    }
+    if (!paragraph) paragraph = { start: index, lines: [] };
+    paragraph.lines.push(line);
+  }
+  flushParagraph();
+  return units.filter((unit) => unit.text.length > 0);
+}
+
+// Rewrites the memory file without the given units. A `##` section left with
+// only headings or blank lines is dropped, blank runs are collapsed, and every
+// other line stays intact apart from line-ending normalization and whitespace
+// cleanup at the end.
+function removeMemoryUnits(markdown: string, units: MemoryUnit[]): string {
+  const lines = markdown.split(/\r?\n/);
+  const remove = new Set<number>();
+  for (const unit of units) {
+    for (let index = unit.start; index < unit.end; index++) remove.add(index);
+  }
+  const remaining = lines.filter((_, index) => !remove.has(index));
+
+  const kept: string[] = [];
+  for (let index = 0; index < remaining.length; ) {
+    const line = remaining[index];
+    if (/^##\s+/.test(line)) {
+      let end = index + 1;
+      while (end < remaining.length && !/^#{1,2}\s+/.test(remaining[end])) end++;
+      const body = remaining.slice(index + 1, end);
+      const hasContent = body.some((entry) => entry.trim() && !/^#{1,6}\s+/.test(entry.trim()));
+      if (!hasContent) {
+        index = end;
+        continue;
+      }
+      kept.push(...remaining.slice(index, end));
+      index = end;
+      continue;
+    }
+    kept.push(line);
+    index++;
+  }
+
+  const collapsed: string[] = [];
+  for (const line of kept) {
+    if (!line.trim() && collapsed.length > 0 && !collapsed[collapsed.length - 1].trim()) continue;
+    collapsed.push(line);
+  }
+  while (collapsed.length > 0 && !collapsed[collapsed.length - 1].trim()) collapsed.pop();
+  return `${collapsed.join("\n")}\n`;
+}
+
+// The closest stored facts to a free-form query. Used only to point the model
+// at the exact text when reflex_forget cannot find a literal match; semantic
+// similarity alone never deletes anything.
+async function closestMemoryUnits(
+  client: EmbeddingClient,
+  query: string,
+  units: MemoryUnit[],
+  limit: number,
+): Promise<Array<{ unit: MemoryUnit; score: number }>> {
+  const scan = units.slice(-MEMORY_FORGET_MAX_SCAN);
+  if (scan.length === 0) return [];
+  let vectors: Array<number[] | null>;
+  try {
+    vectors = await client.embed([query, ...scan.map((unit) => unit.text)]);
+  } catch {
+    return [];
+  }
+  const queryVector = vectors[0];
+  if (!queryVector) return [];
+  return scan
+    .map((unit, index) => ({
+      unit,
+      score: vectors[index + 1] ? cosineSimilarity(queryVector, vectors[index + 1] as number[]) : -1,
+    }))
+    .filter((match) => match.score >= MEMORY_FORGET_MIN_SIMILARITY)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+}
+
 // Reads .ai/LONGTERM.md with a stat-based cache. Returns undefined when the
 // project has no .ai directory, and an empty array when the file is absent.
 async function readProjectMemory(root: string | undefined): Promise<LongTermChunk[] | undefined> {
@@ -2570,7 +2767,8 @@ async function retrieveProjectMemory(
   console.log(`[System One Memory]: Retrieved ${lines.length} long-term chunk(s) from .ai/LONGTERM.md.`);
   return (
     `[Long-term project memory] Relevant facts recorded in .ai/LONGTERM.md for this project ` +
-    `(retrieved for this request; the file is available if you need more):\n${lines.join("\n")}`
+    `(retrieved for this request; the file is available if you need more):\n${lines.join("\n")}\n` +
+    `If a fact above is no longer applicable, remove it with the \`${MEMORY_FORGET_TOOL}\` tool instead of carrying it forward.`
   );
 }
 
@@ -2606,6 +2804,111 @@ function memoryFactText(line: string): string {
   return text.trim();
 }
 
+// Removes stored bullet facts that an explicitly remembered fact supersedes.
+// Embeddings narrow the candidates to related facts, then one classifier
+// question per pair does the actual judgement: this is a deletion path, so the
+// confirmation bar is high and a missing answer keeps the fact. Returns the
+// rewritten file text and the removed fact texts (empty when nothing changed).
+async function pruneSupersededMemoryFacts(
+  config: SystemOneConfig,
+  client: EmbeddingClient,
+  markdown: string,
+  newFacts: string[],
+): Promise<{ text: string; removed: string[] }> {
+  const unchanged = { text: markdown, removed: [] as string[] };
+  if (!config.embeddings?.memoryPrune) return unchanged;
+  const facts = newFacts
+    .map((fact) => fact.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .slice(0, MEMORY_PRUNE_MAX_NEW_FACTS);
+  const units = parseMemoryUnits(markdown).filter((unit) => unit.bullet && unit.text.trim());
+  if (facts.length === 0 || units.length === 0) return unchanged;
+  const scan = units.slice(-MEMORY_PRUNE_MAX_SCAN);
+
+  let vectors: Array<number[] | null>;
+  try {
+    vectors = await client.embed([...facts, ...scan.map((unit) => unit.text)]);
+  } catch {
+    return unchanged;
+  }
+  const factVectors = vectors.slice(0, facts.length);
+  const unitVectors = vectors.slice(facts.length);
+
+  // Build every related (new fact, older fact) pair, then pick strongest first:
+  // an older fact is judged against the new fact that relates to it most, and a
+  // single new fact cannot delete an unbounded set of older facts.
+  const candidates: Array<{ factIndex: number; fact: string; unit: MemoryUnit; score: number }> = [];
+  for (let factIndex = 0; factIndex < facts.length; factIndex++) {
+    const factVector = factVectors[factIndex];
+    if (!factVector) continue;
+    for (let unitIndex = 0; unitIndex < scan.length; unitIndex++) {
+      const unitVector = unitVectors[unitIndex];
+      if (!unitVector) continue;
+      const score = cosineSimilarity(factVector, unitVector);
+      if (score < MEMORY_PRUNE_MIN_SIMILARITY) continue;
+      candidates.push({ factIndex, fact: facts[factIndex], unit: scan[unitIndex], score });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+
+  const chosenUnits = new Set<number>();
+  const perFact = new Map<number, number>();
+  const selected: typeof candidates = [];
+  for (const candidate of candidates) {
+    if (chosenUnits.has(candidate.unit.start)) continue;
+    if ((perFact.get(candidate.factIndex) ?? 0) >= MEMORY_PRUNE_MAX_PER_FACT) continue;
+    chosenUnits.add(candidate.unit.start);
+    perFact.set(candidate.factIndex, (perFact.get(candidate.factIndex) ?? 0) + 1);
+    selected.push(candidate);
+    if (selected.length >= MEMORY_PRUNE_MAX_PAIRS) break;
+  }
+  if (selected.length === 0) return unchanged;
+
+  const questionsById: Record<string, string> = {};
+  selected.forEach((pair, index) => {
+    questionsById[`prune_${index}`] =
+      `Newly recorded project fact:\n"${pair.fact}"\n\n` +
+      `Older stored project fact:\n"${pair.unit.text}"\n\n` +
+      `Does the newly recorded fact contradict, replace, or otherwise make the older fact obsolete? ` +
+      `Answer YES only if keeping the older fact would now mislead future work. ` +
+      `Answer NO if both facts remain true or the older fact is still useful.`;
+  });
+
+  let answers: Record<string, number>;
+  try {
+    answers = await askSystemOneManyChunked(
+      config,
+      "Project memory maintenance: new durable facts were just recorded. Decide which older stored facts are now obsolete.",
+      questionsById,
+    );
+  } catch {
+    return unchanged; // classifier unavailable: keep every fact
+  }
+
+  const confirmed: MemoryUnit[] = [];
+  selected.forEach((pair, index) => {
+    if ((answers[`prune_${index}`] ?? 0) >= MEMORY_PRUNE_CONFIRM_SCORE) confirmed.push(pair.unit);
+  });
+  if (confirmed.length === 0) return unchanged;
+
+  const unique = [...new Map(confirmed.map((unit) => [unit.start, unit])).values()];
+  return { text: removeMemoryUnits(markdown, unique), removed: unique.map((unit) => unit.text) };
+}
+
+interface MemoryWriteContext {
+  config?: SystemOneConfig;
+  embeddings?: EmbeddingClient | null;
+  // Only an explicit reflex_remember may delete older facts. Background capture
+  // and compaction write facts extracted from older turns, so removing a stored
+  // fact on their word could delete a newer correction another session saved.
+  prune?: boolean;
+}
+
+interface MemoryWriteResult {
+  added: number;
+  removed: string[];
+}
+
 // Appends facts as one dated section. Duplicate lines are dropped (a fact the
 // memory already carries is not written again), the file is created with its
 // header on first use, and a missing .ai directory means no write at all.
@@ -2613,14 +2916,15 @@ async function appendProjectMemoryFacts(
   root: string | undefined,
   lines: string[],
   sessionID: string,
-): Promise<number> {
+  context: MemoryWriteContext = {},
+): Promise<MemoryWriteResult> {
   const dir = await projectAIDirectory(root);
-  if (!dir) return 0;
+  if (!dir) return { added: 0, removed: [] };
   const facts = lines
     .map(memoryFactText)
     .filter(Boolean)
     .map((line) => (line.length > MEMORY_FACT_MAX_CHARS ? `${line.slice(0, MEMORY_FACT_MAX_CHARS)}…` : line));
-  if (facts.length === 0) return 0;
+  if (facts.length === 0) return { added: 0, removed: [] };
 
   const file = `${dir}/LONGTERM.md`;
   return queueMemoryWrite(file, async () => {
@@ -2634,16 +2938,91 @@ async function appendProjectMemoryFacts(
       seen.add(key);
       fresh.push(`- ${fact}`);
     }
-    if (fresh.length === 0) return 0;
+    if (fresh.length === 0) return { added: 0, removed: [] };
+
+    let base = existing;
+    let removed: string[] = [];
+    if (context.prune && context.config && context.embeddings) {
+      try {
+        const addedFacts = fresh.map((line) => line.replace(/^-+\s*/, ""));
+        const pruned = await pruneSupersededMemoryFacts(context.config, context.embeddings, existing, addedFacts);
+        if (pruned.removed.length > 0) {
+          base = pruned.text;
+          removed = pruned.removed;
+          console.log(`[System One Memory]: Removed ${pruned.removed.length} superseded fact(s) from .ai/LONGTERM.md.`);
+        }
+      } catch (error: any) {
+        // Maintenance is additive: a failed check never blocks the new fact.
+        console.warn(`[System One Memory]: Supersession check failed (${error?.message ?? error}); keeping existing facts.`);
+      }
+    }
 
     const date = new Date().toISOString().slice(0, 16).replace("T", " ");
     const session = sessionID ? ` — session ${sessionID.slice(0, 8)}` : "";
-    const base = existing.trim() ? `${existing.replace(/\s+$/, "")}\n` : LONGTERM_HEADER;
+    const header = base.trim() ? `${base.replace(/\s+$/, "")}\n` : LONGTERM_HEADER;
     const section = `\n## ${date}${session}\n${fresh.join("\n")}\n`;
-    await writeFile(file, `${base}${section}`);
+    await writeFile(file, `${header}${section}`);
     longTermCache.delete(file);
     console.log(`[System One Memory]: Added ${fresh.length} fact(s) to .ai/LONGTERM.md.`);
-    return fresh.length;
+    return { added: fresh.length, removed };
+  });
+}
+
+// Removes a fact named by the model. Literal matches (exact, then a unique
+// substring) are deleted directly; when the wording does not match, the closest
+// stored facts are returned so the model can retry with the exact text. The
+// semantic path never deletes on its own.
+interface MemoryForgetOutcome {
+  disabled: boolean;
+  absent: boolean;
+  removed: string[];
+  candidates: string[];
+}
+
+async function forgetProjectMemoryFact(
+  root: string | undefined,
+  fact: string,
+  client?: EmbeddingClient | null,
+): Promise<MemoryForgetOutcome> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return { disabled: true, absent: false, removed: [], candidates: [] };
+  const query = normalizeMemoryLine(fact);
+  if (!query) return { disabled: false, absent: false, removed: [], candidates: [] };
+  const file = `${dir}/LONGTERM.md`;
+
+  return queueMemoryWrite(file, async () => {
+    const { readFile, writeFile } = await import("node:fs/promises");
+    const existing = await readFile(file, "utf8").catch(() => undefined);
+    if (existing === undefined) return { disabled: false, absent: true, removed: [], candidates: [] };
+    const units = parseMemoryUnits(existing);
+
+    let matches = units.filter((unit) => normalizeMemoryLine(unit.text) === query);
+    if (matches.length === 0) {
+      const partial = units.filter((unit) => {
+        const key = normalizeMemoryLine(unit.text);
+        return (query.length >= 8 && key.includes(query)) || (key.length >= 16 && query.includes(key));
+      });
+      if (partial.length === 1) {
+        matches = partial;
+      } else if (partial.length > 1) {
+        return {
+          disabled: false,
+          absent: false,
+          removed: [],
+          candidates: partial.slice(0, MEMORY_FORGET_MAX_CANDIDATES).map((unit) => unit.text),
+        };
+      }
+    }
+
+    if (matches.length === 0) {
+      const closest = client ? await closestMemoryUnits(client, fact.trim(), units, MEMORY_FORGET_MAX_CANDIDATES) : [];
+      return { disabled: false, absent: false, removed: [], candidates: closest.map((match) => match.unit.text) };
+    }
+
+    await writeFile(file, removeMemoryUnits(existing, matches));
+    longTermCache.delete(file);
+    console.log(`[System One Memory]: Removed ${matches.length} fact(s) from .ai/LONGTERM.md.`);
+    return { disabled: false, absent: false, removed: matches.map((unit) => unit.text), candidates: [] };
   });
 }
 
@@ -2713,7 +3092,8 @@ async function captureProjectMemory(
   for (const key of keys) state.captured.add(key);
 
   if (digest.lines.length === 0) return 0;
-  const written = await appendProjectMemoryFacts(root, digest.lines, sessionID);
+  const result = await appendProjectMemoryFacts(root, digest.lines, sessionID);
+  const written = result.added;
   if (written > 0) {
     console.log(`[System One Memory]: Captured ${written} fact(s) from ${keys.length} session message(s).`);
   }
@@ -3064,7 +3444,8 @@ async function semanticSearchProject(
 // may explicitly instruct the model to call it, while tool relevance scoring only
 // sees the user prompt and could otherwise remove it as irrelevant. The
 // tool-exposure recovery tool is also core so it can restore the tools removed by
-// this hook.
+// this hook. The semantic search and memory tools stay exposed whenever they are
+// registered, so the model can act on the orientation and retrieval notes.
 const TOOL_CORE = new Set([
   "read",
   "grep",
@@ -3083,6 +3464,7 @@ const TOOL_CORE = new Set([
   TOOL_EXPOSURE_TOOL,
   SEMANTIC_SEARCH_TOOL,
   MEMORY_TOOL,
+  MEMORY_FORGET_TOOL,
 ]);
 
 // Tool exposure judges PURPOSE GROUPS, not individual tools: one decision
@@ -4228,13 +4610,14 @@ export default Plugin.define({
     // a first turn that could not consult the classifier (catalog down, silent
     // backend) leaves the check pending and retries on the next user prompt.
     const skillCheckedOnceBySession = new Map<string, string>();
-    // One-shot project agent-docs note per session, keyed to the user request
-    // it was created from (the conversation's initial prompt). `text` is empty
-    // when the repository carries no agent guidance, so the remaining calls of
-    // that turn skip both the filesystem check and the injection. The entry is
-    // dropped as soon as the conversation leaves its opening prompt, so the
-    // note can never return on a later prompt.
-    const agentDocsBySession = new Map<string, { promptKey: string; text: string }>();
+    // One-shot project orientation note per session, keyed to the user request
+    // it was created from (the conversation's initial prompt). It carries the
+    // agent-docs pointer and the semantic-search advice. `text` is empty when
+    // neither applies, so the remaining calls of that turn skip both the
+    // filesystem check and the injection. The entry is dropped as soon as the
+    // conversation leaves its opening prompt, so the note can never return on a
+    // later prompt.
+    const projectNoteBySession = new Map<string, { promptKey: string; text: string }>();
 
     // Consecutive failed checks per session and file. Reset when a check passes.
     const failuresByFile = new Map<string, number>();
@@ -4789,7 +5172,7 @@ export default Plugin.define({
         event.system.push({ type: "text", text: memoryBlock });
       }
 
-      // ---- SUB-ROUTINE B3: PROJECT AGENT-DOCS NUDGE (AGENTS.md / .ai) ----
+      // ---- SUB-ROUTINE B3: PROJECT ORIENTATION NUDGE (AGENTS.md / .ai / semantic search) ----
       // The opening turn's model calls carry the note (its content cannot
       // change between continuations of the same prompt); the entry is dropped
       // the moment the conversation leaves that prompt, so later prompts never
@@ -4798,16 +5181,18 @@ export default Plugin.define({
       // starts mid-task with its own prompt, so the note is only written for
       // an agent that runs primary conversations; when the agent's mode cannot
       // be read, the note stays silent rather than nudge the wrong session.
-      const agentDocsState = agentDocsBySession.get(event.sessionID);
-      if (agentDocsState) {
+      const semanticSearchNote = Boolean(embeddings && config.embeddings?.search);
+      const projectNoteWanted = config.agentDocs !== "off" || semanticSearchNote;
+      const projectNoteState = projectNoteBySession.get(event.sessionID);
+      if (projectNoteState) {
         const userCount = messages.filter((m) => m?.role === "user").length;
-        if (agentDocsState.promptKey !== promptKey || userCount > 1) {
-          agentDocsBySession.delete(event.sessionID);
-        } else if (agentDocsState.text) {
-          event.system.push({ type: "text", text: agentDocsState.text });
+        if (projectNoteState.promptKey !== promptKey || userCount > 1) {
+          projectNoteBySession.delete(event.sessionID);
+        } else if (projectNoteState.text) {
+          event.system.push({ type: "text", text: projectNoteState.text });
         }
       } else if (
-        config.agentDocs !== "off" &&
+        projectNoteWanted &&
         promptKey &&
         !messages.some((m) => m?.role === "assistant" || m?.role === "tool")
       ) {
@@ -4819,8 +5204,14 @@ export default Plugin.define({
           primaryAgent = false;
         }
         if (primaryAgent) {
-          const text = buildAgentDocsNote(await detectAgentDocs(ctx.location?.directory));
-          agentDocsBySession.set(event.sessionID, { promptKey, text });
+          const found = config.agentDocs !== "off"
+            ? await detectAgentDocs(ctx.location?.directory)
+            : { agentsMd: false, aiDir: false };
+          const text = buildProjectNote(found, {
+            agentDocs: config.agentDocs !== "off",
+            semanticSearch: semanticSearchNote,
+          });
+          projectNoteBySession.set(event.sessionID, { promptKey, text });
           if (text) event.system.push({ type: "text", text });
         }
       }
@@ -5126,7 +5517,7 @@ export default Plugin.define({
         editor.add({
           name: MEMORY_TOOL,
           description:
-            "Save a durable project fact to .ai/LONGTERM.md so future sessions can retrieve it: a user preference, a convention, a non-obvious architectural decision, a gotcha, or an environment detail. Do not store transient task state or anything already obvious from the code. Only available in projects carrying a .ai/ directory.",
+            "Save a durable project fact to .ai/LONGTERM.md so future sessions can retrieve it: a user preference, a convention, a non-obvious architectural decision, a gotcha, or an environment detail. Do not store transient task state or anything already obvious from the code. A fact saved here supersedes contradicting stored facts when memory pruning is enabled. Only available in projects carrying a .ai/ directory.",
           input: {
             type: "object",
             properties: {
@@ -5142,13 +5533,17 @@ export default Plugin.define({
             const fact = String(input?.fact ?? "").trim();
             if (!fact) return { content: `[${MEMORY_TOOL}] No fact provided.` };
             const root = ctx.location?.directory;
-            let written = 0;
+            let result: MemoryWriteResult;
             try {
-              written = await appendProjectMemoryFacts(root, [fact], String(context?.sessionID ?? ""));
+              result = await appendProjectMemoryFacts(root, [fact], String(context?.sessionID ?? ""), {
+                config,
+                embeddings,
+                prune: true,
+              });
             } catch (error: any) {
               return { content: `[${MEMORY_TOOL}] Could not write .ai/LONGTERM.md: ${error?.message ?? error}` };
             }
-            if (written === 0) {
+            if (result.added === 0) {
               const aiDir = await projectAIDirectory(root);
               return {
                 content: aiDir
@@ -5156,7 +5551,69 @@ export default Plugin.define({
                   : `[${MEMORY_TOOL}] Not saved: project memory is disabled because this repository has no .ai/ directory.`,
               };
             }
-            return { content: `[${MEMORY_TOOL}] Saved to .ai/LONGTERM.md; future requests can retrieve it.` };
+            const pruned = result.removed.length > 0
+              ? ` Removed ${result.removed.length} superseded fact(s): ${result.removed.map((line) => clipChars(line, 160)).join("; ")}.`
+              : "";
+            return { content: `[${MEMORY_TOOL}] Saved to .ai/LONGTERM.md; future requests can retrieve it.${pruned}` };
+          },
+        });
+      });
+
+      // ==========================================
+      // TOOL: FORGET AN OUTDATED PROJECT FACT (.ai/LONGTERM.md)
+      // ==========================================
+      // The removal counterpart. A fact that a new decision, a changed
+      // convention or a fixed environment detail has made wrong must not keep
+      // being retrieved: the model can delete it by its stored text, and the
+      // semantic candidates point it at the exact wording when it only
+      // remembers the meaning. Registered under the same memory gate.
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: MEMORY_FORGET_TOOL,
+          description:
+            "Remove a stored project fact from .ai/LONGTERM.md when it is no longer applicable: a decision that was reversed, a convention that changed, an environment detail that is now wrong, or a fact superseded by new work. Pass the stored fact text, or a distinctive phrase from it. If no exact fact matches, the tool lists the closest stored facts so you can retry with the exact text. Use reflex_remember to save the corrected fact. Only available in projects carrying a .ai/ directory.",
+          input: {
+            type: "object",
+            properties: {
+              fact: {
+                type: "string",
+                description: "The stored fact to remove, or a distinctive phrase from it.",
+              },
+            },
+            required: ["fact"],
+            additionalProperties: false,
+          },
+          execute: async (input: any) => {
+            const fact = String(input?.fact ?? "").trim();
+            if (!fact) return { content: `[${MEMORY_FORGET_TOOL}] No fact provided.` };
+            let result: MemoryForgetOutcome;
+            try {
+              result = await forgetProjectMemoryFact(ctx.location?.directory, fact, embeddings);
+            } catch (error: any) {
+              return { content: `[${MEMORY_FORGET_TOOL}] Could not update .ai/LONGTERM.md: ${error?.message ?? error}` };
+            }
+            if (result.disabled) {
+              return { content: `[${MEMORY_FORGET_TOOL}] Not removed: project memory is disabled because this repository has no .ai/ directory.` };
+            }
+            if (result.absent) {
+              return { content: `[${MEMORY_FORGET_TOOL}] No stored facts were found in .ai/LONGTERM.md.` };
+            }
+            if (result.removed.length > 0) {
+              return {
+                content:
+                  `[${MEMORY_FORGET_TOOL}] Removed ${result.removed.length} fact(s) from .ai/LONGTERM.md:\n` +
+                  result.removed.map((line) => `- ${line}`).join("\n"),
+              };
+            }
+            if (result.candidates.length > 0) {
+              return {
+                content:
+                  `[${MEMORY_FORGET_TOOL}] No exact match for "${fact}". Closest stored facts:\n` +
+                  result.candidates.map((line) => `- ${line}`).join("\n") +
+                  `\nCall the tool again with the exact text of the fact to remove.`,
+              };
+            }
+            return { content: `[${MEMORY_FORGET_TOOL}] No stored fact matched "${fact}".` };
           },
         });
       });
@@ -5207,7 +5664,7 @@ export default Plugin.define({
           // Pool-driven: read the REAL registered tool pool and dispatch from it —
           // no hardcoded tool catalog or guessed arg shapes. Meta-tools (reflex_run
           // itself and the Code Mode infrastructure) are not dispatch targets.
-          const META = new Set(["reflex_run", TOOL_EXPOSURE_TOOL, SEMANTIC_SEARCH_TOOL, MEMORY_TOOL, "execute", "search", "skill", "question", "subagent"]);
+          const META = new Set(["reflex_run", TOOL_EXPOSURE_TOOL, SEMANTIC_SEARCH_TOOL, MEMORY_TOOL, MEMORY_FORGET_TOOL, "execute", "search", "skill", "question", "subagent"]);
           let registered: any[] = [];
           try {
             registered = [...(await ctx.tool.list())];

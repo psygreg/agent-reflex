@@ -83,9 +83,10 @@
     //                              the loaded GGUF path)
     //                    apiKey    optional, {env:NAME} supported
     //                    toolRetrieval (true), memory (true), search (true),
-    //                    cache (false; opt-in), cacheThreshold (0.95),
-    //                    cacheMaxEntries (200), toolTopK (8),
-    //                    toolMinScore (0.2), memoryTopK (4),
+    //                    memoryPrune (true; remove facts an explicit
+    //                    reflex_remember supersedes), cache (false; opt-in),
+    //                    cacheThreshold (0.95), cacheMaxEntries (200),
+    //                    toolTopK (8), toolMinScore (0.2), memoryTopK (4),
     //                    memoryMinScore (0.3), timeoutMs (20000)
     //                  Configuring embeddings also opts into automatic tool
     //                  exposure when "tools" is unset; an explicit
@@ -123,6 +124,7 @@
     //       "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
     //       "toolRetrieval": true,
     //       "memory": true,
+    //       "memoryPrune": true,
     //       "search": true,
     //       "cache": false
     //     }

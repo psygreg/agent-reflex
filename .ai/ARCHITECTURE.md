@@ -14,8 +14,9 @@ The runtime plugin is a single ESM module loaded directly by OpenCode — there 
 | History compaction | First model call of a request when history exceeds 48 messages | `noul` per old prose message, `choice` per digest bucket | Keeps a recent window, preserves bounded high-relevance prose, folds the rest into a compact structured digest |
 | Tool exposure | Each user request | `noul` per tool purpose group, or embeddings top-k | Removes tool schemas the task cannot use while keeping the core toolset |
 | Skill suggestions | Initial prompt of a conversation | One `noul` per available skill | Injects the top matching skills for the model to load through the `skill` tool |
-| Agent-docs nudge | Initial prompt of a conversation | Filesystem stat only | Points the model at `AGENTS.md` / `.ai/` once, before work starts |
-| Long-term project memory | Requests in a repository with `.ai/` | Embeddings retrieval | Injects the closest `.ai/LONGTERM.md` chunks and captures durable facts in the background |
+| Project orientation note | Initial prompt of a conversation | Filesystem stat + configured features | Points the model at `AGENTS.md` / `.ai/` and advises `semantic_search` for concept-level lookups, once before work starts |
+| Long-term project memory | Requests in a repository with `.ai/` | Embeddings retrieval | Injects the closest `.ai/LONGTERM.md` chunks, captures durable facts in the background, and removes facts superseded by an explicit `reflex_remember` |
+| Memory forget | `reflex_forget` tool call | Exact/substring match, then embeddings candidates | Deletes a stored fact that is no longer applicable; semantic similarity only points at the exact text, it never deletes by itself |
 | Semantic search | `semantic_search` tool call | Embeddings top-k | Returns the closest code/docs chunks with file paths and line ranges |
 | Semantic answer cache | Opening turn of a conversation | Embeddings near-duplicate check | Returns a stored plain-text answer without contacting the provider; off by default |
 | `reflex_run` dispatch | Model calls the fallback tool | Deterministic schema fit, then optional `choice` | Runs the real underlying tool and feeds its output back |
@@ -79,7 +80,7 @@ First model call of a user request (context hook):
   6. Await the classifier batch, write verdicts into the request cache
   7. Compact history when it exceeds COMPACT_MIN_MESSAGES
   8. Apply the level's maxTokens; add the confidence note on medium/high
-  9. Inject skill suggestions, retrieved memory and the one-shot agent-docs note
+  9. Inject skill suggestions, retrieved memory and the one-shot project orientation note (agent-docs pointer plus semantic-search advice)
  10. Apply tool exposure last, so it has the final word on event.tools
 
 Tool continuations of the same request:
@@ -100,8 +101,9 @@ Per-session decisions live in module-level maps for the lifetime of the plugin p
 | System One client | `askSystemOne`, `askSystemOneMany`, `askSystemOneManyChunked`, `createSystemOneDecisionBatcher`, `askSystemOneChoice`, `askSystemOneChoiceMany`, `systemOneHeaders`, `systemOneApiKey`, `createOpenCodeGoTokenProvider` | Typed decision calls, fallback model retry, 12 ms coalescing of parallel checks, batched `choice` extraction |
 | History compaction | `COMPACT_*`, `DIGEST_BUCKETS`, `buildHistoryDigest`, `mergeHistoryBlock`, `HistoryFoldState`, `preservedVerbatimCopy`, `withoutToolParts`, `dropOrphanToolParts` | Incremental fold of old prose into a bounded digest and safe tool-call/result pairing |
 | Skill suggestions | `SkillCandidate`, `SkillSuggestion`, `skillSuggestQuestion`, `skillSuggestionLine`, `buildSkillSuggestionBlock`, `loadedSkillIds`, `skillToolArgs` | Judges the skill catalog on the opening prompt when the `skill` tool is exposed, and nudges only matches the model has not loaded |
-| Agent-docs nudge | `AgentDocsFound`, `detectAgentDocs`, `buildAgentDocsNote` | Stat-only detection of root `AGENTS.md` / `.ai/` and the one-shot pointer note; skipped for subagent sessions |
+| Agent-docs / orientation note | `AgentDocsFound`, `detectAgentDocs`, `buildAgentDocsNote`, `buildSemanticSearchNote`, `buildProjectNote` | Stat-only detection of root `AGENTS.md` / `.ai/`, the one-shot pointer note, and the semantic-search advice; skipped for subagent sessions |
 | Long-term memory | `LONGTERM_HEADER`, `projectAIDirectory`, `ensureProjectMemoryFile`, `parseMemoryChunks`, `readProjectMemory`, `retrieveProjectMemory`, `queueMemoryWrite`, `appendProjectMemoryFacts`, `captureProjectMemory`, `scheduleProjectMemoryCapture` | `.ai/LONGTERM.md` creation, chunking, retrieval, deduplicated writes and background capture |
+| Memory maintenance | `MemoryUnit`, `parseMemoryUnits`, `removeMemoryUnits`, `closestMemoryUnits`, `forgetProjectMemoryFact`, `pruneSupersededMemoryFacts`, `MemoryWriteContext`, `MemoryWriteResult`, `MemoryForgetOutcome` | Line-preserving fact removal, the `reflex_forget` path with semantic candidates, and classifier-confirmed supersession on explicit writes |
 | Semantic search | `SEARCH_*`, `isSearchableFile`, `walkSearchableProject`, `chunkSearchText`, `refreshSearchIndex`, `semanticSearchProject` | Incremental in-memory index over project text with credential/vendor filtering |
 | Embeddings client | `hashText`, `normalizeVector`, `cosineSimilarity`, `embeddingInput`, `createEmbeddingClient` | OpenAI-compatible `POST <baseURL>/embeddings` client with model discovery, batching, caching and cooldown |
 | Semantic cache | `SEMANTIC_CACHE_*`, `SemanticCacheEntry`, `cachedRequestInfo`, `syntheticGenerateResult`, `syntheticTextStream`, `wrapLanguageModelWithSemanticCache` | Opening-turn near-duplicate answer reuse through the AISDK language-model wrapper |
@@ -123,14 +125,15 @@ Per-session decisions live in module-level maps for the lifetime of the plugin p
 | `ctx.permission.hook("evaluate")` | Before a permission action executes | Scores shell commands and denies dangerous ones | `event.effect`, `event.message` |
 | `ctx.tool.hook("execute.after")` | After every completed tool call | Feeds the loop guard; runs syntax and semantic checks after `edit`/`write` | Appends notes to `event.result.content`; arms loop warnings |
 
-The plugin registers five tools:
+The plugin registers six tools:
 
 | Tool | Registered when | Purpose |
 |---|---|---|
 | `systemone_check_confidence` | Always | Scores the model's current reasoning; returns `CONTINUE` or `RESTART` (threshold 0.75 simple, 0.85 medium/high) |
 | `systemone_reveal_tools` | Always | Lists the request's captured tool pool and restores every schema removed by automatic exposure |
 | `semantic_search` | `embeddings.search` | Semantic code/docs search with file paths and line ranges |
-| `reflex_remember` | `embeddings.memory` | Appends an explicit durable fact to `.ai/LONGTERM.md` |
+| `reflex_remember` | `embeddings.memory` | Appends an explicit durable fact to `.ai/LONGTERM.md`; with `memoryPrune` on, classifier-confirmed facts that the new one supersedes are removed |
+| `reflex_forget` | `embeddings.memory` | Removes a stored fact by its text (exact or unique substring); when the wording differs, returns the closest stored facts so the model can retry with the exact text |
 | `reflex_run` | Always | Fallback dispatcher: chooses and runs the real underlying tool, then returns its output |
 
 ## 6. System One client
@@ -199,7 +202,7 @@ The digest buckets are: goal, architecture, requirements, constraints, interface
 
 ## 9. Tool exposure and `reflex_run`
 
-`TOOL_CORE` is always kept: `read`, `grep`, `glob`, `edit`, `write`, `bash`, `shell`, `task`, the Code Mode meta-tools (`execute`, `search`, `skill`, `question`), `reflex_run`, both System One tools, `semantic_search` and `reflex_remember`. Any tool the model has already used in the request's current transcript is also kept, so a multi-step task never loses a tool mid-flight.
+`TOOL_CORE` is always kept: `read`, `grep`, `glob`, `edit`, `write`, `bash`, `shell`, `task`, the Code Mode meta-tools (`execute`, `search`, `skill`, `question`), `reflex_run`, both System One tools, `semantic_search`, `reflex_remember` and `reflex_forget`. Any tool the model has already used in the request's current transcript is also kept, so a multi-step task never loses a tool mid-flight.
 
 When automatic exposure is on without embeddings, the classifier judges **purpose groups**, not individual tools:
 
@@ -220,7 +223,7 @@ With `embeddings.toolRetrieval` and `tools: "auto"`, semantic top-k replaces the
 
 `reflex_run` is the optional fallback dispatcher:
 
-1. Read the real registered tool pool, excluding `reflex_run`, `systemone_reveal_tools`, `semantic_search`, `reflex_remember`, `execute`, `search`, `skill`, `question` and `subagent`.
+1. Read the real registered tool pool, excluding `reflex_run`, `systemone_reveal_tools`, `semantic_search`, `reflex_remember`, `reflex_forget`, `execute`, `search`, `skill`, `question` and `subagent`.
 2. Build each tool's arguments mechanically from its JSON schema and the caller's `task`/`target`; a tool whose required args cannot be satisfied is never dispatched.
 3. If exactly one tool fits, use it with no classifier. If several fit, embeddings pick a clear margin winner, otherwise a `choice` decision breaks the tie.
 4. Run the shell guardrail before dispatching a shell-like tool.
@@ -239,7 +242,9 @@ With `embeddings.toolRetrieval` and `tools: "auto"`, semantic top-k replaces the
 All semantic features share one client; the whole group is inert unless `embeddings` is configured.
 
 - **Client.** `POST <baseURL>/embeddings` with `{ model, input }`, OpenAI-compatible. If `model` is omitted, the first id from `GET <baseURL>/models` is used. Vectors are L2-normalized, cached by text hash (up to 8,000 entries), batched 16 at a time with up to four requests in flight, and capped at 8,000 input characters. After a failure the client waits 30 seconds before retrying; retrieval then contributes nothing.
-- **Long-term memory.** Requires a real `.ai/` directory. `.ai/LONGTERM.md` is created with a header if absent; `##` sections are chunks, bullet lists split per bullet, paragraphs split around 900 characters (2,000-chunk cap, 2 MB file cap). Each request retrieves the top `memoryTopK` chunks (default 4) at or above `memoryMinScore` (default 0.3) within a 1,800-character budget. Writes are serialized per file, normalized for duplicate detection, and dated per session. Background capture keeps the newest 20 messages out of the extraction window, batches older prose at 6 messages / 6,000 characters, and skips messages already folded by compaction.
+- **Long-term memory.** Requires a real `.ai/` directory. `.ai/LONGTERM.md` is created with a header if absent; `##` sections are chunks, bullet lists split per bullet, paragraphs split around 900 characters (2,000-chunk cap, 2 MB file cap). Each request retrieves the top `memoryTopK` chunks (default 4) at or above `memoryMinScore` (default 0.3) within a 1,800-character budget, and the injected block reminds the model to remove a fact that is no longer applicable. Writes are serialized per file, normalized for duplicate detection, and dated per session. Background capture keeps the newest 20 messages out of the extraction window, batches older prose at 6 messages / 6,000 characters, and skips messages already folded by compaction.
+  - **Removal.** `reflex_forget` parses bullets and paragraphs with their original line ranges; an exact normalized match or a unique substring is deleted, empty dated sections are dropped, and every other line stays intact. When no literal match exists, the query is embedded against the most recent 500 units and the closest facts are returned as candidates — semantic similarity never deletes on its own.
+  - **Supersession.** Only an explicit `reflex_remember` can delete older facts, and only while `memoryPrune` is on (default). Its new facts are embedded against the most recent 400 stored bullets; up to 3 related facts per new fact (12 pairs per write) above a 0.55 cosine floor are each sent as one `noul` question ("does the new fact make the old one obsolete?"). A pair is removed only at a score of 0.85 or higher. Background capture and compaction never delete on their own, because their facts come from older turns and the newer stored fact is the safer one. Every failure path — embeddings down, classifier unanswered, malformed file — keeps the facts and never blocks the write.
 - **Semantic search.** Walks the project, skips vendor/build directories, lockfiles, binary extensions and credential material (`.env*`, `id_rsa*`, `*.pem`, `*.key`, `credentials*`, `.npmrc`, `.netrc`, `.pgpass`, and similar). Hidden directories are skipped except `.github`, `.ai`, `.agents`, `.claude` and `.cursor`; `LONGTERM.md` is excluded because memory has its own retrieval path. Files are capped at 512 KB, the whole index at 6 MB of text, chunks at 2,400 characters with 8 lines of overlap. The index is in memory, refreshes incrementally by mtime/size, and has a 60-second TTL.
 - **Answer cache.** Off unless `cache: true`. Only an opening turn with one plain-text user message (max 4,000 characters) and no assistant/tool history is cacheable; the scope includes project, provider, model, system prompt, sampling options and tool definitions. A near-duplicate at or above `cacheThreshold` (0.95) returns the stored plain-text answer without a provider call. Answers containing tool calls or non-`stop` finishes are never stored. Entries are in memory, capped at 200, with a 24-hour TTL.
 
@@ -247,12 +252,12 @@ All semantic features share one client; the whole group is inert unless `embeddi
 
 | Path | Written by | Contents |
 |---|---|---|
-| `.ai/LONGTERM.md` | Plugin (only when `.ai/` exists) | Human-readable Markdown memory: header plus dated `##` sections of bullet facts; edited by the compaction fold, background capture and `reflex_remember` |
+| `.ai/LONGTERM.md` | Plugin (only when `.ai/` exists) | Human-readable Markdown memory: header plus dated `##` sections of bullet facts; edited by the compaction fold, background capture, `reflex_remember` and `reflex_forget` (superseded facts are removed when `memoryPrune` is on) |
 | OpenCode config (`opencode.json` / `opencode.jsonc`) | `install.sh` | Adds or merges the plugin entry; comments and formatting are preserved; a `<config>.agent-reflex.bak` backup is kept |
 | `debugLog` option | Plugin | Optional append-only log of primary request bodies after effort rewrites, permission evaluations and guard scores |
 | Legacy `plugins/reflex/index.ts` | `install.sh` (fallback only) | Local copy of the plugin used only when the standard package install is unavailable |
 
-Everything else is process memory. The plugin keeps per-session maps for the effort level, dynamic-effort flag, request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, agent-docs note and loop-guard state; process-wide maps hold the semantic answer cache, memory capture state, long-term chunk cache, search indexes and local-server probes.
+Everything else is process memory. The plugin keeps per-session maps for the effort level, dynamic-effort flag, request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, project orientation note and loop-guard state; process-wide maps hold the semantic answer cache, memory capture state, long-term chunk cache, search indexes and local-server probes.
 
 ## 13. Installer (`install.sh`)
 
@@ -313,6 +318,7 @@ Embeddings object:
 | `memory` | `true` | Enable `.ai/LONGTERM.md` memory (inert without `.ai/`) |
 | `memoryTopK` | `4` | Memory chunks injected per request (1–16) |
 | `memoryMinScore` | `0.3` | Cosine floor for a memory chunk |
+| `memoryPrune` | `true` | Remove a stored fact when an explicit `reflex_remember` supersedes it; background writes never delete |
 | `search` | `true` | Register the `semantic_search` tool |
 | `cache` | `false` | Enable the semantic answer cache; opt-in even when embeddings are configured |
 | `cacheThreshold` | `0.95` | Similarity needed for a cache hit (0.5–1) |
@@ -325,7 +331,8 @@ Embeddings object:
 | Failure | Behavior |
 |---|---|
 | Classifier unreachable, rejects, or returns malformed JSON | `ask*` returns `null`/`{}`; complexity and effort are not applied; history scoring fails open (null counts as relevant), so prose is retained up to the preservation cap and the fold waits for a later retry; tool groups fall back to the tier question and then to keeping every tool; no classifier verdict for skills, loops or edit confidence is produced; the shell guardrail allows the action (fail-open) |
-| Embeddings endpoint unreachable | Semantic tool selection keeps every tool; memory injects nothing; `semantic_search` says it is unavailable; the answer cache misses; requests resume after the 30-second cooldown |
+| Embeddings endpoint unreachable | Semantic tool selection keeps every tool; memory injects nothing; `semantic_search` says it is unavailable; `reflex_forget` falls back to literal matching and returns no semantic candidates; the answer cache misses; requests resume after the 30-second cooldown |
+| Memory supersession check fails | The new fact is still written; every older fact is kept (fail-open), and the classifier/embeddings failure is logged once per write |
 | Repository has no `.ai/` directory | Memory is disabled, `.ai/LONGTERM.md` is never created, and no memory file is written |
 | OpenCode has no AISDK hook | The semantic answer cache is not registered; every other feature is unaffected |
 | OpenCode Go has no signed-in credential and no `apiKey` | Classifier requests are unauthenticated and fail open; the warning is logged once |
@@ -360,4 +367,5 @@ The invariant is consistent: classifier and embeddings failures degrade features
 - Effort dialects cover the providers listed in §7; other providers and model generations receive no rewrite until a dialect is added.
 - The semantic answer cache is process memory only and is cleared when OpenCode restarts.
 - The semantic search index is process memory only; it rebuilds after a restart.
+- Memory maintenance scans the most recent 500 units for `reflex_forget` candidates and 400 stored bullets for supersession, so very large memory files are cleaned incrementally from the newest end; an older fact can still be removed explicitly by its text.
 - The plugin is currently one module; navigating it relies on the section banners and the module map above rather than file boundaries.

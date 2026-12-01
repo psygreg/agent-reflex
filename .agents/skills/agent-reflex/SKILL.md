@@ -85,8 +85,9 @@ no other provider reads the account credential.
   classifier's tool-group questions are skipped. Without embeddings, the
   classifier judges purpose groups (web, shell, edit, read, agents, other) and
   keeps whole families. The always-keep set is the common core
-  (read/search/edit/shell/task) plus `reflex_run`, `systemone_check_confidence`
-  and `systemone_reveal_tools`, so the model can always follow the confidence
+  (read/search/edit/shell/task) plus `reflex_run`, `systemone_check_confidence`,
+  `systemone_reveal_tools` and the configured `semantic_search` / memory tools,
+  so the model can always follow the confidence
   guidance on complex tasks. Only the long tail (web, exec, subagents…) is
   trimmed to what the task clearly needs or the model already used this session.
   Everything is exposed if the classifier or embeddings endpoint is
@@ -103,13 +104,18 @@ no other provider reads the account credential.
   with a `.ai/` directory, `.ai/LONGTERM.md` is created automatically and
   durable facts are stored there as embedded Markdown chunks. Compaction folds
   old turns into it, a background pass also summarizes long single-turn tool
-  loops, and `reflex_remember` appends an explicit fact. Each new prompt
+  loops, and `reflex_remember` appends an explicit fact. A stored fact that an
+  explicit remember contradicts is removed when `memoryPrune` is on, and
+  `reflex_forget` removes any fact that is no longer applicable (by stored text,
+  or by listing the closest matches when the wording differs). Each new prompt
   retrieves only the closest chunks. Without `.ai/` the feature does nothing
   and creates nothing.
 - **Semantic search** (optional, with embeddings): the `semantic_search` tool
   returns the closest code/docs chunks with file paths and line ranges, avoiding
   repeated grep/list/read round-trips. It indexes text files incrementally and
-  skips vendor/generated directories, lockfiles and credential files.
+  skips vendor/generated directories, lockfiles and credential files. On a
+  conversation's initial prompt the plugin advises the model to use it for
+  concept-level lookups rather than guessing grep terms.
 - **Semantic answer cache** (optional, with embeddings, off by default): the
   opening turn of a conversation is embedded and a near-duplicate above the
   threshold returns a stored plain-text answer without a provider call. Answers
@@ -153,17 +159,19 @@ preserved by updates):
   "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
   "toolRetrieval": true,
   "memory": true,
+  "memoryPrune": true,
   "search": true,
   "cache": false
 }
 ```
 
 `baseURL` defaults to `http://127.0.0.1:1118/v1`; `model` may be omitted to
-auto-discover the first model at `<baseURL>/models`. `cache` is opt-in. The
-endpoint must be OpenAI-compatible (`POST <baseURL>/embeddings` with
-`{ model, input }`). All semantic features fail open when it is unavailable.
-Repositories with a `.ai/` directory get `.ai/LONGTERM.md` created
-automatically; no other project files are written.
+auto-discover the first model at `<baseURL>/models`. `cache` is opt-in;
+`memoryPrune` defaults to `true` and removes only facts that an explicit
+`reflex_remember` supersedes. The endpoint must be OpenAI-compatible
+(`POST <baseURL>/embeddings` with `{ model, input }`). All semantic features
+fail open when it is unavailable. Repositories with a `.ai/` directory get
+`.ai/LONGTERM.md` created automatically; no other project files are written.
 
 ## Updating an existing installation
 
