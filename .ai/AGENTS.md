@@ -1,0 +1,36 @@
+# Agent Guidelines (AGENTS.md)
+
+This document outlines the mandatory rules and workflow for all AI agents working within this repository. Adherence to these guidelines is required for task completion and code quality.
+
+## 📜 Code Development Standards
+Agents must adhere to standard best practices for the languages used:
+- **TypeScript:** The runtime plugin is a single ESM module ([plugins/opencode/index.ts](../plugins/opencode/index.ts)) type-checked for ES2022 with `strict` enabled. Follow idiomatic TypeScript: explicit types at module boundaries, `any` only where a precise type is impractical, no unused code, and no missing imports. `bun run check` (`tsc --noEmit`) must pass. The plugin runs inside OpenCode's V2 plugin host, so use the public `@opencode/plugin` API and host/Node globals (`fetch`, `Request`, `Headers`, `AbortSignal.timeout`, `node:` imports) instead of adding runtime dependencies. Keep expensive or optional imports dynamic when loading them eagerly would slow plugin startup.
+- **Bash:** [install.sh](../install.sh) must keep `#!/usr/bin/env bash` and `set -euo pipefail`, and must run on Bash 4.0+ (it uses associative arrays). Quote expansions, validate inputs before writing anything, keep the script idempotent where possible, and handle a closed stdin without hanging (update runs must need no answers). Never rewrite a user config without a backup and a post-write validation that restores the original on failure.
+- **Configuration:** OpenCode configs are JSONC. Merges must preserve comments and formatting, touch only the plugin's own entry, and be validated after the merge (with the original restored on failure). The installer's `<config>.agent-reflex.bak` backup is part of that safety contract.
+
+## 🔌 OpenCode and Classifier Contract
+**OpenCode V2 is the only supported harness, and System One is the only classifier protocol.**
+- Keep the package entry point in [package.json](../package.json) (`exports["."]` → `plugins/opencode/index.ts`) and do not add runtime dependencies: OpenCode loads the plugin directly, with no build step, and optional parsers such as `typescript` must remain dynamic and degrade gracefully when absent.
+- Use the V2 plugin API (`Plugin.define`, `ctx.session.hook`, `ctx.tool.transform`, `ctx.tool.hook`, `ctx.permission.hook`, `ctx.aisdk.hook`, `ctx.skill`, `ctx.integration`). Do not reintroduce V1 hooks or support for other agent harnesses.
+- Every classifier call goes to `<baseURL>/systemone` with `{ model, state, questions }`: `noul` questions return probabilities and `choice` questions return a named option. Never fall back to a chat/completions endpoint or free-text generation.
+- Provider presets only supply a default `baseURL`; a custom or self-hosted endpoint must carry an explicit `baseURL`. `opencode-go` is strictly opt-in and resolves the signed-in OpenCode account credential — never read that credential for another provider.
+- Infrastructure failures must fail open. A classifier or embeddings outage may disable a suggestion, retrieval or compaction decision, but it must never break the session or strand the model without its tools. The shell guardrail is the only feature allowed to block an action, and only when the classifier returns a confident danger score.
+
+## 🧪 Testing Requirement
+**All changes must be accompanied by temporary test harnesses.**
+1.  Before considering a task complete, the change must pass associated tests.
+2.  These temporary test harnesses can be discarded once all tests have successfully passed and verified the task completion and absence of regressions.
+3.  Do not submit code without demonstrable proof of correctness via tests.
+
+## 🚫 Workflow Policy
+**Agents must never commit or push code themselves.**
+- All changes must remain **uncommitted** in the working directory.
+- Agents should stage changes (e.g., `git add .`) but *not* commit them.
+- The agent's role is to prepare the changes; human review is required for committing and pushing.
+
+## 🚫 Repository Information Upkeep
+**The [ARCHITECTURE.md](ARCHITECTURE.md) file must always be kept up-to-date.**
+- Any sufficiently relevant changes must be reflected in the file.
+
+## 🗺️ Documentation
+For a detailed map of modules, functions, and application structure, please refer to [ARCHITECTURE.md](ARCHITECTURE.md).
