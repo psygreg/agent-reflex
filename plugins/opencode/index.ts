@@ -69,6 +69,15 @@ const MEMORY_CHUNK_CHARS = 900;
 const MEMORY_FACT_MAX_CHARS = 500;
 const MEMORY_MAX_CHUNKS = 2_000;
 const MEMORY_MAX_FILE_BYTES = 2 * 1024 * 1024;
+// Automatic capture independent of compaction. A long single-turn agent loop
+// (one user message, dozens of tool continuations) never reaches the
+// compaction path, but it still has durable facts worth memory. The capture
+// pass keeps the newest messages out of the extraction window, batches the
+// older prose, and runs the same digest primitive the compaction fold uses.
+const MEMORY_CAPTURE_KEEP_RECENT = 20;
+const MEMORY_CAPTURE_BATCH_MIN = 6;
+const MEMORY_CAPTURE_BATCH_CHARS = 6_000;
+const MEMORY_CAPTURE_MAX_PENDING = 60;
 
 // Semantic answer cache: off unless explicitly enabled. Only the opening turn
 // of a conversation is cached (system prompt + tool set + model must match),
@@ -2375,6 +2384,19 @@ interface LongTermChunk {
 const longTermCache = new Map<string, { mtimeMs: number; size: number; chunks: LongTermChunk[] }>();
 const memoryWriteQueues = new Map<string, Promise<void>>();
 
+// Per-session progress for the automatic capture pass. `captured` holds message
+// identities already summarized into LONGTERM.md; `pending` holds aged-out prose
+// waiting for a batch; `inFlight` prevents two continuations from running the
+// same digest concurrently.
+interface MemoryCaptureState {
+  captured: Set<string>;
+  pending: Array<{ key: string; msg: any }>;
+  pendingKeys: Set<string>;
+  inFlight: boolean;
+}
+
+const memoryCaptureBySession = new Map<string, MemoryCaptureState>();
+
 // Resolves the project's .ai/ directory, or undefined when the repository does
 // not opt in. Only a directory counts: a stray file named .ai never enables it.
 async function projectAIDirectory(root: string | undefined): Promise<string | undefined> {
@@ -2386,6 +2408,34 @@ async function projectAIDirectory(root: string | undefined): Promise<string | un
     // no .ai directory: memory stays off for this project
   }
   return undefined;
+}
+
+// Creates the memory file as soon as a .ai/ project opts in. A header-only
+// file is intentional: it makes the feature visible and gives the automatic
+// capture pass a destination, without inventing facts. An existing file (even
+// a user-edited one) is never touched. A repo without .ai/ is never changed.
+async function ensureProjectMemoryFile(root: string | undefined): Promise<boolean> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return false;
+  const file = `${dir}/LONGTERM.md`;
+  try {
+    const { stat, writeFile } = await import("node:fs/promises");
+    try {
+      const info = await stat(file);
+      if (info.isFile()) return true;
+    } catch {
+      // absent: create it below
+    }
+    await writeFile(file, LONGTERM_HEADER, { flag: "wx" }).catch((error: any) => {
+      // Another process may have created it between stat and write.
+      if (error?.code !== "EEXIST") throw error;
+    });
+    console.log(`[System One Memory]: Created ${file}.`);
+    return true;
+  } catch (error: any) {
+    console.warn(`[System One Memory]: Could not create ${file} (${error?.message ?? error}).`);
+    return false;
+  }
 }
 
 // Splits a Markdown memory file into chunks. Section headings are titles; the
@@ -2595,6 +2645,104 @@ async function appendProjectMemoryFacts(
     console.log(`[System One Memory]: Added ${fresh.length} fact(s) to .ai/LONGTERM.md.`);
     return fresh.length;
   });
+}
+
+// Automatic capture for sessions that never reach the compaction path. The
+// newest messages stay out of the extraction window; older prose is buffered
+// and folded through the same structured digest in batches. Facts are written
+// to .ai/LONGTERM.md, so a long single-turn agent loop still produces durable
+// project memory. Runs in the background: it never delays the model call, and
+// `inFlight` prevents duplicate digests from concurrent continuations.
+async function captureProjectMemory(
+  config: SystemOneConfig,
+  root: string | undefined,
+  sessionID: string,
+  messages: any[],
+  skipKeys?: Set<string>,
+): Promise<number> {
+  if (!config.embeddings?.memory || !root || messages.length === 0) return 0;
+  const dir = await projectAIDirectory(root);
+  if (!dir) return 0;
+
+  let state = memoryCaptureBySession.get(sessionID);
+  if (!state) {
+    state = { captured: new Set(), pending: [], pendingKeys: new Set(), inFlight: false };
+    memoryCaptureBySession.set(sessionID, state);
+  }
+
+  const cutoff = Math.max(0, messages.length - MEMORY_CAPTURE_KEEP_RECENT);
+  for (let i = 0; i < cutoff; i++) {
+    const message = messages[i];
+    if (isStructuralMessage(message) || isFoldBlock(message)) continue;
+    const key = historyMessageKey(message);
+    if (state.captured.has(key) || state.pendingKeys.has(key) || skipKeys?.has(key)) continue;
+    state.pending.push({ key, msg: message });
+    state.pendingKeys.add(key);
+  }
+  // Bound the buffer if the classifier stayed unavailable for a long time.
+  // The oldest overflow is dropped from memory capture rather than growing the
+  // process without limit; memory is best-effort, the session is not.
+  if (state.pending.length > MEMORY_CAPTURE_MAX_PENDING) {
+    const overflow = state.pending.splice(0, state.pending.length - MEMORY_CAPTURE_MAX_PENDING);
+    for (const item of overflow) {
+      state.pendingKeys.delete(item.key);
+      state.captured.add(item.key);
+    }
+  }
+  if (state.pending.length === 0) return 0;
+
+  const pendingText = state.pending
+    .map(({ msg }) => `[${String(msg.role).toUpperCase()}]: ${proseOfMessage(msg) || contentToText(msg.content)}`)
+    .join("\n")
+    .slice(0, 12_000);
+  if (state.pending.length < MEMORY_CAPTURE_BATCH_MIN && pendingText.length < MEMORY_CAPTURE_BATCH_CHARS) {
+    return 0;
+  }
+
+  let digest: { lines: string[]; cacheable: boolean };
+  try {
+    digest = await buildHistoryDigest(config, pendingText);
+  } catch {
+    return 0; // keep the buffer and retry on a later call
+  }
+  if (!digest.cacheable) return 0; // classifier unavailable: retry later
+
+  const keys = state.pending.map((item) => item.key);
+  state.pending = [];
+  state.pendingKeys.clear();
+  for (const key of keys) state.captured.add(key);
+
+  if (digest.lines.length === 0) return 0;
+  const written = await appendProjectMemoryFacts(root, digest.lines, sessionID);
+  if (written > 0) {
+    console.log(`[System One Memory]: Captured ${written} fact(s) from ${keys.length} session message(s).`);
+  }
+  return written;
+}
+
+function scheduleProjectMemoryCapture(
+  config: SystemOneConfig,
+  root: string | undefined,
+  sessionID: string,
+  messages: any[],
+  skipKeys?: Set<string>,
+): void {
+  if (!config.embeddings?.memory || !root) return;
+  let state = memoryCaptureBySession.get(sessionID);
+  if (!state) {
+    state = { captured: new Set(), pending: [], pendingKeys: new Set(), inFlight: false };
+    memoryCaptureBySession.set(sessionID, state);
+  }
+  if (state.inFlight) return;
+  state.inFlight = true;
+  void captureProjectMemory(config, root, sessionID, messages, skipKeys)
+    .catch(() => {
+      // Memory capture is additive; a failure never affects the session.
+    })
+    .finally(() => {
+      const current = memoryCaptureBySession.get(sessionID);
+      if (current) current.inFlight = false;
+    });
 }
 
 // ============ SEMANTIC CODE/DOCS SEARCH ============
@@ -4034,6 +4182,11 @@ export default Plugin.define({
       if (features.length > 0) {
         console.log(`[System One Embeddings]: Enabled ${features.join(", ")} via ${config.embeddings.baseURL}.`);
       }
+      // Make the opt-in visible immediately: a repository with .ai/ gets its
+      // LONGTERM.md before the first prompt, even before any fact exists.
+      if (config.embeddings.memory) {
+        await ensureProjectMemoryFile(ctx.location?.directory);
+      }
     }
 
     console.log(`[System One Orchestrator]: Initialized (${config.model} @ ${config.baseURL}), monitoring context...`);
@@ -4140,6 +4293,25 @@ export default Plugin.define({
         historyScoresBySession.set(event.sessionID, sharedHistoryScores);
       }
       decisionCache.historyScores = sharedHistoryScores;
+
+      // Project memory is opted in by the .ai/ directory. Create the file on
+      // the first user prompt if setup could not (e.g. .ai/ was added after
+      // the plugin loaded), then let the background capture pass summarize
+      // older turns even when this session never reaches compaction.
+      const projectDirectory = ctx.location?.directory;
+      if (isNewUserRequest && config.embeddings?.memory) {
+        await ensureProjectMemoryFile(projectDirectory);
+      }
+      const compactionWillRun = isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES;
+      if (!compactionWillRun && config.embeddings?.memory) {
+        scheduleProjectMemoryCapture(
+          config,
+          projectDirectory,
+          event.sessionID,
+          messages,
+          historyFoldBySession.get(event.sessionID)?.folded,
+        );
+      }
 
       // ---- LOOP GUARD (stuck-loop detection) ----
       // A guard verdict is decided incrementally in the execute.after hook as
@@ -4946,10 +5118,10 @@ export default Plugin.define({
     // ==========================================
     // TOOL: REMEMBER A DURABLE PROJECT FACT (.ai/LONGTERM.md)
     // ==========================================
-    const projectMemoryEnabled = Boolean(
-      embeddings && config.embeddings?.memory && (await projectAIDirectory(ctx.location?.directory)),
-    );
-    if (projectMemoryEnabled) {
+    // Registered whenever memory is configured, even if .ai/ does not exist
+    // yet: the tool can be called in a repository that opts in later, and its
+    // execute() reports the disabled state when no .ai/ directory is present.
+    if (config.embeddings?.memory) {
       await ctx.tool.transform((editor) => {
         editor.add({
           name: MEMORY_TOOL,

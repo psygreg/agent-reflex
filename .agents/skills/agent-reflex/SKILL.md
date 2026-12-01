@@ -100,10 +100,12 @@ no other provider reads the account credential.
   hooks arrive together. Sequential safety and edit checks remain per action
   because their inputs are only available then.
 - **Long-term project memory** (optional, with embeddings): in a repository
-  with a `.ai/` directory, durable facts are stored in `.ai/LONGTERM.md` as
-  embedded Markdown chunks. Compaction folds old turns into it, and
-  `reflex_remember` appends an explicit fact. Each new prompt retrieves only the
-  closest chunks. Without `.ai/` the feature does nothing and creates nothing.
+  with a `.ai/` directory, `.ai/LONGTERM.md` is created automatically and
+  durable facts are stored there as embedded Markdown chunks. Compaction folds
+  old turns into it, a background pass also summarizes long single-turn tool
+  loops, and `reflex_remember` appends an explicit fact. Each new prompt
+  retrieves only the closest chunks. Without `.ai/` the feature does nothing
+  and creates nothing.
 - **Semantic search** (optional, with embeddings): the `semantic_search` tool
   returns the closest code/docs chunks with file paths and line ranges, avoiding
   repeated grep/list/read round-trips. It indexes text files incrementally and
@@ -160,6 +162,8 @@ preserved by updates):
 auto-discover the first model at `<baseURL>/models`. `cache` is opt-in. The
 endpoint must be OpenAI-compatible (`POST <baseURL>/embeddings` with
 `{ model, input }`). All semantic features fail open when it is unavailable.
+Repositories with a `.ai/` directory get `.ai/LONGTERM.md` created
+automatically; no other project files are written.
 
 ## Updating an existing installation
 
