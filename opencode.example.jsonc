@@ -40,16 +40,19 @@
     //                  Not required for "opencode-go", which resolves the token from
     //                  the OpenCode account signed in through the OpenCode integration.
     //   debugLog       Optional file path. Appends each primary request body after rewrites.
-    //   tools          Tool exposure: "auto" (default) narrows the tool set to what
-    //                  each prompt needs (saving input tokens). Tools are judged
-    //                  by purpose group (web, shell, edit, read, agents, other) —
-    //                  one question per group — and a kept group keeps its whole
-    //                  family. The common core (read/search/edit/shell/task) plus
+    //   tools          Tool exposure: "auto" narrows the tool set to what each
+    //                  prompt needs (saving input tokens); "all" (the default
+    //                  when embeddings are not configured) keeps every tool.
+    //                  With embeddings configured and this key omitted, "auto"
+    //                  is implied. Tools are judged by purpose group (web,
+    //                  shell, edit, read, agents, other) — one question per
+    //                  group — and a kept group keeps its whole family; with
+    //                  embeddings, semantic top-k replaces the group questions.
+    //                  The common core (read/search/edit/shell/task) plus
     //                  reflex_run is always kept, so the model keeps its direct
-    //                  tools and only the long tail (web, exec, subagents…) is
-    //                  trimmed to what the task needs or the model already used.
-    //                  "all" keeps every tool exposed.
-    //                  Everything is kept if the classifier is unavailable.
+    //                  tools and only the long tail is trimmed to what the task
+    //                  needs or the model already used. Everything is kept if
+    //                  the classifier or embeddings endpoint is unavailable.
     //   loopDetection  Stuck-loop guard: "auto" (default) watches completed tool
     //                  calls and nudges the model when it repeats the same call.
     //                  Identical arguments with identical output are flagged
@@ -69,6 +72,24 @@
     //                  one-line note asking the model to read it before
     //                  starting the task. The note is not repeated on later
     //                  prompts. "off" disables it.
+    //   embeddings     Optional OpenAI-compatible text embeddings endpoint.
+    //                  Enables semantic tool retrieval, long-term project
+    //                  memory (.ai/LONGTERM.md), the semantic_search tool and
+    //                  the opt-in semantic answer cache. The whole group is
+    //                  disabled when the key is absent. Object fields:
+    //                    baseURL   default http://127.0.0.1:1118/v1
+    //                    model     embeddings model id; omitted = first model
+    //                              from <baseURL>/models (llama.cpp reports
+    //                              the loaded GGUF path)
+    //                    apiKey    optional, {env:NAME} supported
+    //                    toolRetrieval (true), memory (true), search (true),
+    //                    cache (false; opt-in), cacheThreshold (0.95),
+    //                    cacheMaxEntries (200), toolTopK (8),
+    //                    toolMinScore (0.2), memoryTopK (4),
+    //                    memoryMinScore (0.3), timeoutMs (20000)
+    //                  Configuring embeddings also opts into automatic tool
+    //                  exposure when "tools" is unset; an explicit
+    //                  "tools": "all" still keeps every schema.
 
     // Standard install (register once through `opencode plugin add
     // github:psygreg/agent-reflex`; the installer merges these options into
@@ -85,6 +106,28 @@
         "model": "liquid-d1"
       }
     },
+
+    // Same classifier plus the optional embeddings features: semantic tool
+    // retrieval, .ai/LONGTERM.md project memory, the semantic_search tool and
+    // (when "cache": true) the semantic answer cache. Point baseURL at any
+    // OpenAI-compatible embeddings server; 1118 is this project's test default.
+    // The model may be omitted to auto-discover the first one served.
+    // {
+    //   "package": "github:psygreg/agent-reflex",
+    //   "options": {
+    //     "provider": "llamacpp",
+    //     "baseURL": "http://127.0.0.1:1123/v1",
+    //     "model": "liquid-d1",
+    //     "embeddings": {
+    //       "baseURL": "http://127.0.0.1:1118/v1",
+    //       "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
+    //       "toolRetrieval": true,
+    //       "memory": true,
+    //       "search": true,
+    //       "cache": false
+    //     }
+    //   }
+    // },
 
     // Legacy local-copy layout (plugins/reflex next to this config), same
     // options. The installer migrates this form to the standard package on

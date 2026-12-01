@@ -31,7 +31,9 @@ The plugin needs a System One decision model as its classifier, served at
 (0.4.26+), or TypeSafe's Jev through the TypeSafe API, OpenRouter, the Vercel
 AI Gateway, OpenCode Zen or OpenCode Go. A `fallbackModel` option retries the
 classifier when the primary model rejects requests (e.g. a free-model window
-closing). Every capability below is driven by this classifier.
+closing). Every capability below is driven by this classifier, except the
+optional embedding features, which need an OpenAI-compatible text embeddings
+endpoint and stay disabled until one is configured.
 
 OpenCode Go's Jev (`provider: "opencode-go"`, model `jev-1.14`) is opt-in and
 uses the OpenCode account signed in through the OpenCode integration — no
@@ -46,8 +48,9 @@ no other provider reads the account credential.
   complexity), the most load-bearing older messages are kept too (bounded, so a
   long session cannot preserve its whole tail), and the rest are folded into a
   compact structured digest of the facts they established — so detail is
-  compressed rather than discarded. Structural messages (tool calls/results) are
-  scored like any other and only survive when load-bearing.
+  compressed rather than discarded. Structural messages (tool calls/results,
+  reasoning) past the keep window are discarded outright instead of scored:
+  the assistant turns that interpreted them are the load-bearing content.
 - **Complexity classification**: every prompt is scored *simple*, *medium* or
   *high*; `maxTokens` is set per level and medium/high prompts get a system
   note suggesting a confidence check before committing to a solution.
@@ -75,24 +78,41 @@ no other provider reads the account credential.
   models without a wired dialect stay untouched.
 - **Confidence tool**: the `systemone_check_confidence` tool scores the
   model's current line of thought and returns CONTINUE or RESTART.
-- **Tool exposure**: for each prompt the classifier decides which tool *groups*
-  the task needs (tools are judged by purpose — web, shell, edit, read, agents,
-  other — one question per group, not per tool) and the model is given only
-  those, so the request carries fewer tool schemas and saves input tokens; a
-  kept group keeps its whole family of tools. The always-keep set is the common
-  core (read/search/edit/shell/task) plus `reflex_run` and
-  `systemone_check_confidence`, so the model can always follow the confidence
+- **Tool exposure**: for each prompt the model is given only the tools it can
+  use, so the request carries fewer schemas and saves input tokens. With an
+  embeddings endpoint configured, tools are ranked by embedding their name and
+  description against the prompt (top-k long-tail tools kept) and the
+  classifier's tool-group questions are skipped. Without embeddings, the
+  classifier judges purpose groups (web, shell, edit, read, agents, other) and
+  keeps whole families. The always-keep set is the common core
+  (read/search/edit/shell/task) plus `reflex_run`, `systemone_check_confidence`
+  and `systemone_reveal_tools`, so the model can always follow the confidence
   guidance on complex tasks. Only the long tail (web, exec, subagents…) is
   trimmed to what the task clearly needs or the model already used this session.
-  Everything is exposed if the classifier is unavailable. If filtering hides a
-  needed tool, `systemone_reveal_tools` lists the agent's tool pool and restores
-  all its schemas for the current user request.
+  Everything is exposed if the classifier or embeddings endpoint is
+  unavailable. If filtering hides a needed tool, `systemone_reveal_tools` lists
+  the agent's tool pool and restores all its schemas for the current user
+  request.
   OpenCode batches complexity, tool-relevance, and compaction-relevance decisions
   per user request and reuses them across tool continuations; history-relevance
   verdicts persist for the whole session, so each old message is judged by the
   classifier at most once. Parallel safety/edit checks share a batch when their
   hooks arrive together. Sequential safety and edit checks remain per action
   because their inputs are only available then.
+- **Long-term project memory** (optional, with embeddings): in a repository
+  with a `.ai/` directory, durable facts are stored in `.ai/LONGTERM.md` as
+  embedded Markdown chunks. Compaction folds old turns into it, and
+  `reflex_remember` appends an explicit fact. Each new prompt retrieves only the
+  closest chunks. Without `.ai/` the feature does nothing and creates nothing.
+- **Semantic search** (optional, with embeddings): the `semantic_search` tool
+  returns the closest code/docs chunks with file paths and line ranges, avoiding
+  repeated grep/list/read round-trips. It indexes text files incrementally and
+  skips vendor/generated directories, lockfiles and credential files.
+- **Semantic answer cache** (optional, with embeddings, off by default): the
+  opening turn of a conversation is embedded and a near-duplicate above the
+  threshold returns a stored plain-text answer without a provider call. Answers
+  containing tool calls are never cached. Enable it with `"cache": true` inside
+  the `embeddings` option.
 - **Tool dispatch** (`reflex_run`): an optional fallback tool for when the model
   cannot decide which underlying tool a task needs. It asks the decision model
   which tool to use (a `choice` decision), runs it, and returns its real output.
@@ -118,6 +138,28 @@ Every capability above works there: the guardrail is a hard block, post-edit
 checks run inline, compaction is decision-driven, dynamic effort speaks each
 model's own dialect, tool exposure can remove schemas from the request, and
 `reflex_run` dispatches tools through the decision model.
+
+## Optional embeddings configuration
+
+The installer does not ask about embeddings. Add an `embeddings` object to the
+plugin's existing options to enable the four semantic features (the entry is
+preserved by updates):
+
+```jsonc
+"embeddings": {
+  "baseURL": "http://127.0.0.1:1118/v1",
+  "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
+  "toolRetrieval": true,
+  "memory": true,
+  "search": true,
+  "cache": false
+}
+```
+
+`baseURL` defaults to `http://127.0.0.1:1118/v1`; `model` may be omitted to
+auto-discover the first model at `<baseURL>/models`. `cache` is opt-in. The
+endpoint must be OpenAI-compatible (`POST <baseURL>/embeddings` with
+`{ model, input }`). All semantic features fail open when it is unavailable.
 
 ## Updating an existing installation
 

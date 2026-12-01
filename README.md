@@ -11,7 +11,9 @@ The plugin needs a System One decision model as its classifier, served at
 `<baseURL>/systemone` — local llama.cpp (0.6 onwards), Ollama (0.35 onwards) or
 LM Studio (0.4.26 onwards), or TypeSafe Jev and other System One models through
 the TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen or OpenCode Go.
-Every feature below is driven by this classifier.
+Every feature below is driven by this classifier, except the optional embedding
+features, which additionally need an OpenAI-compatible text embeddings endpoint
+(`POST <embeddings.baseURL>/embeddings`) and stay disabled until one is configured.
 
 OpenCode Go's Jev is opt-in: select `provider: "opencode-go"` (model
 `jev-1.14`) to use it. It needs no separate API key — the plugin reads the
@@ -26,12 +28,69 @@ automatically, so existing configurations are unaffected.
 - **Decision-driven history compaction**: keeps the recent messages verbatim (keep-window widens with complexity), keeps a bounded set of load-bearing older messages, and folds the rest into a compact structured digest so its detail is compressed rather than discarded. Folding is incremental: each compaction only summarizes the messages that aged out of the keep window since the last fold — batched (short turns stay cheap), folded once per session — and appends their facts to a persistent per-session long-term block, so per-request compaction cost stays roughly flat as the session grows and older facts stay captured instead of being redrawn away by every fresh digest run. Tool outputs, tool-call plumbing and thinking/reasoning blocks past the keep window are not even scored: they are discarded outright, since the assistant turns that interpreted them are the load-bearing content and old file reads or command dumps would otherwise spend the preserved slots and the classifier budget
 - **Dynamic thinking effort level**: qualifies each prompt as *low*, *medium* or *high* complexity, setting `maxTokens` and switching reasoning effort when the agent uses the default effort setting. A non-default model variant or explicit effort option takes precedence. The request dialect is detected per request from the model actually being requested, so multimodel setups — including one gateway proxying many models — never send a foreign field; models without a wired dialect stay untouched and can still use other features of the plugin. Wired dialects: Anthropic, llama.cpp, Ollama, OpenAI GPT reasoning models, Z.ai GLM (GLM-5.2 onwards), Xiaomi MiMo (MiMo-V2.5 onwards), Google Gemini (Gemini 3 onwards), Qwen (Qwen3.5 onwards and the qwen-plus/qwen-max aliases), Moonshot Kimi (kimi-k2.7+/kimi-k3), xAI Grok (grok-4.3 onwards) and MiniMax (MiniMax-M3 onwards)
 - **Confidence level tool**: automatically suggested for *medium* and *high* complexity tasks, allows the LLM to check the confidence of its current line of thinking before finalizing a response and correct itself along the way if needed
-- **Tool exposure**: for each prompt the classifier decides which tool *groups* the task actually needs (tools are judged by purpose — web, shell, edit, read, agents, other — one question per group, not per tool) and the model is given only those, so the request carries fewer tool schemas and saves input tokens; a kept group keeps its whole family of tools. In OpenCode, request complexity, tool-group relevance, and history relevance are batched and reused across tool continuations, and history verdicts persist across requests (each old prose message is judged by the classifier at most once per session; tool outputs and reasoning blocks are never judged), while folded history is summarized incrementally into a long-term block, keeping long-session compaction latency low; simultaneous safety/edit checks are batched too. Sequential safety and edit checks remain per action because their inputs arrive only then. The always-keep set is the common core (read/search/edit/shell/task, plus the `execute`/`search`/`skill`/`question` meta-tools where the harness routes everything through them) plus `reflex_run`, `systemone_check_confidence` and `systemone_reveal_tools`. If a needed tool was trimmed, the latter lists the agent's tool pool and restores all tool schemas for the current user request. Falls back to exposing everything if the classifier is unavailable
+- **Tool exposure**: with `tools: "auto"` (enabled automatically when embeddings + tool retrieval are configured and `tools` is left unset), each prompt is given only the tools the task can use, so the request carries fewer tool schemas and saves input tokens. With an embeddings model configured, each tool is represented by its name and description, the prompt is embedded, and only the top-k closest long-tail tools are kept — the classifier's tool-group questions are skipped entirely (`toolRetrieval` option). Without embeddings, the classifier decides which tool *groups* the task actually needs (tools are judged by purpose — web, shell, edit, read, agents, other — one question per group, not per tool) and a kept group keeps its whole family. An explicit `"tools": "all"` keeps every schema. In OpenCode, request complexity, tool-group relevance, and history relevance are batched and reused across tool continuations, and history verdicts persist across requests (each old prose message is judged by the classifier at most once per session; tool outputs and reasoning blocks are never judged), while folded history is summarized incrementally into a long-term block, keeping long-session compaction latency low; simultaneous safety/edit checks are batched too. Sequential safety and edit checks remain per action because their inputs arrive only then. The always-keep set is the common core (read/search/edit/shell/task, plus the `execute`/`search`/`skill`/`question` meta-tools where the harness routes everything through them) plus `reflex_run`, `systemone_check_confidence` and `systemone_reveal_tools`. If a needed tool was trimmed, the latter lists the agent's tool pool and restores all tool schemas for the current user request. Falls back to exposing everything if the classifier or the embeddings endpoint is unavailable
+- **Long-term project memory** (optional, with embeddings): in a repository carrying a `.ai/` directory, durable facts — user preferences, conventions, decisions, gotchas, environment details — are stored as embedded chunks in `.ai/LONGTERM.md`. Compaction folds old turns into that file automatically, and the `reflex_remember` tool appends an explicit fact. On each new user request the prompt is embedded and only the closest chunks are injected, so the whole file never rides in context. The feature is inert without a `.ai/` directory, and the file is plain Markdown that can be edited by hand (`memory` option; retrieval bounds `memoryTopK` / `memoryMinScore`)
+- **Semantic code/docs search** (optional, with embeddings): the `semantic_search` tool indexes the project's text files by meaning, with file paths and line ranges, so the model can find the place that handles a concept without a sequence of grep/list/read round-trips. Files are chunked with overlap, the index refreshes incrementally by mtime/size, and generated/vendor directories, lockfiles and credential files are skipped (`search` option)
+- **Semantic answer cache** (optional, with embeddings, off by default): the opening turn of a conversation is embedded and compared against previously answered opening questions. A near-duplicate above `cacheThreshold` (default 0.95) returns the stored plain-text answer without contacting the provider. The model, system prompt, tool set and sampling options must match, and answers containing tool calls are never cached, so the cache never replays a tool invocation (`cache` option)
+- **Classification tools stay on**: the embeddings features add retrieval, they do not replace the classifier for safety, complexity, compaction, skill suggestions or loop detection — those still use the System One model. A configured embeddings endpoint only removes the classifier's tool-group questions, which the semantic top-k does better and cheaper
 - **Decision-model tool dispatch** (`reflex_run`): an optional fallback tool for when the model cannot decide which underlying tool a task needs. It asks the decision model which tool to use (a `choice` decision), runs it, and returns its real output. The model calls tools directly whenever it already knows which one fits and reaches for `reflex_run` only when the correct tool is unclear. Tool dispatch uses the same configured classifier model as the rest of the plugin
 - **Syntax checks**: up to two-step checks after `edit` and `write` tool calls using parsers and the decision model
 - **Shell guardrail**: blocks commands that may damage a repository or remove files without backup; the check runs before dispatch through `reflex_run` as well
 
 - **Stuck-loop detection**: watches completed tool calls and breaks repetitive cycles. When the *same call keeps producing the same result* — identical arguments and identical output, several times in the last few calls — it is flagged deterministically as a stuck loop, no classifier involved, and a warning naming the repeated call and its evidence is injected into the next model call telling the model to change approach; a repeated call whose output *varies* is judged by the System One classifier instead (with a lower bar once the repetition is structurally proven, and the verdict cached per repeating pattern but re-judged as the loop grows). Detection is conservative so legitimate iteration passes through untouched: the warning is a nudge, never a stop, it is delivered once per loop and repeated only if the loop persists
+
+### Embeddings (optional)
+
+The four semantic features above are disabled by default. Enable them by
+adding an `embeddings` object to the plugin options, pointing at any
+OpenAI-compatible embeddings endpoint (`POST <baseURL>/embeddings` with
+`{ model, input }`; llama.cpp, Ollama and LM Studio all serve that shape):
+
+```jsonc
+{
+  "package": "github:psygreg/agent-reflex",
+  "options": {
+    "provider": "llamacpp",
+    "baseURL": "http://127.0.0.1:1123/v1",
+    "model": "liquid-d1",
+    "embeddings": {
+      "baseURL": "http://127.0.0.1:1118/v1",
+      "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
+      "toolRetrieval": true,
+      "memory": true,
+      "search": true,
+      "cache": false
+    }
+  }
+}
+```
+
+`baseURL` defaults to `http://127.0.0.1:1118/v1`, and `model` may be omitted to
+auto-discover the first model served at `<baseURL>/models` (llama.cpp reports
+the loaded GGUF path there). `apiKey` is optional and supports `{env:NAME}`.
+The whole group is disabled unless `embeddings` is present, so an existing
+installation never contacts the endpoint. The endpoint sees every text it is
+asked to embed — prompts, tool descriptions, memory chunks and code chunks —
+so keep it on the local machine when the source must not leave it.
+
+Feature switches and tuning (defaults in parentheses):
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `toolRetrieval` | `true` | Replace classifier tool-group scoring with semantic top-k. When `tools` is unset, configuring embeddings also opts into automatic tool exposure; an explicit `"tools": "all"` still wins |
+| `toolTopK` / `toolMinScore` | `8` / `0.2` | Long-tail tools kept per request, and the cosine floor for a match |
+| `memory` | `true` | Read/write `.ai/LONGTERM.md`; inert when the repository has no `.ai/` directory |
+| `memoryTopK` / `memoryMinScore` | `4` / `0.3` | Memory chunks injected per request, and the cosine floor |
+| `search` | `true` | Register the `semantic_search` tool |
+| `cache` | `false` | Semantic answer cache. Opt-in because replaying an answer is a stronger intervention than retrieval |
+| `cacheThreshold` / `cacheMaxEntries` | `0.95` / `200` | Similarity needed for a cache hit, and the in-memory entry bound |
+| `timeoutMs` | `20000` | Per-request timeout for the embeddings endpoint |
+
+The semantic path fails open: if the endpoint is down, tool exposure keeps
+every tool, memory injects nothing, `semantic_search` says so, and the answer
+cache simply misses. Nothing is created or written outside `.ai/` when the
+memory feature is enabled. The semantic answer cache lives in plugin memory and
+is cleared when OpenCode restarts.
 
 ### OpenCode support
 

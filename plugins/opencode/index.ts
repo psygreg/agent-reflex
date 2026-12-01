@@ -38,6 +38,56 @@ const SYSTEMONE_MAX_BATCH_QUESTIONS = 32;
 const SYSTEMONE_DECISION_BATCH_WINDOW_MS = 12;
 const COMPACT_SCORE_MAX_CHARS = 4_000;
 
+// ---- EMBEDDINGS (optional retrieval features) ----
+// A text embeddings endpoint enables the semantic features: tool retrieval,
+// long-term project memory, semantic code/docs search and the semantic answer
+// cache. The endpoint is OpenAI-compatible (POST <baseURL>/embeddings with
+// { model, input }); llama.cpp, Ollama and LM Studio all serve that shape.
+// Everything is disabled unless the `embeddings` option is configured, so the
+// default installation never contacts this endpoint.
+const EMBEDDINGS_DEFAULT_BASE_URL = "http://127.0.0.1:1118/v1";
+const EMBEDDINGS_TIMEOUT_MS = 20_000;
+const EMBEDDINGS_MAX_BATCH = 16;
+const EMBEDDINGS_MAX_INPUT_CHARS = 8_000;
+const EMBEDDINGS_CACHE_MAX = 8_000;
+// A failed endpoint is not hammered on every model call: after a failure the
+// client waits this long before trying again. Retrieval then fails open.
+const EMBEDDINGS_RETRY_MS = 30_000;
+
+// Semantic tool retrieval: the prompt is embedded and compared with each exposed
+// tool's name + description. The always-keep core and any tool already used in
+// the session are untouched; only the long-tail candidates compete for the
+// remaining top-k slots.
+const TOOL_RETRIEVAL_TOP_K = 8;
+const TOOL_RETRIEVAL_MIN_SCORE = 0.2;
+
+// Long-term project memory (.ai/LONGTERM.md): retrieval floor and bounds.
+const MEMORY_TOP_K = 4;
+const MEMORY_MIN_SCORE = 0.3;
+const MEMORY_MAX_CHARS = 1_800;
+const MEMORY_CHUNK_CHARS = 900;
+const MEMORY_FACT_MAX_CHARS = 500;
+const MEMORY_MAX_CHUNKS = 2_000;
+const MEMORY_MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+// Semantic answer cache: off unless explicitly enabled. Only the opening turn
+// of a conversation is cached (system prompt + tool set + model must match),
+// and only plain-text answers with no tool calls are stored.
+const SEMANTIC_CACHE_THRESHOLD = 0.95;
+const SEMANTIC_CACHE_MAX_ENTRIES = 200;
+const SEMANTIC_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
+
+// Semantic code/docs search bounds. The index is built on first use and then
+// refreshed incrementally (files whose mtime/size did not change keep their
+// vectors), so repeated searches do not re-embed the repository.
+const SEARCH_FILE_MAX_BYTES = 512 * 1024;
+const SEARCH_TOTAL_CHARS = 6 * 1024 * 1024;
+const SEARCH_CHUNK_CHARS = 2_400;
+const SEARCH_CHUNK_OVERLAP_LINES = 8;
+const SEARCH_DEFAULT_TOP_K = 6;
+const SEARCH_MAX_TOP_K = 20;
+const SEARCH_INDEX_TTL_MS = 60 * 1_000;
+
 // Requested settings per complexity level, applied only while the agent's effort
 // is at its default. Explicit variants or provider effort settings take precedence.
 // effort: Anthropic output_config.effort; OpenAI Responses reasoning.effort /
@@ -174,7 +224,7 @@ const DIGEST_BUCKETS: Record<string, DigestBucket> = {
   goal: { description: "The overall task goal, objective, or problem being solved", keywords: ["goal", "objective", "task is", "we need to", "trying to", "aim", "problem is"] },
   architecture: { description: "Architectural structure, module boundaries, or a chosen design/approach", keywords: ["architect", "design", "structure", "module", "component", "pattern", "layer", "service", "pipeline"] },
   requirements: { description: "Functional or non-functional requirements, scope, or acceptance criteria", keywords: ["requirement", "must", "should", "needs to", "scope", "acceptance", "criteria", "expected"] },
-  constraints: { description: "Named constraints, rules, standards, or 'must/must not' decisions to honor", keywords: ["constraint", "rule", "standard", "must not", "do not", "never", "policy", "convention", "limit"] },
+  constraints: { description: "Named constraints, rules, standards, or 'must/must not' decisions to honor", keywords: ["constraint", "rule", "standard", "must not", "do not", "never", "always", "prefer", "policy", "convention", "limit", "instead of"] },
   interfaces: { description: "Defined or changed APIs, data shapes, schemas, contracts, or key signatures", keywords: ["api", "interface", "schema", "contract", "signature", "function", "type", "endpoint", "param", "returns"] },
   decisions: { description: "A decision that was made and its rationale", keywords: ["decided", "decision", "chose", "we will use", "going with", "instead of", "because", "rationale", "tradeoff"] },
   files: { description: "Specific files or modules that were created, changed, or are central to the work", keywords: ["file", "folder", "directory", "path", "module", "created", "edited", "added", "renamed", ".ts", ".js", ".py", ".json", ".md"] },
@@ -976,12 +1026,43 @@ const SHELL_ACTIONS = new Set(["bash", "shell", "terminal"]);
 
 const CONFIDENCE_TOOL = "systemone_check_confidence";
 const TOOL_EXPOSURE_TOOL = "systemone_reveal_tools";
+const SEMANTIC_SEARCH_TOOL = "semantic_search";
+const MEMORY_TOOL = "reflex_remember";
 const SKILL_TOOL = "skill";
 
 // Effort dialect a primary request may speak, decided per request from the model
 // being requested. "local": a local inference server (llama.cpp or Ollama) on a
 // loopback or LAN host.
 type EffortDialect = "anthropic" | "openai" | "zai" | "mimo" | "gemini" | "qwen" | "kimi" | "grok" | "minimax" | "local";
+
+// Optional text-embeddings features. Configuring an endpoint opts the whole
+// group in; individual features can still be switched off inside the object.
+// `cache` is the exception: it is opt-in even when embeddings are configured,
+// because replaying a stored answer is a much stronger intervention than
+// narrowing retrieval.
+interface EmbeddingsConfig {
+  baseURL: string;
+  // Model ID served by the embeddings endpoint. Empty means auto-discovery
+  // through GET <baseURL>/models on first use (llama.cpp reports the loaded
+  // GGUF path there).
+  model?: string;
+  apiKey?: string;
+  timeoutMs?: number;
+  // Replace the classifier-driven tool-group exposure with semantic top-k.
+  toolRetrieval: boolean;
+  toolTopK: number;
+  toolMinScore: number;
+  // Long-term project memory in .ai/LONGTERM.md (only active when .ai exists).
+  memory: boolean;
+  memoryTopK: number;
+  memoryMinScore: number;
+  // The semantic_search tool over project docs and code.
+  search: boolean;
+  // Semantic answer cache (opening turn, plain-text answers only).
+  cache: boolean;
+  cacheThreshold: number;
+  cacheMaxEntries: number;
+}
 
 interface SystemOneConfig {
   provider: ProviderPreset;
@@ -1020,6 +1101,9 @@ interface SystemOneConfig {
   // note is never fed again on later prompts. "off" disables the whole
   // feature. Anything else is treated as "auto".
   agentDocs: "auto" | "off";
+  // Optional text-embeddings features. Absent means every semantic feature is
+  // disabled and the decision-model classifier remains the only retrieval path.
+  embeddings?: EmbeddingsConfig;
 }
 
 // Resolves an {env:NAME} placeholder to the environment value. The config
@@ -1032,6 +1116,49 @@ function resolveEnv(value: string | undefined): string | undefined {
   return value;
 }
 
+// Parses the optional `embeddings` option. Accepted shapes:
+//   { "baseURL": "...", "model": "...", ... }  (full object)
+//   "http://host:port/v1"                       (baseURL shorthand)
+//   true                                        (defaults, model auto-discovered)
+// Absent, false or null disables every semantic feature.
+function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function resolveEmbeddingsConfig(value: unknown): EmbeddingsConfig | undefined {
+  if (value === undefined || value === null || value === false) return undefined;
+
+  const object = typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+  const baseURL =
+    typeof value === "string"
+      ? resolveEnv(value)
+      : resolveEnv((object?.baseURL as string | undefined) ?? (object?.url as string | undefined));
+  const model =
+    typeof value === "string"
+      ? undefined
+      : resolveEnv((object?.model as string | undefined) ?? (object?.modelId as string | undefined));
+  const apiKey = object ? resolveEnv(object.apiKey as string | undefined) : undefined;
+
+  return {
+    baseURL: (baseURL || EMBEDDINGS_DEFAULT_BASE_URL).replace(/\/+$/, ""),
+    model: model || undefined,
+    apiKey: apiKey || undefined,
+    timeoutMs: clampNumber(object?.timeoutMs, EMBEDDINGS_TIMEOUT_MS, 1_000, 120_000),
+    toolRetrieval: object?.toolRetrieval !== false,
+    toolTopK: Math.round(clampNumber(object?.toolTopK, TOOL_RETRIEVAL_TOP_K, 1, 64)),
+    toolMinScore: clampNumber(object?.toolMinScore, TOOL_RETRIEVAL_MIN_SCORE, 0, 1),
+    memory: object?.memory !== false,
+    memoryTopK: Math.round(clampNumber(object?.memoryTopK, MEMORY_TOP_K, 1, 16)),
+    memoryMinScore: clampNumber(object?.memoryMinScore, MEMORY_MIN_SCORE, 0, 1),
+    search: object?.search !== false,
+    cache: object?.cache === true,
+    cacheThreshold: clampNumber(object?.cacheThreshold, SEMANTIC_CACHE_THRESHOLD, 0.5, 1),
+    cacheMaxEntries: Math.round(clampNumber(object?.cacheMaxEntries, SEMANTIC_CACHE_MAX_ENTRIES, 1, 2_000)),
+  };
+}
+
 function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null {
   const provider = (options.provider as ProviderPreset | undefined) ?? "custom";
   const baseURL = (options.baseURL as string | undefined) ?? PRESET_BASE_URLS[provider];
@@ -1042,6 +1169,7 @@ function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null
   const loopOpt = options.loopDetection as string | undefined;
   const skillsOpt = (options.skillSuggestions as string | undefined) ?? (options.skills as string | undefined);
   const docsOpt = options.agentDocs as string | undefined;
+  const embeddings = resolveEmbeddingsConfig(options.embeddings);
   return {
     provider,
     baseURL: baseURL.replace(/\/+$/, ""),
@@ -1049,14 +1177,464 @@ function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null
     fallbackModel: typeof options.fallbackModel === "string" ? options.fallbackModel : undefined,
     apiKey: resolveEnv(options.apiKey as string | undefined) || undefined,
     debugLog: typeof options.debugLog === "string" ? options.debugLog : undefined,
-    toolExposure: toolsOpt === "auto" ? "auto" : "all",
+    // Configuring embeddings with tool retrieval opts into automatic exposure:
+    // the semantic path is what makes that mode cheap. An explicit "all" still
+    // wins, and a setup without embeddings keeps the historical fail-open default.
+    toolExposure:
+      toolsOpt === "auto" || (toolsOpt === undefined && embeddings?.toolRetrieval) ? "auto" : "all",
     loopDetection: loopOpt === "off" ? "off" : LOOP_DETECTION_DEFAULT,
     skillSuggestions: skillsOpt === "off" ? "off" : "auto",
     agentDocs: docsOpt === "off" ? "off" : "auto",
+    embeddings,
   };
 }
 
 const LOOP_DETECTION_DEFAULT: SystemOneConfig["loopDetection"] = "auto";
+
+// ============ EMBEDDINGS CLIENT ============
+// One small OpenAI-compatible client shared by every semantic feature. Vectors
+// are L2-normalized on arrival, so cosine similarity is a plain dot product.
+// Embeddings are cached by text content; a prompt is the only input that
+// changes between requests, while tool descriptions and memory chunks are
+// embedded once and then served from memory.
+
+// Stable non-cryptographic key for cache lookups (FNV-1a, two accumulators so
+// long texts do not collide through a single 32-bit state).
+function hashText(text: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a ^= c;
+    a = Math.imul(a, 0x01000193);
+    b ^= c + i;
+    b = Math.imul(b, 0x85ebca6b);
+  }
+  return `${(a >>> 0).toString(36)}${(b >>> 0).toString(36)}`;
+}
+
+function normalizeVector(vector: ArrayLike<number>): number[] | null {
+  const out = Array.from(vector, (v) => Number(v));
+  if (out.length === 0 || out.some((v) => !Number.isFinite(v))) return null;
+  let norm = 0;
+  for (const v of out) norm += v * v;
+  norm = Math.sqrt(norm);
+  if (!Number.isFinite(norm) || norm === 0) return null;
+  return out.map((v) => v / norm);
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  if (a.length !== b.length) return 0;
+  let dot = 0;
+  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+  return dot;
+}
+
+function embeddingInput(text: string): string {
+  return String(text ?? "").replace(/\s+/g, " ").trim().slice(0, EMBEDDINGS_MAX_INPUT_CHARS);
+}
+
+interface EmbeddingClient {
+  readonly config: EmbeddingsConfig;
+  embed(texts: string[]): Promise<Array<number[] | null>>;
+  embedOne(text: string): Promise<number[] | null>;
+}
+
+function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient {
+  const cache = new Map<string, number[]>();
+  let resolvedModel: string | undefined = config.model;
+  let modelDiscovery: Promise<string | undefined> | null = null;
+  let unavailableUntil = 0;
+  let warned = false;
+  let announced = false;
+
+  const headers = (): Record<string, string> => ({
+    "Content-Type": "application/json",
+    ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+  });
+
+  const remember = (key: string, vector: number[]) => {
+    cache.set(key, vector);
+    while (cache.size > EMBEDDINGS_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  };
+
+  const discoverModel = async (): Promise<string | undefined> => {
+    if (resolvedModel) return resolvedModel;
+    if (!modelDiscovery) {
+      modelDiscovery = (async () => {
+        try {
+          const response = await fetch(`${config.baseURL}/models`, {
+            headers: headers(),
+            signal: AbortSignal.timeout(config.timeoutMs ?? EMBEDDINGS_TIMEOUT_MS),
+          });
+          if (!response.ok) return undefined;
+          const data = (await response.json()) as any;
+          const first = data?.data?.[0] ?? data?.models?.[0];
+          const id = first?.id ?? first?.model ?? first?.name;
+          return typeof id === "string" && id ? id : undefined;
+        } catch {
+          return undefined;
+        }
+      })();
+    }
+    resolvedModel = await modelDiscovery;
+    // A failed discovery must be retried after the client's cooldown rather
+    // than pinning "no model" for the whole process lifetime.
+    if (!resolvedModel) modelDiscovery = null;
+    return resolvedModel;
+  };
+
+  const requestBatch = async (texts: string[]): Promise<Array<number[] | null>> => {
+    const model = await discoverModel();
+    if (!model) throw new Error("no embeddings model configured or discoverable at <baseURL>/models");
+
+    const response = await fetch(`${config.baseURL}/embeddings`, {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ model, input: texts }),
+      signal: AbortSignal.timeout(config.timeoutMs ?? EMBEDDINGS_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(`embeddings endpoint ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+    }
+
+    const data = (await response.json()) as any;
+    const rows: any[] = Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.embeddings)
+        ? data.embeddings
+        : Array.isArray(data)
+          ? data
+          : [];
+    const ordered = rows
+      .map((row, index) => ({ row, index: Number.isFinite(Number(row?.index)) ? Number(row.index) : index }))
+      .sort((a, b) => a.index - b.index);
+
+    return texts.map((_, i) => {
+      const embedding = ordered[i]?.row?.embedding ?? ordered[i]?.row;
+      return Array.isArray(embedding) ? normalizeVector(embedding) : null;
+    });
+  };
+
+  const embed = async (texts: string[]): Promise<Array<number[] | null>> => {
+    if (texts.length === 0) return [];
+    const prepared = texts.map(embeddingInput);
+    const keys = prepared.map((text) => (text ? hashText(text) : ""));
+    const out: Array<number[] | null> = prepared.map((text, i) => (text ? cache.get(keys[i]) ?? null : null));
+
+    // Only texts not already cached need the endpoint.
+    const missing = new Set<string>();
+    for (let i = 0; i < prepared.length; i++) {
+      if (!prepared[i] || out[i]) continue;
+      missing.add(keys[i]);
+    }
+    if (missing.size === 0) return out;
+
+    if (Date.now() < unavailableUntil) return out;
+
+    const textByKey = new Map<string, string>();
+    for (let i = 0; i < prepared.length; i++) {
+      if (prepared[i] && !out[i]) textByKey.set(keys[i], prepared[i]);
+    }
+    const missingEntries = [...textByKey.entries()];
+    const batches: Array<Array<[string, string]>> = [];
+    for (let offset = 0; offset < missingEntries.length; offset += EMBEDDINGS_MAX_BATCH) {
+      batches.push(missingEntries.slice(offset, offset + EMBEDDINGS_MAX_BATCH));
+    }
+
+    try {
+      // A handful of requests in flight keeps first-use indexing of a real
+      // repository from serializing hundreds of small round-trips.
+      let next = 0;
+      const workers = Array.from({ length: Math.min(4, batches.length) }, async () => {
+        for (;;) {
+          const batch = batches[next++];
+          if (!batch) return;
+          const vectors = await requestBatch(batch.map(([, text]) => text));
+          vectors.forEach((vector, i) => {
+            if (vector) remember(batch[i][0], vector);
+          });
+        }
+      });
+      await Promise.all(workers);
+      if (!announced) {
+        announced = true;
+        console.log(`[System One Embeddings]: Connected to ${config.baseURL} (model ${await discoverModel()}).`);
+      }
+    } catch (error: any) {
+      // Fail open: retrieval simply contributes nothing while the endpoint is
+      // unavailable, and is retried after a short cooldown.
+      unavailableUntil = Date.now() + EMBEDDINGS_RETRY_MS;
+      if (!warned) {
+        warned = true;
+        console.warn(
+          `[System One Embeddings]: ${config.baseURL} is unavailable (${error?.message ?? error}); semantic features stay disabled for ${Math.round(EMBEDDINGS_RETRY_MS / 1000)}s.`,
+        );
+      }
+      return texts.map(() => null);
+    }
+
+    return prepared.map((text, i) => (text ? cache.get(keys[i]) ?? null : null));
+  };
+
+  return {
+    config,
+    embed,
+    async embedOne(text: string): Promise<number[] | null> {
+      const results = await embed([text]);
+      return results[0] ?? null;
+    },
+  };
+}
+
+
+// ============ SEMANTIC ANSWER CACHE ============
+// Optional and off by default. The opening turn of a conversation is the only
+// cacheable shape: no assistant/tool history, a plain-text user question, and
+// the same model, system prompt and tool definitions as the request that
+// stored the answer. Near-duplicate questions (cosine >= threshold) return the
+// stored plain-text answer without calling the provider at all. Answers that
+// contain a tool call are never stored.
+
+interface SemanticCacheEntry {
+  scope: string;
+  query: string;
+  vector: number[];
+  answer: string;
+  createdAt: number;
+}
+
+// Shared by every wrapper instance: the language hook may run once per model
+// load or per request depending on the host, and the cache must survive either.
+const semanticCacheEntries: SemanticCacheEntry[] = [];
+// Avoid stacking proxies if the host feeds a model back through the hook: a
+// wrapper can be reused for the same underlying model instance.
+const semanticCacheWrappers = new WeakMap<object, any>();
+
+const CACHED_USAGE = {
+  inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 0, text: 0, reasoning: 0 },
+};
+
+interface SemanticCacheRequestInfo {
+  query: string;
+  scope: string;
+}
+
+function cachedRequestInfo(
+  options: any,
+  modelId: string,
+  project: string,
+  provider: string,
+): SemanticCacheRequestInfo | null {
+  const prompt = Array.isArray(options?.prompt) ? options.prompt : [];
+  if (prompt.length === 0) return null;
+
+  const users = prompt.filter((message: any) => message?.role === "user");
+  const hasHistory = prompt.some((message: any) => message?.role === "assistant" || message?.role === "tool");
+  if (hasHistory || users.length !== 1) return null;
+
+  const parts = Array.isArray(users[0]?.content) ? users[0].content : [];
+  if (parts.length === 0 || !parts.every((part: any) => part?.type === "text")) return null;
+  const query = parts.map((part: any) => String(part?.text ?? "")).join("\n").trim();
+  if (!query || query.length > 4_000) return null;
+
+  const system = prompt
+    .filter((message: any) => message?.role === "system")
+    .map((message: any) => String(message?.content ?? ""))
+    .join("\n");
+  const tools = (Array.isArray(options?.tools) ? options.tools : [])
+    .map((tool: any) => `${String(tool?.name ?? "")}:${String(tool?.description ?? "")}`)
+    .sort()
+    .join("\n");
+  const sampling = {
+    maxOutputTokens: options?.maxOutputTokens,
+    temperature: options?.temperature,
+    topP: options?.topP,
+    topK: options?.topK,
+    responseFormat: options?.responseFormat,
+    stopSequences: options?.stopSequences,
+  };
+  let samplingKey: string;
+  try {
+    samplingKey = JSON.stringify(sampling);
+  } catch {
+    samplingKey = "";
+  }
+  return { query, scope: hashText(`${project}\n${provider}\n${modelId}\n${system}\n${samplingKey}\n${tools}`) };
+}
+
+function textFromGenerateResult(result: any): string {
+  const content = Array.isArray(result?.content) ? result.content : [];
+  if (content.some((part: any) => part?.type !== "text" && part?.type !== "reasoning")) return "";
+  return content
+    .filter((part: any) => part?.type === "text" && typeof part?.text === "string")
+    .map((part: any) => part.text)
+    .join("")
+    .trim();
+}
+
+function syntheticGenerateResult(answer: string): any {
+  return {
+    content: [{ type: "text", text: answer }],
+    finishReason: { unified: "stop", raw: "stop" },
+    usage: CACHED_USAGE,
+    warnings: [],
+  };
+}
+
+function syntheticTextStream(answer: string): ReadableStream<any> {
+  const id = `semantic-cache-${hashText(answer)}`;
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id });
+      controller.enqueue({ type: "text-delta", id, delta: answer });
+      controller.enqueue({ type: "text-end", id });
+      controller.enqueue({
+        type: "finish",
+        usage: CACHED_USAGE,
+        finishReason: { unified: "stop", raw: "stop" },
+      });
+      controller.close();
+    },
+  });
+}
+
+// Wraps a LanguageModelV3 so its doGenerate/doStream paths consult the semantic
+// cache. A miss delegates to the real model and stores the plain-text answer;
+// tool-call answers are ignored, so the cache never replays a tool invocation.
+function wrapLanguageModelWithSemanticCache(
+  model: any,
+  client: EmbeddingClient,
+  cfg: EmbeddingsConfig,
+  project: string,
+): any {
+  if (!model || typeof model !== "object") return model;
+  const existing = semanticCacheWrappers.get(model);
+  if (existing) return existing;
+
+  const prune = () => {
+    const cutoff = Date.now() - SEMANTIC_CACHE_TTL_MS;
+    for (let i = semanticCacheEntries.length - 1; i >= 0; i--) {
+      if (semanticCacheEntries[i].createdAt < cutoff) semanticCacheEntries.splice(i, 1);
+    }
+    while (semanticCacheEntries.length > cfg.cacheMaxEntries) semanticCacheEntries.shift();
+  };
+
+  const lookup = async (info: SemanticCacheRequestInfo): Promise<{ answer?: string; vector: number[] | null }> => {
+    prune();
+    // Nothing stored yet: skip the embedding call entirely, the miss path will
+    // embed only when it actually has an answer worth storing.
+    if (semanticCacheEntries.length === 0) return { vector: null };
+    const vector = await client.embedOne(info.query);
+    if (!vector) return { vector: null };
+    let best: { entry: SemanticCacheEntry; score: number } | null = null;
+    for (const entry of semanticCacheEntries) {
+      if (entry.scope !== info.scope) continue;
+      const score = cosineSimilarity(vector, entry.vector);
+      if (!best || score > best.score) best = { entry, score };
+    }
+    if (best && best.score >= cfg.cacheThreshold) return { answer: best.entry.answer, vector };
+    return { vector };
+  };
+
+  const store = (info: SemanticCacheRequestInfo, vector: number[], answer: string) => {
+    const text = answer.trim();
+    if (!text) return;
+    semanticCacheEntries.push({ scope: info.scope, query: info.query, vector, answer: text, createdAt: Date.now() });
+    prune();
+    console.log(`[System One Cache]: Stored answer for a future near-duplicate query (${semanticCacheEntries.length} entries).`);
+  };
+
+  const doGenerate = async (options: any): Promise<any> => {
+    const info = cachedRequestInfo(options, String(model.modelId ?? ""), project, String(model.provider ?? ""));
+    let vector: number[] | null = null;
+    if (info) {
+      const hit = await lookup(info);
+      vector = hit.vector;
+      if (hit.answer) {
+        console.log("[System One Cache]: Reused a cached answer (generate), provider call skipped.");
+        return syntheticGenerateResult(hit.answer);
+      }
+    }
+
+    const result = await model.doGenerate(options);
+    if (info && result?.finishReason?.unified === "stop") {
+      const answer = textFromGenerateResult(result);
+      if (answer) {
+        const storedVector = vector ?? (await client.embedOne(info.query));
+        if (storedVector) store(info, storedVector, answer);
+      }
+    }
+    return result;
+  };
+
+  const doStream = async (options: any): Promise<any> => {
+    const info = cachedRequestInfo(options, String(model.modelId ?? ""), project, String(model.provider ?? ""));
+    let vector: number[] | null = null;
+    if (info) {
+      const hit = await lookup(info);
+      vector = hit.vector;
+      if (hit.answer) {
+        console.log("[System One Cache]: Reused a cached answer (stream), provider call skipped.");
+        return { stream: syntheticTextStream(hit.answer) };
+      }
+    }
+
+    const result = await model.doStream(options);
+    if (!info || !result?.stream || typeof result.stream.tee !== "function") return result;
+
+    // Tee: the consumer receives one branch untouched while the other is
+    // drained to collect the plain text for the cache.
+    const [visible, background] = result.stream.tee();
+    void (async () => {
+      const reader = background.getReader();
+      let text = "";
+      let toolCall = false;
+      let finish: string | null = null;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const part = value as any;
+          if (part?.type === "text-delta") text += String(part.delta ?? "");
+          else if (part?.type === "tool-input-start" || part?.type === "tool-call" || part?.type === "tool-result") toolCall = true;
+          else if (part?.type === "finish") finish = String(part?.finishReason?.unified ?? "");
+        }
+      } catch {
+        return;
+      }
+      if (toolCall || finish !== "stop" || !text.trim()) return;
+      const storedVector = vector ?? (await client.embedOne(info.query));
+      if (storedVector) store(info, storedVector, text);
+    })().catch(() => {
+      // The cache must never affect a stream the model is already producing.
+    });
+
+    return { ...result, stream: visible };
+  };
+
+  // Proxy so any provider-specific surface beyond the three core members still
+  // reaches the real model.
+  const wrapped = new Proxy(model, {
+    get(target, property, receiver) {
+      if (property === "doGenerate") return doGenerate;
+      if (property === "doStream") return doStream;
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  semanticCacheWrappers.set(model, wrapped);
+  semanticCacheWrappers.set(wrapped as object, wrapped);
+  return wrapped;
+}
+
 
 // The OpenCode Go Jev preset has no standalone API key: its bearer token is the
 // access token of the OpenCode account signed in through the OpenCode
@@ -1773,6 +2351,552 @@ function buildAgentDocsNote(found: AgentDocsFound): string {
   );
 }
 
+// ============ LONG-TERM PROJECT MEMORY (.ai/LONGTERM.md) ============
+// A repository that carries a .ai/ directory can keep durable project facts in
+// .ai/LONGTERM.md. The file stays human-readable Markdown: every `##` section is
+// a memory chunk. New facts are appended by the compaction fold (old turns,
+// compressed into the structured digest) and by the reflex_remember tool (an
+// explicit user preference or learned fact). At each new user request the
+// prompt is embedded, the closest chunks are retrieved, and only those are
+// injected — the whole file is never carried in context.
+//
+// The directory is the switch: without .ai/ the feature does nothing and never
+// creates files. Retrieval is fail-open to silence.
+
+const LONGTERM_HEADER =
+  "# LONGTERM\n\n" +
+  "<!-- Project long-term memory read by agent-reflex. Facts are appended automatically and can be edited by hand. -->\n";
+
+interface LongTermChunk {
+  title: string;
+  text: string;
+}
+
+const longTermCache = new Map<string, { mtimeMs: number; size: number; chunks: LongTermChunk[] }>();
+const memoryWriteQueues = new Map<string, Promise<void>>();
+
+// Resolves the project's .ai/ directory, or undefined when the repository does
+// not opt in. Only a directory counts: a stray file named .ai never enables it.
+async function projectAIDirectory(root: string | undefined): Promise<string | undefined> {
+  if (!root) return undefined;
+  try {
+    const { stat } = await import("node:fs/promises");
+    if ((await stat(`${root}/.ai`)).isDirectory()) return `${root}/.ai`;
+  } catch {
+    // no .ai directory: memory stays off for this project
+  }
+  return undefined;
+}
+
+// Splits a Markdown memory file into chunks. Section headings are titles; the
+// body is split into paragraph-sized chunks so a long section still retrieves
+// at paragraph granularity. HTML comments (the managed-file notice) are ignored.
+function parseMemoryChunks(markdown: string): LongTermChunk[] {
+  const clean = markdown.replace(/<!--[\s\S]*?-->/g, "");
+  const sections: Array<{ title: string; lines: string[] }> = [];
+  let current: { title: string; lines: string[] } | null = null;
+
+  for (const line of clean.split(/\r?\n/)) {
+    const heading = /^##\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      if (current) sections.push(current);
+      current = { title: heading[1], lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  if (current) sections.push(current);
+
+  // A file with no `##` sections still works: its text becomes one section,
+  // with the top-level `# LONGTERM` heading dropped.
+  if (sections.length === 0) {
+    const body = clean.replace(/^#\s+.*$/m, "").trim();
+    if (body) sections.push({ title: "General", lines: body.split(/\r?\n/) });
+  }
+
+  const chunks: LongTermChunk[] = [];
+  const seen = new Set<string>();
+  const push = (title: string, text: string) => {
+    const value = text.trim();
+    if (!value) return;
+    const key = `${title}\n${value}`.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    chunks.push({ title, text: value });
+  };
+
+  for (const section of sections) {
+    const body = section.lines.join("\n").trim();
+    if (!body) continue;
+    const blocks = body.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
+    if (blocks.length === 0) continue;
+
+    // A section written as a bullet list is split per bullet, so a remembered
+    // fact retrieves on its own instead of dragging its neighbours along.
+    const bulletLines = blocks
+      .flatMap((block) => block.split(/\r?\n/))
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (bulletLines.length > 0 && bulletLines.every((line) => /^[-*+]\s+/.test(line))) {
+      for (const line of bulletLines) push(section.title, line.replace(/^[-*+]\s+/, ""));
+      continue;
+    }
+
+    let buffer = "";
+    const flush = () => {
+      const text = buffer.trim();
+      buffer = "";
+      if (!text) return;
+      push(section.title, text);
+    };
+    for (const block of blocks) {
+      if (buffer && buffer.length + block.length + 2 > MEMORY_CHUNK_CHARS) flush();
+      buffer = buffer ? `${buffer}\n${block}` : block;
+      while (buffer.length > MEMORY_CHUNK_CHARS * 2) {
+        push(section.title, buffer.slice(0, MEMORY_CHUNK_CHARS));
+        buffer = buffer.slice(MEMORY_CHUNK_CHARS);
+      }
+    }
+    flush();
+  }
+  return chunks.slice(0, MEMORY_MAX_CHUNKS);
+}
+
+// Reads .ai/LONGTERM.md with a stat-based cache. Returns undefined when the
+// project has no .ai directory, and an empty array when the file is absent.
+async function readProjectMemory(root: string | undefined): Promise<LongTermChunk[] | undefined> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return undefined;
+  const file = `${dir}/LONGTERM.md`;
+  try {
+    const { stat, readFile } = await import("node:fs/promises");
+    const info = await stat(file);
+    if (!info.isFile() || info.size > MEMORY_MAX_FILE_BYTES) return [];
+    const cached = longTermCache.get(file);
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.chunks;
+    const chunks = parseMemoryChunks(await readFile(file, "utf8"));
+    longTermCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, chunks });
+    return chunks;
+  } catch {
+    return [];
+  }
+}
+
+// Embeds the prompt and the memory chunks, and renders only the closest ones
+// within a character budget. Returns "" when nothing clears the relevance floor.
+async function retrieveProjectMemory(
+  client: EmbeddingClient,
+  root: string,
+  prompt: string,
+  cfg: EmbeddingsConfig,
+): Promise<string> {
+  const chunks = await readProjectMemory(root);
+  if (!chunks || chunks.length === 0) return "";
+
+  const vectors = await client.embed([prompt, ...chunks.map((chunk) => `${chunk.title}\n${chunk.text}`)]);
+  const promptVector = vectors[0];
+  if (!promptVector) return "";
+
+  const matches = chunks
+    .map((chunk, index) => ({
+      chunk,
+      score: vectors[index + 1] ? cosineSimilarity(promptVector, vectors[index + 1] as number[]) : -1,
+    }))
+    .filter((match) => match.score >= cfg.memoryMinScore)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, cfg.memoryTopK);
+  if (matches.length === 0) return "";
+
+  const lines: string[] = [];
+  let used = 0;
+  for (const { chunk } of matches) {
+    const line = `- [${chunk.title}] ${chunk.text.replace(/\s+/g, " ").trim()}`;
+    if (used + line.length + 1 > MEMORY_MAX_CHARS) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  if (lines.length === 0) return "";
+
+  console.log(`[System One Memory]: Retrieved ${lines.length} long-term chunk(s) from .ai/LONGTERM.md.`);
+  return (
+    `[Long-term project memory] Relevant facts recorded in .ai/LONGTERM.md for this project ` +
+    `(retrieved for this request; the file is available if you need more):\n${lines.join("\n")}`
+  );
+}
+
+// Serializes writes per file so concurrent sessions cannot interleave sections.
+function queueMemoryWrite<T>(file: string, task: () => Promise<T>): Promise<T> {
+  const previous = memoryWriteQueues.get(file) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  memoryWriteQueues.set(file, run.then(() => undefined, () => undefined));
+  return run;
+}
+
+function normalizeMemoryLine(value: string): string {
+  return value
+    .trim()
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+// Strips the digest's bucket label from a fact line. The long-term file keeps
+// the fact itself, not seven near-duplicate copies of the same sentence under
+// different headings; duplicate detection then works on the fact text.
+const DIGEST_BUCKET_PREFIXES = Object.values(DIGEST_BUCKETS).map((bucket) => `${bucket.description}: `);
+
+function memoryFactText(line: string): string {
+  let text = line.trim().replace(/^-+\s*/, "");
+  for (const prefix of DIGEST_BUCKET_PREFIXES) {
+    if (text.startsWith(prefix)) {
+      text = text.slice(prefix.length);
+      break;
+    }
+  }
+  return text.trim();
+}
+
+// Appends facts as one dated section. Duplicate lines are dropped (a fact the
+// memory already carries is not written again), the file is created with its
+// header on first use, and a missing .ai directory means no write at all.
+async function appendProjectMemoryFacts(
+  root: string | undefined,
+  lines: string[],
+  sessionID: string,
+): Promise<number> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return 0;
+  const facts = lines
+    .map(memoryFactText)
+    .filter(Boolean)
+    .map((line) => (line.length > MEMORY_FACT_MAX_CHARS ? `${line.slice(0, MEMORY_FACT_MAX_CHARS)}…` : line));
+  if (facts.length === 0) return 0;
+
+  const file = `${dir}/LONGTERM.md`;
+  return queueMemoryWrite(file, async () => {
+    const { readFile, writeFile } = await import("node:fs/promises");
+    const existing = await readFile(file, "utf8").catch(() => "");
+    const seen = new Set(existing.split(/\r?\n/).map(normalizeMemoryLine));
+    const fresh: string[] = [];
+    for (const fact of facts) {
+      const key = normalizeMemoryLine(fact);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      fresh.push(`- ${fact}`);
+    }
+    if (fresh.length === 0) return 0;
+
+    const date = new Date().toISOString().slice(0, 16).replace("T", " ");
+    const session = sessionID ? ` — session ${sessionID.slice(0, 8)}` : "";
+    const base = existing.trim() ? `${existing.replace(/\s+$/, "")}\n` : LONGTERM_HEADER;
+    const section = `\n## ${date}${session}\n${fresh.join("\n")}\n`;
+    await writeFile(file, `${base}${section}`);
+    longTermCache.delete(file);
+    console.log(`[System One Memory]: Added ${fresh.length} fact(s) to .ai/LONGTERM.md.`);
+    return fresh.length;
+  });
+}
+
+// ============ SEMANTIC CODE/DOCS SEARCH ============
+// The semantic_search tool answers "where is this concept handled?" without the
+// agent walking directories or reading whole files. The project is chunked by
+// lines, chunks are embedded on first use, and only the closest few are
+// returned with their path and line range. The index lives in plugin memory and
+// refreshes incrementally: unchanged files keep their vectors, changed files
+// are re-chunked and re-embedded. Heavy/generated directories are skipped and
+// the whole index is bounded in files, bytes and chunks.
+
+const SEARCH_SKIP_DIRS = new Set([
+  ".git", "node_modules", "vendor", "dist", "build", "target", "out", "coverage",
+  ".next", ".nuxt", ".cache", ".turbo", ".venv", "venv", "env", "__pycache__",
+  ".pytest_cache", ".mypy_cache", ".gradle", ".idea", ".vscode-test", "Pods",
+]);
+const SEARCH_SKIP_HIDDEN = new Set([".github", ".ai", ".agents", ".claude", ".cursor"]);
+const SEARCH_SKIP_FILES = new Set([
+  "package-lock.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml",
+  "Cargo.lock", "poetry.lock", "composer.lock", "Gemfile.lock",
+]);
+const SEARCH_BINARY_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff", ".psd",
+  ".pdf", ".zip", ".gz", ".tar", ".bz2", ".xz", ".7z", ".rar", ".jar", ".war",
+  ".mp3", ".mp4", ".wav", ".ogg", ".flac", ".webm", ".mov", ".avi", ".mkv",
+  ".woff", ".woff2", ".ttf", ".otf", ".eot", ".exe", ".dll", ".so", ".dylib",
+  ".bin", ".class", ".o", ".a", ".obj", ".lib", ".pyc", ".pyo", ".db", ".sqlite",
+  ".sqlite3", ".parquet", ".arrow", ".gguf", ".safetensors",
+]);
+
+interface SearchChunk {
+  path: string;
+  start: number;
+  end: number;
+  text: string;
+  vector: number[] | null;
+}
+
+interface SearchFileState {
+  mtimeMs: number;
+  size: number;
+  chunks: SearchChunk[];
+}
+
+interface SearchIndexState {
+  root: string;
+  files: Map<string, SearchFileState>;
+  builtAt: number;
+  building: Promise<void> | null;
+  totalChars: number;
+}
+
+const searchIndexes = new Map<string, SearchIndexState>();
+
+function isSearchableFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (name === "LONGTERM.md") return false; // project memory has its own retrieval path
+  if (SEARCH_SKIP_FILES.has(name)) return false;
+  // Never index credential material: semantic search must not become a path
+  // around the shell guardrail's "do not leak environment keys" rule.
+  if (/^\.env(?:\.|$)/i.test(name)) return false;
+  if (/^(id_rsa|id_dsa|id_ecdsa|id_ed25519)/i.test(name)) return false;
+  if (/\.(pem|key|p12|pfx|crt|cer|jks|keystore)$/i.test(name)) return false;
+  if (/^(credentials|secrets?|kubeconfig)(?:\.|$)/i.test(name)) return false;
+  if (/^(?:\.npmrc|\.netrc|\.pgpass)$/i.test(name)) return false;
+  if (/\.(?:secret|secrets)$/i.test(name)) return false;
+  if (lower.endsWith(".min.js") || lower.endsWith(".min.css") || lower.endsWith(".map")) return false;
+  const dot = lower.lastIndexOf(".");
+  const ext = dot > 0 ? lower.slice(dot) : "";
+  return !SEARCH_BINARY_EXTENSIONS.has(ext);
+}
+
+// Walks the project, returning relative path -> absolute path/metadata. Hidden
+// directories are skipped except the few that commonly carry project guidance.
+async function walkSearchableProject(root: string): Promise<Map<string, { absolute: string; mtimeMs: number; size: number }>> {
+  const { readdir, stat } = await import("node:fs/promises");
+  const { join, relative } = await import("node:path");
+  const found = new Map<string, { absolute: string; mtimeMs: number; size: number }>();
+  const stack: string[] = [root];
+
+  while (stack.length > 0) {
+    const directory = stack.pop() as string;
+    let entries: any[];
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+    for (const entry of entries) {
+      const name = String(entry.name);
+      const absolute = join(directory, name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (SEARCH_SKIP_DIRS.has(name)) continue;
+        if (name.startsWith(".") && !SEARCH_SKIP_HIDDEN.has(name)) continue;
+        stack.push(absolute);
+        continue;
+      }
+      if (!entry.isFile() || !isSearchableFile(name)) continue;
+      try {
+        const info = await stat(absolute);
+        if (!info.isFile() || info.size <= 0 || info.size > SEARCH_FILE_MAX_BYTES) continue;
+        found.set(relative(root, absolute), { absolute, mtimeMs: info.mtimeMs, size: info.size });
+        if (found.size >= 8_000) return found;
+      } catch {
+        // unreadable: skip it
+      }
+    }
+  }
+  return found;
+}
+
+// Splits a file's text into overlapping line chunks. A single very long line
+// (minified data that slipped through) is clipped rather than embedded whole.
+function chunkSearchText(content: string): Array<{ start: number; end: number; text: string }> {
+  const lines = content.split(/\r?\n/);
+  const chunks: Array<{ start: number; end: number; text: string }> = [];
+  let start = 0;
+
+  while (start < lines.length) {
+    let end = start;
+    let chars = 0;
+    while (end < lines.length) {
+      const length = Math.min(lines[end].length, SEARCH_CHUNK_CHARS * 2) + 1;
+      if (end > start && chars + length > SEARCH_CHUNK_CHARS) break;
+      chars += length;
+      end++;
+    }
+    const text = lines
+      .slice(start, Math.min(end, lines.length))
+      .map((line) => (line.length > SEARCH_CHUNK_CHARS * 2 ? line.slice(0, SEARCH_CHUNK_CHARS * 2) : line))
+      .join("\n")
+      .trim();
+    if (text) chunks.push({ start: start + 1, end: Math.min(end, lines.length), text });
+    if (end >= lines.length) break;
+    start = Math.max(end - SEARCH_CHUNK_OVERLAP_LINES, start + 1);
+  }
+  return chunks;
+}
+
+async function refreshSearchIndex(root: string, client: EmbeddingClient): Promise<SearchIndexState> {
+  let state = searchIndexes.get(root);
+  if (!state) {
+    state = { root, files: new Map(), builtAt: 0, building: null, totalChars: 0 };
+    searchIndexes.set(root, state);
+  }
+  if (state.building) {
+    await state.building;
+    return state;
+  }
+  if (Date.now() - state.builtAt < SEARCH_INDEX_TTL_MS) return state;
+
+  const current = state;
+  current.building = (async () => {
+    const { readFile } = await import("node:fs/promises");
+    const discovered = await walkSearchableProject(root);
+    const nextFiles = new Map<string, SearchFileState>();
+    const pending: Array<{
+      relativePath: string;
+      mtimeMs: number;
+      size: number;
+      chunks: Array<{ start: number; end: number; text: string }>;
+    }> = [];
+    let totalChars = 0;
+
+    // Phase 1: reuse unchanged files, read/chunk changed ones. No embedding
+    // call yet, so the whole new corpus can go out in one bounded batch.
+    for (const [relativePath, info] of discovered) {
+      if (totalChars >= SEARCH_TOTAL_CHARS) break;
+      const cached = current.files.get(relativePath);
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        const chars = cached.chunks.reduce((n, chunk) => n + chunk.text.length, 0);
+        if (totalChars + chars > SEARCH_TOTAL_CHARS) continue;
+        nextFiles.set(relativePath, cached);
+        totalChars += chars;
+        continue;
+      }
+
+      let content: string;
+      try {
+        content = await readFile(info.absolute, "utf8");
+      } catch {
+        continue;
+      }
+      if (content.includes("\0")) continue; // binary data with a text extension
+      const chunks = chunkSearchText(content);
+      if (chunks.length === 0) continue;
+      const chars = chunks.reduce((n, chunk) => n + chunk.text.length, 0);
+      if (totalChars + chars > SEARCH_TOTAL_CHARS) continue;
+      pending.push({ relativePath, mtimeMs: info.mtimeMs, size: info.size, chunks });
+      totalChars += chars;
+    }
+
+    // Phase 2: embed every new chunk in one call. The client batches and runs
+    // a few requests in parallel, so first-use indexing stays responsive.
+    if (pending.length > 0) {
+      const documents: string[] = [];
+      for (const file of pending) {
+        for (const chunk of file.chunks) documents.push(`${file.relativePath}\n${chunk.text}`);
+      }
+      const vectors = await client.embed(documents);
+      if (vectors.length > 0 && vectors.every((vector) => !vector)) {
+        throw new Error("embeddings endpoint unavailable while indexing");
+      }
+      let cursor = 0;
+      for (const file of pending) {
+        const stored: SearchChunk[] = file.chunks.map((chunk) => ({
+          path: file.relativePath,
+          start: chunk.start,
+          end: chunk.end,
+          text: chunk.text,
+          vector: vectors[cursor++] ?? null,
+        }));
+        nextFiles.set(file.relativePath, { mtimeMs: file.mtimeMs, size: file.size, chunks: stored });
+      }
+    }
+
+    current.files = nextFiles;
+    current.totalChars = totalChars;
+    current.builtAt = Date.now();
+    const chunkCount = [...nextFiles.values()].reduce((n, file) => n + file.chunks.length, 0);
+    console.log(`[System One Search]: Index ready: ${nextFiles.size} files, ${chunkCount} chunks.`);
+  })().finally(() => {
+    current.building = null;
+  });
+
+  await current.building;
+  return state;
+}
+
+// Renders semantic matches for the model. Each result names the file and the
+// exact line range so a follow-up read can jump straight there.
+async function semanticSearchProject(
+  client: EmbeddingClient,
+  root: string | undefined,
+  query: string,
+  topK: number,
+  scopePath?: string,
+): Promise<string> {
+  if (!root) return "No project directory is available for semantic search.";
+  const trimmedQuery = query.trim();
+  if (!trimmedQuery) return "No search query provided.";
+
+  let scope = "";
+  if (scopePath) {
+    const { resolve, relative, isAbsolute } = await import("node:path");
+    const absolute = isAbsolute(scopePath) ? scopePath : resolve(root, scopePath);
+    const rel = relative(root, absolute);
+    if (rel.startsWith("..")) return `The path \`${scopePath}\` is outside the project.`;
+    scope = rel === "" ? "" : rel.replace(/\/+$/, "");
+  }
+
+  let state: SearchIndexState;
+  try {
+    state = await refreshSearchIndex(root, client);
+  } catch (error: any) {
+    return `[semantic_search] Indexing failed (${error?.message ?? error}). Use grep/glob instead.`;
+  }
+
+  const candidates: SearchChunk[] = [];
+  for (const file of state.files.values()) {
+    for (const chunk of file.chunks) {
+      if (chunk.vector && (!scope || chunk.path === scope || chunk.path.startsWith(`${scope}/`))) {
+        candidates.push(chunk);
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    return "[semantic_search] No indexable text was found in the project (or the embeddings endpoint is unavailable). Use grep/glob instead.";
+  }
+
+  const queryVector = await client.embedOne(trimmedQuery);
+  if (!queryVector) {
+    return "[semantic_search] The embeddings endpoint is unavailable right now. Use grep/glob instead, or retry later.";
+  }
+
+  const matches = candidates
+    .map((chunk) => ({ chunk, score: cosineSimilarity(queryVector, chunk.vector as number[]) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topK);
+
+  const output: string[] = [];
+  let used = 0;
+  for (const { chunk, score } of matches) {
+    const header = `### ${chunk.path}:${chunk.start}-${chunk.end} (similarity ${score.toFixed(3)})`;
+    const snippet = chunk.text.length > 900 ? `${chunk.text.slice(0, 900)}\n… [chunk truncated]` : chunk.text;
+    const block = `${header}\n\`\`\`\n${snippet}\n\`\`\``;
+    if (used + block.length > 12_000) break;
+    output.push(block);
+    used += block.length + 2;
+  }
+  if (output.length === 0) return "[semantic_search] No semantically similar content found.";
+
+  return (
+    `[semantic_search] ${output.length} closest chunk(s) for "${trimmedQuery}":\n\n` +
+    output.join("\n\n") +
+    "\n\nFor exact identifiers, prefer grep; for whole files, use read."
+  );
+}
+
 // ============ TOOL EXPOSURE (give the model only the tools a task needs) ============
 // Tool schemas (description + JSON schema) are part of the model's input, so
 // dropping tools the task cannot use saves input tokens. The decision is driven
@@ -1809,6 +2933,8 @@ const TOOL_CORE = new Set([
   "reflex_run",
   CONFIDENCE_TOOL,
   TOOL_EXPOSURE_TOOL,
+  SEMANTIC_SEARCH_TOOL,
+  MEMORY_TOOL,
 ]);
 
 // Tool exposure judges PURPOSE GROUPS, not individual tools: one decision
@@ -1843,6 +2969,88 @@ const TOOL_GROUPS: ToolGroup[] = [
 
 function toolGroupOf(name: string): ToolGroup {
   return TOOL_GROUPS.find((group) => group.match(name)) ?? TOOL_GROUPS[TOOL_GROUPS.length - 1];
+}
+
+// ============ SEMANTIC TOOL RETRIEVAL ============
+// Replaces the classifier's purpose-group questions when an embeddings model is
+// configured: every candidate tool is represented by its name + description,
+// the user prompt is embedded, and only the top-k closest tools survive the
+// request. The always-keep core and tools already used in the session are not
+// part of the competition (the caller filters them out), so the model never
+// loses its direct read/search/edit/shell surface or a tool it is mid-use in.
+// Fail-open: if the embeddings endpoint is down, every tool stays exposed.
+
+interface SemanticToolSelection {
+  scores: Map<string, number>;
+  keep: Set<string>;
+  failed: boolean;
+}
+
+async function selectToolsSemantically(
+  client: EmbeddingClient,
+  tools: Record<string, any>,
+  prompt: string,
+  candidates: string[],
+  cfg: EmbeddingsConfig,
+): Promise<SemanticToolSelection> {
+  const scores = new Map<string, number>();
+  const keep = new Set<string>();
+  if (candidates.length === 0 || !prompt.trim()) return { scores, keep, failed: false };
+
+  const documents = candidates.map((name) => {
+    const description = String(tools?.[name]?.description ?? "").replace(/\s+/g, " ").trim();
+    return `${name}: ${description || "(no description)"}`.slice(0, 1_200);
+  });
+
+  let promptVector: number[] | null = null;
+  let toolVectors: Array<number[] | null> = [];
+  try {
+    const vectors = await client.embed([prompt, ...documents]);
+    promptVector = vectors[0] ?? null;
+    toolVectors = vectors.slice(1);
+  } catch {
+    return { scores, keep, failed: true };
+  }
+  if (!promptVector) return { scores, keep, failed: true };
+  // A partially answered batch must not silently drop the tools whose vectors
+  // are missing: fail open for the whole selection instead.
+  if (toolVectors.some((vector) => !vector)) return { scores, keep, failed: true };
+
+  const ranked: Array<{ name: string; score: number }> = [];
+  candidates.forEach((name, index) => {
+    const vector = toolVectors[index];
+    if (!vector) return;
+    const score = cosineSimilarity(promptVector as number[], vector);
+    scores.set(name, score);
+    ranked.push({ name, score });
+  });
+
+  // A tool named verbatim in the prompt is always kept, even when the semantic
+  // score is low (the user explicitly asked for it by name).
+  const lowerPrompt = prompt.toLowerCase();
+  for (const name of candidates) {
+    if (name.length >= 3 && new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(lowerPrompt)) {
+      keep.add(name);
+    }
+  }
+
+  ranked.sort((a, b) => b.score - a.score);
+  let added = 0;
+  for (const item of ranked) {
+    if (added >= cfg.toolTopK) break;
+    if (item.score >= cfg.toolMinScore) {
+      keep.add(item.name);
+      added++;
+    }
+  }
+  // Never strand the model completely: the best few candidates ride along even
+  // below the floor, capped so an unrelated prompt cannot pull a hundred MCP
+  // schemas back in.
+  for (const item of ranked.slice(0, Math.min(3, ranked.length))) {
+    keep.add(item.name);
+  }
+
+  return { scores, keep, failed: false };
 }
 
 // Groups candidate tools by purpose, preserving name order within each group.
@@ -2535,7 +3743,18 @@ interface RequestDecisionCache {
   toolGroupScores: Record<string, number>;
   toolTierResolved: boolean;
   toolTierScore: number | null;
+  // Semantic tool retrieval verdicts for this user request. `scores` is kept
+  // for continuations; `failed` means the embeddings endpoint was unavailable
+  // and every tool must stay exposed for the request.
+  toolSemanticResolved: boolean;
+  toolSemanticScores: Map<string, number> | null;
+  toolSemanticKeep: Set<string>;
+  toolSemanticFailed: boolean;
   historyScores: Map<string, number | null>;
+  // Retrieved .ai/LONGTERM.md block for this user request ("" = nothing
+  // relevant). Resolved once on the first model call, then reused.
+  memoryResolved: boolean;
+  memoryBlock: string;
 }
 
 function createRequestDecisionCache(promptKey: string): RequestDecisionCache {
@@ -2547,8 +3766,31 @@ function createRequestDecisionCache(promptKey: string): RequestDecisionCache {
     toolGroupScores: {},
     toolTierResolved: false,
     toolTierScore: null,
+    toolSemanticResolved: false,
+    toolSemanticScores: null,
+    toolSemanticKeep: new Set(),
+    toolSemanticFailed: false,
     historyScores: new Map(),
+    memoryResolved: false,
+    memoryBlock: "",
   };
+}
+
+// Prose from the most recent user/assistant turns, used as the retrieval query
+// for semantic tool selection and project memory. A follow-up like "do it"
+// carries little signal on its own; the immediately preceding turns describe
+// the step the model is actually on. Structural turns (tool results, reasoning)
+// contribute nothing.
+function recentProseContext(messages: any[], maxTurns = 3, maxChars = 4_000): string {
+  const parts: string[] = [];
+  for (let i = (messages?.length ?? 0) - 1; i >= 0 && parts.length < maxTurns; i--) {
+    const message = messages[i];
+    if (message?.role !== "user" && message?.role !== "assistant") continue;
+    const text = proseOfMessage(message).trim();
+    if (!text) continue;
+    parts.unshift(text.length > 1_200 ? `${text.slice(0, 600)} … ${text.slice(-600)}` : text);
+  }
+  return parts.join("\n").slice(0, maxChars);
 }
 
 function historyMessageKey(message: any): string {
@@ -2632,6 +3874,32 @@ function applyToolExposure(
     }
     console.log(`[System One Tools]: Exposed ${Object.keys(tools).length}/${plan.allNames.length} tools (tier ${classifyComplexity(tierScore)}).`);
   }
+}
+
+// Applies the embedding-based tool selection. Only the candidate (non-core,
+// unused) tools are affected; `keep` names the ones the prompt is closest to.
+// A failed selection fails open by touching nothing.
+function applySemanticToolExposure(
+  tools: Record<string, unknown>,
+  plan: ToolExposurePlan,
+  selection: { keep: Set<string>; scores: Map<string, number>; failed: boolean },
+): void {
+  if (selection.failed) {
+    console.log(`[System One Tools]: Embeddings unavailable; keeping all ${Object.keys(tools).length} tools (fail-open).`);
+    return;
+  }
+  const ranked = [...selection.scores.entries()].sort((a, b) => b[1] - a[1]);
+  for (const name of plan.candidates) {
+    if (name in tools && !selection.keep.has(name)) delete tools[name];
+  }
+  const top = ranked
+    .filter(([name]) => selection.keep.has(name))
+    .slice(0, 6)
+    .map(([name, score]) => `${name}=${score.toFixed(2)}`)
+    .join(", ");
+  console.log(
+    `[System One Tools]: Exposed ${Object.keys(tools).length}/${plan.allNames.length} tools (semantic top-k${top ? `: ${top}` : ""}).`,
+  );
 }
 
 const EDIT_TOOLS = new Set(["edit", "write"]);
@@ -2750,6 +4018,22 @@ export default Plugin.define({
     }
     if ("primaryBackend" in deprecated) {
       console.warn("[System One Orchestrator]: The 'primaryBackend' option is deprecated and has no effect. Effort control is now automatic for every model that supports it.");
+    }
+
+    // Optional semantic features. Creating the client does not contact the
+    // endpoint; discovery happens on first use, so a configured-but-down server
+    // only fails the feature that needed it.
+    const embeddings = config.embeddings ? createEmbeddingClient(config.embeddings) : null;
+    if (config.embeddings) {
+      const features = [
+        config.embeddings.toolRetrieval ? "tool retrieval" : null,
+        config.embeddings.memory ? "project memory" : null,
+        config.embeddings.search ? "semantic search" : null,
+        config.embeddings.cache ? "answer cache" : null,
+      ].filter(Boolean);
+      if (features.length > 0) {
+        console.log(`[System One Embeddings]: Enabled ${features.join(", ")} via ${config.embeddings.baseURL}.`);
+      }
     }
 
     console.log(`[System One Orchestrator]: Initialized (${config.model} @ ${config.baseURL}), monitoring context...`);
@@ -2906,6 +4190,9 @@ export default Plugin.define({
       // verdicts are cached per message identity for the whole session, so only
       // messages that have never been judged reach the classifier here.
       const exposurePlan = planToolExposure(config, event, forceAllTools, userPrompt0);
+      // With an embeddings model configured, semantic top-k replaces the
+      // classifier's purpose-group questions entirely (they are not asked).
+      const semanticToolRetrieval = Boolean(config.embeddings?.toolRetrieval && config.toolExposure === "auto" && embeddings);
       const questionsById: Record<string, string> = {};
       const questionTargets = new Map<string, { kind: "complexity" | "toolgroup" | "history" | "skill"; group?: string; key?: string; skillId?: string }>();
       let decisionQuestionNumber = 0;
@@ -2932,14 +4219,17 @@ export default Plugin.define({
       // Tool exposure is judged per PURPOSE GROUP, not per tool: one question per
       // group ("is this kind of tool needed at all?") and the verdict keeps or
       // drops the whole family. Fewer questions, and the classifier is not asked
-      // to score tool names it can barely tell apart.
-      for (const [group, names] of groupCandidates(exposurePlan?.candidates ?? [])) {
-        if (decisionCache.toolGroupAttempted.has(group.id)) continue;
-        decisionCache.toolGroupAttempted.add(group.id);
-        addDecisionQuestion(
-          { kind: "toolgroup", group: group.id },
-          `Would any "${group.id}" tool be needed to fully answer this user request? They cover ${group.purpose}. Candidates: ${names.slice(0, 8).join(", ")}. Answer YES only if this tool group is likely required.`,
-        );
+      // to score tool names it can barely tell apart. When embeddings are
+      // configured this block is skipped: the semantic selection below replaces it.
+      if (!semanticToolRetrieval) {
+        for (const [group, names] of groupCandidates(exposurePlan?.candidates ?? [])) {
+          if (decisionCache.toolGroupAttempted.has(group.id)) continue;
+          decisionCache.toolGroupAttempted.add(group.id);
+          addDecisionQuestion(
+            { kind: "toolgroup", group: group.id },
+            `Would any "${group.id}" tool be needed to fully answer this user request? They cover ${group.purpose}. Candidates: ${names.slice(0, 8).join(", ")}. Answer YES only if this tool group is likely required.`,
+          );
+        }
       }
       // History messages are scored on the first model call of a user request,
       // right before the compaction decision is made; tool-loop continuations
@@ -3010,6 +4300,41 @@ export default Plugin.define({
         }
       }
 
+      // ---- SEMANTIC RETRIEVAL (embeddings, parallel to the classifier batch) ----
+      // Tool selection and project-memory retrieval are independent of the
+      // classifier questions, so both start here and are awaited after the
+      // System One batch returns. A failure leaves every tool exposed and no
+      // memory block (fail-open). The query includes the immediately preceding
+      // turns so a short follow-up ("do it") still retrieves the right context.
+      const semanticQuery = recentProseContext(messages) || userPrompt0;
+      const semanticSelectionPromise =
+        semanticToolRetrieval &&
+        embeddings &&
+        config.embeddings &&
+        exposurePlan &&
+        isNewUserRequest &&
+        !decisionCache.toolSemanticResolved &&
+        semanticQuery.trim()
+          ? selectToolsSemantically(
+              embeddings,
+              event.tools ?? {},
+              semanticQuery,
+              exposurePlan.candidates,
+              config.embeddings,
+            ).catch(() => ({ scores: new Map<string, number>(), keep: new Set<string>(), failed: true }))
+          : null;
+
+      const memoryRoot = ctx.location?.directory;
+      const memoryPromise =
+        isNewUserRequest &&
+        embeddings &&
+        config.embeddings?.memory &&
+        !decisionCache.memoryResolved &&
+        memoryRoot &&
+        semanticQuery.trim()
+          ? retrieveProjectMemory(embeddings, memoryRoot, semanticQuery, config.embeddings).catch(() => "")
+          : null;
+
       if (Object.keys(questionsById).length > 0) {
         const state = `User request: ${userPrompt0.trim() || "(no plain-text user request)"}`;
         let scores: Record<string, number> = {};
@@ -3036,6 +4361,22 @@ export default Plugin.define({
             if (typeof score === "number") skillSuggestionScores.set(target.skillId, score);
           }
         }
+      }
+
+      // Resolve the parallel semantic work. Scores/keep are cached on the
+      // request decision cache so tool continuations reuse them without
+      // re-embedding anything.
+      if (semanticSelectionPromise) {
+        const selection = await semanticSelectionPromise;
+        decisionCache.toolSemanticResolved = true;
+        decisionCache.toolSemanticScores = selection.scores;
+        decisionCache.toolSemanticKeep = selection.keep;
+        decisionCache.toolSemanticFailed = selection.failed;
+      }
+      const memoryBlock = memoryPromise ? await memoryPromise : decisionCache.memoryBlock;
+      if (memoryPromise) {
+        decisionCache.memoryResolved = true;
+        decisionCache.memoryBlock = memoryBlock;
       }
 
       // Turn the verdicts into the request's suggestion: only skills that clear
@@ -3066,7 +4407,7 @@ export default Plugin.define({
       if (hasPerGroupAnswer) {
         decisionCache.toolTierResolved = true;
       }
-      if (toolCandidates.length > 0 && !hasPerGroupAnswer && !decisionCache.toolTierResolved) {
+      if (!semanticToolRetrieval && toolCandidates.length > 0 && !hasPerGroupAnswer && !decisionCache.toolTierResolved) {
         decisionCache.toolTierScore = await askSystemOne(
           config,
           `User request: ${userPrompt0.trim()}`,
@@ -3193,6 +4534,18 @@ export default Plugin.define({
         }
         fold.lines = mergeHistoryBlock(fold.lines, newLines);
 
+        // Folded facts are the session's durable summary: with project memory
+        // enabled, mirror the newly extracted lines into .ai/LONGTERM.md so the
+        // next sessions can retrieve them. Only a pass that actually answered
+        // writes; a failed fold keeps the buffer for a later retry.
+        if (foldAnswered && newLines.length > 0 && config.embeddings?.memory) {
+          try {
+            await appendProjectMemoryFacts(ctx.location?.directory, newLines, event.sessionID);
+          } catch (error: any) {
+            console.warn(`[System One Memory]: Could not update .ai/LONGTERM.md (${error?.message ?? error}).`);
+          }
+        }
+
         const compacted: any[] = [];
         if (fold.lines.length > 0) {
           compacted.push({
@@ -3256,6 +4609,14 @@ export default Plugin.define({
         }
       }
 
+      // ---- SUB-ROUTINE B2b: LONG-TERM PROJECT MEMORY (.ai/LONGTERM.md) ----
+      // Retrieved once per user request and injected into every model call of
+      // that request. Only projects carrying a .ai/ directory participate; the
+      // block is silent when nothing is relevant, so it stays additive help.
+      if (memoryBlock) {
+        event.system.push({ type: "text", text: memoryBlock });
+      }
+
       // ---- SUB-ROUTINE B3: PROJECT AGENT-DOCS NUDGE (AGENTS.md / .ai) ----
       // The opening turn's model calls carry the note (its content cannot
       // change between continuations of the same prompt); the entry is dropped
@@ -3298,16 +4659,49 @@ export default Plugin.define({
       // classifier error and never drops the always-keep core or a tool the model
       // has already used this session. Runs last so it always has the final word
       // on event.tools for this request.
-      applyToolExposure(
-        config,
-        event,
-        forceAllTools,
-        availableTools?.promptKey === promptKey ? availableTools.tools : undefined,
-        exposurePlan,
-        decisionCache.toolGroupScores,
-        decisionCache.toolTierScore,
-      );
+      if (semanticToolRetrieval && !forceAllTools) {
+        if (exposurePlan && decisionCache.toolSemanticResolved) {
+          applySemanticToolExposure(event.tools ?? {}, exposurePlan, {
+            keep: decisionCache.toolSemanticKeep,
+            scores: decisionCache.toolSemanticScores ?? new Map(),
+            failed: decisionCache.toolSemanticFailed,
+          });
+        }
+      } else {
+        applyToolExposure(
+          config,
+          event,
+          forceAllTools,
+          availableTools?.promptKey === promptKey ? availableTools.tools : undefined,
+          exposurePlan,
+          decisionCache.toolGroupScores,
+          decisionCache.toolTierScore,
+        );
+      }
     });
+
+    // ==========================================
+    // SEMANTIC ANSWER CACHE (LanguageModelV3 wrapper)
+    // When enabled, the opening turn of a conversation can return a stored
+    // plain-text answer for a near-duplicate question without contacting the
+    // provider. Tool-call answers are never cached; every other request passes
+    // straight through to the real model.
+    // ==========================================
+    if (embeddings && config.embeddings?.cache && typeof (ctx as any).aisdk?.hook === "function") {
+      await ctx.aisdk.hook("language", (event) => {
+        if (!event?.language) return;
+        try {
+          event.language = wrapLanguageModelWithSemanticCache(
+            event.language,
+            embeddings,
+            config.embeddings as EmbeddingsConfig,
+            ctx.location?.directory ?? "",
+          );
+        } catch (error: any) {
+          console.warn(`[System One Cache]: Could not wrap the language model (${error?.message ?? error}); caching disabled for it.`);
+        }
+      });
+    }
 
     // ==========================================
     // HOOK 2: EFFORT ON EVERY PRIMARY REQUEST
@@ -3503,6 +4897,101 @@ export default Plugin.define({
     });
 
     // ==========================================
+    // TOOL: SEMANTIC SEARCH OVER PROJECT DOCS/CODE (embeddings)
+    // ==========================================
+    if (embeddings && config.embeddings?.search) {
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: SEMANTIC_SEARCH_TOOL,
+          description:
+            "Search the project's code and documentation by meaning, not exact text. Use it when you know what a concept does but not its name, or when grep would need several attempts. Returns the closest chunks with file paths and line ranges. Prefer grep for exact identifiers and read for whole files.",
+          input: {
+            type: "object",
+            properties: {
+              query: {
+                type: "string",
+                description: "Natural-language description of what to find (e.g. 'where is the retry budget configured').",
+              },
+              path: {
+                type: "string",
+                description: "Optional subdirectory or file path to restrict the search to.",
+              },
+              top_k: {
+                type: "number",
+                description: `How many chunks to return (1-${SEARCH_MAX_TOP_K}, default ${SEARCH_DEFAULT_TOP_K}).`,
+              },
+            },
+            required: ["query"],
+            additionalProperties: false,
+          },
+          execute: async (input: any) => {
+            const query = String(input?.query ?? "").trim();
+            if (!query) return { content: "No search query provided. Pass what to find in `query`." };
+            const requested = Number(input?.top_k ?? input?.topK);
+            const topK = Number.isFinite(requested) ? Math.min(SEARCH_MAX_TOP_K, Math.max(1, Math.round(requested))) : SEARCH_DEFAULT_TOP_K;
+            const result = await semanticSearchProject(
+              embeddings,
+              ctx.location?.directory,
+              query,
+              topK,
+              typeof input?.path === "string" ? input.path : undefined,
+            );
+            return { content: result };
+          },
+          // Read-only: the tool only searches, it never modifies the project.
+        });
+      });
+    }
+
+    // ==========================================
+    // TOOL: REMEMBER A DURABLE PROJECT FACT (.ai/LONGTERM.md)
+    // ==========================================
+    const projectMemoryEnabled = Boolean(
+      embeddings && config.embeddings?.memory && (await projectAIDirectory(ctx.location?.directory)),
+    );
+    if (projectMemoryEnabled) {
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: MEMORY_TOOL,
+          description:
+            "Save a durable project fact to .ai/LONGTERM.md so future sessions can retrieve it: a user preference, a convention, a non-obvious architectural decision, a gotcha, or an environment detail. Do not store transient task state or anything already obvious from the code. Only available in projects carrying a .ai/ directory.",
+          input: {
+            type: "object",
+            properties: {
+              fact: {
+                type: "string",
+                description: "The fact to remember, as one self-contained sentence.",
+              },
+            },
+            required: ["fact"],
+            additionalProperties: false,
+          },
+          execute: async (input: any, context: any) => {
+            const fact = String(input?.fact ?? "").trim();
+            if (!fact) return { content: `[${MEMORY_TOOL}] No fact provided.` };
+            const root = ctx.location?.directory;
+            let written = 0;
+            try {
+              written = await appendProjectMemoryFacts(root, [fact], String(context?.sessionID ?? ""));
+            } catch (error: any) {
+              return { content: `[${MEMORY_TOOL}] Could not write .ai/LONGTERM.md: ${error?.message ?? error}` };
+            }
+            if (written === 0) {
+              const aiDir = await projectAIDirectory(root);
+              return {
+                content: aiDir
+                  ? `[${MEMORY_TOOL}] Not saved: the fact is already present in .ai/LONGTERM.md.`
+                  : `[${MEMORY_TOOL}] Not saved: project memory is disabled because this repository has no .ai/ directory.`,
+              };
+            }
+            return { content: `[${MEMORY_TOOL}] Saved to .ai/LONGTERM.md; future requests can retrieve it.` };
+          },
+        });
+      });
+    }
+
+
+    // ==========================================
     // reflex_run: DECISION-MODEL TOOL DISPATCH (OPTIONAL FALLBACK)
     // A fallback the model reaches for ONLY when it cannot decide which underlying
     // tool to call for a task. It is not the default path — the model calls the real
@@ -3546,7 +5035,7 @@ export default Plugin.define({
           // Pool-driven: read the REAL registered tool pool and dispatch from it —
           // no hardcoded tool catalog or guessed arg shapes. Meta-tools (reflex_run
           // itself and the Code Mode infrastructure) are not dispatch targets.
-          const META = new Set(["reflex_run", TOOL_EXPOSURE_TOOL, "execute", "search", "skill", "question", "subagent"]);
+          const META = new Set(["reflex_run", TOOL_EXPOSURE_TOOL, SEMANTIC_SEARCH_TOOL, MEMORY_TOOL, "execute", "search", "skill", "question", "subagent"]);
           let registered: any[] = [];
           try {
             registered = [...(await ctx.tool.list())];
@@ -3579,22 +5068,46 @@ export default Plugin.define({
           }
 
           let chosen: ToolCandidate & { args: Record<string, any>; missing: string[]; fallback: boolean };
+          let confidenceLabel = "schema-fit";
           if (fitting.length === 1) {
             chosen = fitting[0];
           } else {
-            const state = `User task: ${task}${target ? `\nTarget: ${target}` : ""}`;
-            const criteria: Record<string, string> = {};
-            for (const t of fitting) {
-              const schemaText = describeToolSchema(t.input);
-              criteria[t.name] = schemaText ? `${t.description} | ${schemaText}` : t.description;
+            // With embeddings, the closest tool by meaning wins when it leads by a
+            // clear margin; only a near-tie reaches the decision model.
+            let semanticPick: string | undefined;
+            if (embeddings) {
+              const query = `${task}${target ? `\n${target}` : ""}`;
+              const vectors = await embeddings.embed([query, ...fitting.map((t) => `${t.name}: ${t.description}`)]);
+              const queryVector = vectors[0];
+              if (queryVector) {
+                const scored = fitting
+                  .map((t, index) => ({ name: t.name, score: vectors[index + 1] ? cosineSimilarity(queryVector, vectors[index + 1] as number[]) : -1 }))
+                  .sort((a, b) => b.score - a.score);
+                if (scored.length > 0 && (scored.length === 1 || scored[0].score - scored[1].score >= 0.05)) {
+                  semanticPick = scored[0].name;
+                }
+              }
             }
-            const picked = await askSystemOneChoice(
-              config,
-              state,
-              "These tools can all take the given arguments. Which one best matches the task? Consider each tool's description and input schema.",
-              criteria,
-            );
-            chosen = fitting.find((t) => t.name === picked?.choice) ?? fitting[0];
+
+            if (semanticPick) {
+              chosen = fitting.find((t) => t.name === semanticPick) as typeof fitting[number];
+              confidenceLabel = "semantic";
+            } else {
+              const state = `User task: ${task}${target ? `\nTarget: ${target}` : ""}`;
+              const criteria: Record<string, string> = {};
+              for (const t of fitting) {
+                const schemaText = describeToolSchema(t.input);
+                criteria[t.name] = schemaText ? `${t.description} | ${schemaText}` : t.description;
+              }
+              const picked = await askSystemOneChoice(
+                config,
+                state,
+                "These tools can all take the given arguments. Which one best matches the task? Consider each tool's description and input schema.",
+                criteria,
+              );
+              chosen = fitting.find((t) => t.name === picked?.choice) ?? fitting[0];
+              confidenceLabel = "tie-broken";
+            }
           }
 
           const chosenName = chosen.name;
@@ -3618,7 +5131,7 @@ export default Plugin.define({
             }
             missing = [];
           }
-          const conf = fitting.length === 1 ? "schema-fit" : "tie-broken";
+          const conf = fitting.length === 1 ? "schema-fit" : confidenceLabel;
           if (missing.length > 0) {
             return {
               content: `[reflex_run] \`${chosenName}\` needs argument(s) the task/target did not supply: ${missing.join(", ")}. Re-invoke reflex_run with more detail, or call \`${chosenName}\` directly with explicit arguments.`,
