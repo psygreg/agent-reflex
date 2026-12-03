@@ -1,7 +1,7 @@
 {
   "name": "agent-reflex",
   "version": "0.1.0",
-  "description": "OpenCode plugin for coding agent workflow optimization and safeguarding using any System One decision model, from Jev to self-hosted LM Studio, Ollama or llama.cpp.",
+  "description": "OpenCode plugin for coding agent workflow optimization and safeguarding, driven by an embeddings model with System One checks for command safety and confidence.",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {
@@ -11,6 +11,7 @@
   "keywords": [
     "opencode",
     "opencode-plugin",
+    "embeddings",
     "system-one",
     "decision-model",
     "jev",

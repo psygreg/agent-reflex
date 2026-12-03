@@ -82,16 +82,6 @@ export const LEVEL_REQUEST = {
 
 export type EffortLevel = keyof typeof LEVEL_REQUEST;
 
-// Complexity score cut-offs: below 0.40 is simple, above 0.70 is high, anything
-// in between (cut-offs included) is medium. The cut-offs sit low on purpose: the
-// classifier tends to undershoot on real coding work, so medium is the default
-// guess and only a clearly trivial request gets the simple treatment.
-export function classifyComplexity(score: number): EffortLevel {
-  if (score > 0.70) return "high";
-  if (score < 0.40) return "simple";
-  return "medium";
-}
-
 export function isExplicitEffortValue(value: unknown): boolean {
   if (value === undefined || value === null) return false;
   if (typeof value !== "string") return true;
@@ -1017,20 +1007,27 @@ export interface SystemOneConfig {
   // credential lookup is never reached by the default configuration.
   resolveApiKey?: () => Promise<string | undefined>;
   debugLog?: string;
-  // Tool exposure: "auto" (default) lets System One decide which tools the task
-  // needs and drops the rest from the request; "all" disables filtering and keeps
-  // every tool. Anything else is treated as "all" (fail-open).
+  // Context window of the classifier model, in tokens. When omitted the plugin
+  // asks `<baseURL>/models` once for the model's reported context length and
+  // otherwise falls back to a conservative default (smaller for local hosts).
+  // Every System One request is fitted to this budget before it is sent, so a
+  // decision model with a small window never receives an oversized prompt.
+  contextWindow?: number;
+  // Tool exposure: "auto" uses embeddings top-k to drop long-tail tool schemas
+  // the task cannot use; "all" keeps every tool. Automatic exposure requires an
+  // embeddings endpoint, because the decision model is no longer asked to judge
+  // tool groups. ResolveConfig implies "auto" when embeddings tool retrieval is
+  // configured and the key is unset.
   toolExposure: "auto" | "all";
   // Loop detection: "auto" (default) watches tool executions across each turn and
   // tells the model to break out when it repeats the same calls with the same
-  // results or keeps failing at the same task; "off" disables the whole feature.
-  // Anything else is treated as "auto".
+  // results or keeps producing near-identical output; "off" disables the whole
+  // feature. Anything else is treated as "auto".
   loopDetection: "auto" | "off";
-  // Skill suggestions: "auto" (default) asks the classifier on a conversation's
-  // initial prompt which skills available to the agent fit the task, and nudges
-  // the model to load the relevant ones (once per conversation; follow-up
-  // prompts are not re-checked); "off" disables the whole feature. Anything
-  // else is treated as "auto".
+  // Skill suggestions: "auto" (default) compares the opening task with each
+  // available skill description using embeddings and nudges the model to load
+  // the closest ones (once per conversation; follow-up prompts are not
+  // re-checked); "off" disables the whole feature. Requires embeddings.
   skillSuggestions: "auto" | "off";
   // Project agent-docs nudge: "auto" (default) checks the repository root once
   // per conversation, on its initial prompt, and when the project carries
@@ -1039,8 +1036,9 @@ export interface SystemOneConfig {
   // note is never fed again on later prompts. "off" disables the whole
   // feature. Anything else is treated as "auto".
   agentDocs: "auto" | "off";
-  // Optional text-embeddings features. Absent means every semantic feature is
-  // disabled and the decision-model classifier remains the only retrieval path.
+  // Optional embeddings endpoint. Absent means every orchestration feature is
+  // disabled (complexity stays medium, tools stay unfiltered, no memory/search);
+  // the decision model is still used for the shell guardrail and confidence.
   embeddings?: EmbeddingsConfig;
 }
 
@@ -1133,6 +1131,10 @@ export function resolveConfig(options: Record<string, unknown>): SystemOneConfig
     fallbackModel: typeof options.fallbackModel === "string" ? options.fallbackModel : undefined,
     apiKey: resolveEnv(options.apiKey as string | undefined) || undefined,
     debugLog: typeof options.debugLog === "string" ? options.debugLog : undefined,
+    contextWindow:
+      options.contextWindow === undefined
+        ? undefined
+        : Math.round(clampNumber(options.contextWindow, 0, 512, 2_000_000)) || undefined,
     // Configuring embeddings with tool retrieval opts into automatic exposure:
     // the semantic path is what makes that mode cheap. An explicit "all" still
     // wins, and a setup without embeddings keeps the historical fail-open default.

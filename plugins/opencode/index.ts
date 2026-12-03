@@ -2,7 +2,6 @@ import { Plugin } from "@opencode/plugin";
 
 import {
   applyEffortToRequest,
-  classifyComplexity,
   createOpenCodeGoTokenProvider,
   detectBackend,
   hasUserEffortOverride,
@@ -16,8 +15,6 @@ import {
   COMPACT_KEEP_RECENT,
   COMPACT_MAX_PRESERVED,
   COMPACT_MIN_MESSAGES,
-  COMPACT_RELEVANCE_KEEP,
-  COMPACT_SCORE_MAX_CHARS,
   CONFIDENCE_TOOL,
   EDIT_TOOLS,
   LOOP_FLUSH_THRESHOLD,
@@ -26,8 +23,6 @@ import {
   LOOP_WINDOW,
   MEMORY_FORGET_TOOL,
   MEMORY_TOOL,
-  SEMANTIC_CHECK_CONFIDENCE,
-  SEMANTIC_CHECK_CONTEXT_LINES,
   SEMANTIC_SEARCH_TOOL,
   SHELL_ACTIONS,
   SKILL_SUGGEST_MAX,
@@ -36,27 +31,18 @@ import {
   TOOL_EXPOSURE_TOOL,
   USER_MEMORY_FORGET_TOOL,
   USER_MEMORY_TOOL,
-  applyToolExposure,
-  askSystemOne,
-  askSystemOneChoice,
-  askSystemOneManyChunked,
   buildArgsFromSchema,
-  buildHistoryDigest,
   buildLoopWarning,
   buildSkillSuggestionBlock,
-  checkLoopAndBuildWarning,
   clipChars,
   contentToText,
   createRequestDecisionCache,
   createSystemOneDecisionBatcher,
-  describeToolSchema,
   dropOrphanToolParts,
-  excerptAroundEdit,
   findExactLoop,
   findLoopCandidate,
   findSyntaxErrors,
   fitTools,
-  groupCandidates,
   historyMessageKey,
   inferPropsFromDescription,
   isDangerousCommandGuarded,
@@ -75,9 +61,8 @@ import {
   proseOfMessage,
   recentProseContext,
   renderToolOutput,
-  skillSuggestQuestion,
+  restoreToolExposure,
   skillSuggestionLine,
-  toolGroupOf,
   truncateOutput,
 } from "./decision";
 import type {
@@ -89,22 +74,29 @@ import type {
   ToolCandidate,
 } from "./decision";
 import {
+  HISTORY_RELEVANCE_MIN_SCORE,
+  LOOP_RESULT_SIMILARITY,
   SEARCH_DEFAULT_TOP_K,
   SEARCH_MAX_TOP_K,
   appendProjectMemoryFacts,
   appendUserMemoryFacts,
   applySemanticToolExposure,
+  buildHistoryDigest,
+  classifyComplexitySemantically,
   cosineSimilarity,
   createEmbeddingClient,
   ensureProjectMemoryFile,
   ensureUserMemoryFile,
   forgetProjectMemoryFact,
   forgetUserMemoryFact,
+  loopOutputSimilarity,
   projectAIDirectory,
+  rankHistoryMessages,
   retrieveProjectMemory,
   retrieveUserMemory,
   scheduleProjectMemoryCapture,
   scheduleUserMemoryCapture,
+  selectSkillsSemantically,
   selectToolsSemantically,
   semanticSearchProject,
   wrapLanguageModelWithSemanticCache,
@@ -290,12 +282,13 @@ export default Plugin.define({
     // cap the digest always had — and continues incrementally from there.
     const historyFoldBySession = new Map<string, HistoryFoldState>();
     // History relevance verdicts persist across user requests within the session:
-    // the load-bearing question about an old message does not depend on the current
-    // prompt, so re-asking the whole history on every new prompt would spend the
-    // bulk of the compaction budget repeating answers it already had. Verdicts are
-    // cached by message identity (historyMessageKey) and only numeric answers are
-    // cached — a null (classifier unavailable) stays uncached so it is retried on
-    // the next user request instead of pinning fail-open "preserve" for the session.
+    // the similarity of an old message to the work does not depend on the exact
+    // prompt wording, so re-embedding the whole history on every new prompt would
+    // spend the bulk of the compaction budget repeating scores it already had.
+    // Verdicts are cached by message identity (historyMessageKey) and only numeric
+    // answers are cached — a failure (embeddings unavailable) stays uncached so it
+    // is retried on the next user request instead of pinning fail-open "preserve"
+    // for the session.
     const historyScoresBySession = new Map<string, Map<string, number | null>>();
     // Snapshot the unfiltered tool map per user request so the recovery tool can
     // restore tools removed by auto exposure on the next model call.
@@ -309,8 +302,8 @@ export default Plugin.define({
     // The skill-relevance check runs once per session — on the initial prompt —
     // and never again for that conversation's follow-up prompts. The flag holds
     // the prompt it ran for; it is set as soon as the check actually answered, so
-    // a first turn that could not consult the classifier (catalog down, silent
-    // backend) leaves the check pending and retries on the next user prompt.
+    // a first turn that could not reach the embeddings endpoint leaves the check
+    // pending and retries on the next user prompt.
     const skillCheckedOnceBySession = new Map<string, string>();
     // One-shot project orientation note per session, keyed to the user request
     // it was created from (the conversation's initial prompt). It carries the
@@ -328,17 +321,14 @@ export default Plugin.define({
     // session's most recent completed tool calls (fingerprint + summaries);
     // `loopCallCountBySession` counts every completed call monotonically so
     // "warned N calls ago" stays meaningful once the window starts trimming;
-    // `loopPendingBySession` buffers calls since the last CLASSIFIER check so
-    // the classifier is queried at most once per LOOP_FLUSH_THRESHOLD calls;
-    // `loopVerdictsBySession` caches the verdict per repeating key together with
-    // the repeat count it was judged at, so an active loop is not re-judged
-    // every flush but a growing loop is; `loopWarnedBySession`/`loopWarnedAt`
-    // mark that the guard has fired for the current loop so it nudges once and
-    // then again only if the loop persists past LOOP_REWARN_AFTER more calls.
+    // `loopPendingBySession` buffers calls since the last semantic check so the
+    // embeddings endpoint is queried at most once per LOOP_FLUSH_THRESHOLD
+    // calls; `loopWarnedBySession`/`loopWarnedAt` mark that the guard has fired
+    // for the current loop so it nudges once and then again only if the loop
+    // persists past LOOP_REWARN_AFTER more calls.
     const loopCallsBySession = new Map<string, LoopCall[]>();
     const loopCallCountBySession = new Map<string, number>();
     const loopPendingBySession = new Map<string, number>();
-    const loopVerdictsBySession = new Map<string, Map<string, { score: number; count: number }>>();
     const loopWarnedBySession = new Map<string, string>();
     const loopWarnedAtBySession = new Map<string, number>();
     const loopWarningsBySession = new Map<string, string>();
@@ -371,7 +361,8 @@ export default Plugin.define({
       if (!decisionCache) decisionCache = createRequestDecisionCache(promptKey);
 
       // History scores point at the session-wide cache, so verdicts survive past
-      // this user request and only uncached messages are sent to the classifier.
+      // this user request and only unscored messages are sent to the embeddings
+      // endpoint.
       let sharedHistoryScores = historyScoresBySession.get(event.sessionID);
       if (!sharedHistoryScores) {
         sharedHistoryScores = new Map<string, number | null>();
@@ -391,9 +382,10 @@ export default Plugin.define({
         await ensureUserMemoryFile(config.embeddings);
       }
       const compactionWillRun = isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES;
-      if (!compactionWillRun && config.embeddings?.memory) {
+      if (!compactionWillRun && config.embeddings?.memory && embeddings) {
         scheduleProjectMemoryCapture(
           config,
+          embeddings,
           projectDirectory,
           event.sessionID,
           messages,
@@ -405,8 +397,8 @@ export default Plugin.define({
       // cross-project file. It runs even on a request that compacts, before the
       // history is shortened, so an old turn's preference is not lost. It never
       // deletes facts on its own.
-      if (config.embeddings?.userMemory) {
-        scheduleUserMemoryCapture(config, event.sessionID, messages);
+      if (config.embeddings?.userMemory && embeddings) {
+        scheduleUserMemoryCapture(config, embeddings, event.sessionID, messages);
       }
 
       // ---- LOOP GUARD (stuck-loop detection) ----
@@ -418,7 +410,8 @@ export default Plugin.define({
       // it is not spammed on every subsequent call; it is nudged again only
       // when the guard re-arms after LOOP_REWARN_AFTER more loop calls. Both
       // guard paths always arm with their own text (the identical-output proof
-      // or the classifier verdict), so there is no separate fallback message.
+      // or the near-identical embedding evidence), so there is no separate
+      // fallback message.
       const decision = loopWarningsBySession.get(event.sessionID);
       if (decision) {
         // Names the offending calls and the evidence for the loop, so the model
@@ -452,133 +445,29 @@ export default Plugin.define({
       }
       const availableTools = availableToolsBySession.get(event.sessionID);
 
-      // Complexity, tool-group exposure and any uncached history scores are all
-      // decisions about this request, so put them in one typed System One batch.
-      // Complexity and tool-group relevance are cached per user request; history
-      // verdicts are cached per message identity for the whole session, so only
-      // messages that have never been judged reach the classifier here.
-      const exposurePlan = planToolExposure(config, event, forceAllTools, userPrompt0);
-      // With an embeddings model configured, semantic top-k replaces the
-      // classifier's purpose-group questions entirely (they are not asked).
-      const semanticToolRetrieval = Boolean(config.embeddings?.toolRetrieval && config.toolExposure === "auto" && embeddings);
-      const questionsById: Record<string, string> = {};
-      const questionTargets = new Map<string, { kind: "complexity" | "toolgroup" | "history" | "skill"; group?: string; key?: string; skillId?: string }>();
-      let decisionQuestionNumber = 0;
-      const addDecisionQuestion = (
-        target: { kind: "complexity" | "toolgroup" | "history" | "skill"; group?: string; key?: string; skillId?: string },
-        instructions: string,
-      ) => {
-        const id = `decision_${decisionQuestionNumber++}`;
-        questionsById[id] = instructions;
-        questionTargets.set(id, target);
-      };
-
-      if (!decisionCache.complexityResolved) {
-        if (userPrompt0 && !userPrompt0.includes("[object Object]")) {
-          addDecisionQuestion(
-            { kind: "complexity" },
-            "Does this user request require deep logic thinking, complex algorithms or mathematical/concurrency bugs?",
-          );
-        } else {
-          decisionCache.complexityResolved = true;
-        }
-      }
-
-      // Tool exposure is judged per PURPOSE GROUP, not per tool: one question per
-      // group ("is this kind of tool needed at all?") and the verdict keeps or
-      // drops the whole family. Fewer questions, and the classifier is not asked
-      // to score tool names it can barely tell apart. When embeddings are
-      // configured this block is skipped: the semantic selection below replaces it.
-      if (!semanticToolRetrieval) {
-        for (const [group, names] of groupCandidates(exposurePlan?.candidates ?? [])) {
-          if (decisionCache.toolGroupAttempted.has(group.id)) continue;
-          decisionCache.toolGroupAttempted.add(group.id);
-          addDecisionQuestion(
-            { kind: "toolgroup", group: group.id },
-            `Would any "${group.id}" tool be needed to fully answer this user request? They cover ${group.purpose}. Candidates: ${names.slice(0, 8).join(", ")}. Answer YES only if this tool group is likely required.`,
-          );
-        }
-      }
-      // History messages are scored on the first model call of a user request,
-      // right before the compaction decision is made; tool-loop continuations
-      // skip it entirely. Verdicts persist across user requests (one judgement
-      // per message per session), so a long session asks for only the handful of
-      // messages that aged into the scoring window since the last request.
-      const historyToScore =
-        isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES
-          ? messages.slice(0, -COMPACT_KEEP_RECENT.simple)
-          : [];
-      for (const msg of historyToScore) {
-        // Tool plumbing and reasoning blocks are discarded at compaction, not
-        // judged: sending their payload (or its serialized form) as a scoring
-        // excerpt would spend the batch's questions and state on text the
-        // compaction can never keep anyway.
-        if (isStructuralMessage(msg)) continue;
-        const key = historyMessageKey(msg);
-        if (decisionCache.historyScores.has(key)) continue;
-        const msgContent = proseOfMessage(msg) || JSON.stringify(msg.content);
-        const excerpt = msgContent.length > COMPACT_SCORE_MAX_CHARS
-          ? `${msgContent.slice(0, COMPACT_SCORE_MAX_CHARS)}… [message excerpt truncated]`
-          : msgContent;
-        addDecisionQuestion(
-          { kind: "history", key },
-          `Old history message:\n[${String(msg.role).toUpperCase()}]: ${excerpt}\n\nIs this message load-bearing context the model still needs — a requirement, rule, key decision, API shape, or prior finding that later work depends on? Answer YES only if losing it would change the answer.`,
-        );
-      }
-
-      // ---- SKILL SUGGESTION (which available skills fit this task) ----
-      // One question per skill, riding the same batched decision request as
-      // complexity, tool groups and history. The catalog is read on the INITIAL
-      // prompt of a conversation only (a local GET; skills listed for this
-      // location), skills the model already loaded are skipped, and questions
-      // are only added while the harness exposes the `skill` tool the agent
-      // would load them through. Skills the harness auto-invokes are judged
-      // like any other: the verdict names what fits, and an auto-invoked match
-      // costs the agent nothing.
-      const skillSuggestionScores = new Map<string, number>();
-      const skillSuggestionDescriptions = new Map<string, string | undefined>();
-      const skillCheckEligible =
-        isNewUserRequest &&
-        config.skillSuggestions === "auto" &&
-        event.tools?.[SKILL_TOOL] &&
-        typeof (ctx.skill as any)?.list === "function" &&
-        !skillCheckedOnceBySession.has(event.sessionID);
-      let skillQuestionsAsked = 0;
-      let skillCatalogFailed = false;
-      if (skillCheckEligible) {
-        const skillCandidates: SkillCandidate[] = [];
-        try {
-          const directory = ctx.location?.directory;
-          const catalog = await ctx.skill.list(directory ? { location: { directory } } : undefined);
-          const loadedIds = loadedSkillIds(messages);
-          for (const skill of (catalog as any)?.data ?? []) {
-            const id = String(skill?.id ?? "").trim();
-            if (!id || loadedIds.has(id)) continue;
-            const description = typeof skill?.description === "string" ? skill.description : undefined;
-            skillCandidates.push({ id, description });
-            skillSuggestionDescriptions.set(id, description);
-          }
-        } catch (error: any) {
-          skillCatalogFailed = true;
-          console.warn(`[System One Skill]: Skill catalog unavailable, skipping suggestions (${error.message}).`);
-        }
-        for (const skill of skillCandidates) {
-          addDecisionQuestion({ kind: "skill", skillId: skill.id }, skillSuggestQuestion(skill));
-          skillQuestionsAsked++;
-        }
-      }
-
-      // ---- SEMANTIC RETRIEVAL (embeddings, parallel to the classifier batch) ----
-      // Tool selection and project-memory retrieval are independent of the
-      // classifier questions, so both start here and are awaited after the
-      // System One batch returns. A failure leaves every tool exposed and no
-      // memory block (fail-open). The query includes the immediately preceding
-      // turns so a short follow-up ("do it") still retrieves the right context.
+      // Every request-level decision is now an embedding operation: complexity,
+      // tool retrieval, history relevance and skill matching all compare the
+      // same semantic query against their own candidate sets. The work starts
+      // here and is awaited below; each feature fails open on its own when the
+      // embeddings endpoint is unavailable.
       const semanticQuery = recentProseContext(messages) || userPrompt0;
+      const exposurePlan = planToolExposure(config, event, forceAllTools, userPrompt0);
+      const semanticToolRetrieval = Boolean(
+        embeddings && config.embeddings?.toolRetrieval && config.toolExposure === "auto",
+      );
+
+      const complexityPromise =
+        isNewUserRequest &&
+        !decisionCache.complexityResolved &&
+        embeddings &&
+        semanticQuery.trim() &&
+        !userPrompt0.includes("[object Object]")
+          ? classifyComplexitySemantically(embeddings, semanticQuery).catch(() => null)
+          : null;
+
       const semanticSelectionPromise =
         semanticToolRetrieval &&
         embeddings &&
-        config.embeddings &&
         exposurePlan &&
         isNewUserRequest &&
         !decisionCache.toolSemanticResolved &&
@@ -588,7 +477,7 @@ export default Plugin.define({
               event.tools ?? {},
               semanticQuery,
               exposurePlan.candidates,
-              config.embeddings,
+              config.embeddings as EmbeddingsConfig,
             ).catch(() => ({ scores: new Map<string, number>(), keep: new Set<string>(), failed: true }))
           : null;
 
@@ -613,58 +502,118 @@ export default Plugin.define({
           ? retrieveUserMemory(embeddings, config.embeddings, semanticQuery).catch(() => "")
           : null;
 
-      if (Object.keys(questionsById).length > 0) {
-        const state = `User request: ${userPrompt0.trim() || "(no plain-text user request)"}`;
-        let scores: Record<string, number> = {};
+      // History relevance: only prose that has never been scored in this
+      // session is embedded. A failed ranking stays uncached so the next user
+      // request retries it, and compaction treats an unscored message as
+      // relevant (fail-open, bounded by the preservation cap).
+      const historyToScore =
+        isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES
+          ? messages.slice(0, -COMPACT_KEEP_RECENT.simple)
+          : [];
+      const historyToRank: any[] = [];
+      for (const message of historyToScore) {
+        if (isStructuralMessage(message)) continue;
+        const key = historyMessageKey(message);
+        if (decisionCache.historyScores.has(key)) continue;
+        historyToRank.push(message);
+      }
+      const historyRankingPromise =
+        historyToRank.length > 0 && embeddings && semanticQuery.trim()
+          ? rankHistoryMessages(embeddings, semanticQuery, historyToRank).catch(() => null)
+          : null;
+
+      // ---- SKILL SUGGESTION (which available skills fit this task) ----
+      // The catalog is read on the INITIAL prompt of a conversation only (a
+      // local GET; skills listed for this location), skills the model already
+      // loaded are skipped, and scores come from the embeddings model comparing
+      // the task with each skill description.
+      const skillSuggestionScores = new Map<string, number>();
+      const skillSuggestionDescriptions = new Map<string, string | undefined>();
+      const skillCheckEligible =
+        isNewUserRequest &&
+        config.skillSuggestions === "auto" &&
+        event.tools?.[SKILL_TOOL] &&
+        typeof (ctx.skill as any)?.list === "function" &&
+        !skillCheckedOnceBySession.has(event.sessionID);
+      let skillCandidates: SkillCandidate[] = [];
+      let skillCatalogFailed = false;
+      if (skillCheckEligible) {
         try {
-          scores = await askSystemOneManyChunked(config, state, questionsById);
-        } catch (error: any) {
-          console.warn(`[System One]: Batched request decisions failed (${error.message}); using fail-open defaults.`);
-        }
-        for (const [id, target] of questionTargets) {
-          const score = scores[id];
-          if (target.kind === "complexity") {
-            decisionCache.complexityResolved = true;
-            decisionCache.complexityScore = typeof score === "number" ? score : null;
-          } else if (target.kind === "toolgroup" && target.group) {
-            if (typeof score === "number") decisionCache.toolGroupScores[target.group] = score;
-          } else if (target.kind === "history" && target.key) {
-            // Cache only numeric verdicts. A null (classifier unavailable) stays
-            // uncached so the next user request re-asks it; caching nulls would
-            // pin fail-open "preserve" for the rest of the session.
-            if (typeof score === "number") decisionCache.historyScores.set(target.key, score);
-          } else if (target.kind === "skill" && target.skillId) {
-            // Only numeric verdicts count; a batch the classifier did not answer
-            // leaves nothing suggested (fail-open to silence, never to noise).
-            if (typeof score === "number") skillSuggestionScores.set(target.skillId, score);
+          const directory = ctx.location?.directory;
+          const catalog = await ctx.skill.list(directory ? { location: { directory } } : undefined);
+          const loadedIds = loadedSkillIds(messages);
+          for (const skill of (catalog as any)?.data ?? []) {
+            const id = String(skill?.id ?? "").trim();
+            if (!id || loadedIds.has(id)) continue;
+            const description = typeof skill?.description === "string" ? skill.description : undefined;
+            skillCandidates.push({ id, description });
+            skillSuggestionDescriptions.set(id, description);
           }
+        } catch (error: any) {
+          skillCatalogFailed = true;
+          console.warn(`[System One Skill]: Skill catalog unavailable, skipping suggestions (${error.message}).`);
         }
       }
+      const skillScoresPromise =
+        skillCheckEligible && embeddings && skillCandidates.length > 0 && semanticQuery.trim()
+          ? selectSkillsSemantically(embeddings, semanticQuery, skillCandidates).catch(() => null)
+          : null;
 
-      // Resolve the parallel semantic work. Scores/keep are cached on the
-      // request decision cache so tool continuations reuse them without
-      // re-embedding anything.
-      if (semanticSelectionPromise) {
-        const selection = await semanticSelectionPromise;
+      // ---- AWAIT THE PARALLEL SEMANTIC WORK ----
+      const [complexity, selection, memoryBlockValue, userMemoryBlockValue, historyRanks, skillScores] =
+        await Promise.all([
+          complexityPromise ?? Promise.resolve(null),
+          semanticSelectionPromise ?? Promise.resolve(null),
+          memoryPromise ?? Promise.resolve(null),
+          userMemoryPromise ?? Promise.resolve(null),
+          historyRankingPromise ?? Promise.resolve(null),
+          skillScoresPromise ?? Promise.resolve(null),
+        ]);
+
+      if (complexity) {
+        decisionCache.complexityResolved = true;
+        decisionCache.complexityLevel = complexity.level;
+        decisionCache.complexityConfidence = complexity.confidence;
+      } else if (
+        isNewUserRequest &&
+        !decisionCache.complexityResolved &&
+        (!embeddings || !semanticQuery.trim() || userPrompt0.includes("[object Object]"))
+      ) {
+        // No embeddings configured (or no usable prompt): keep the default and
+        // stop retrying. A temporary embeddings failure stays unresolved so the
+        // next user request tries again.
+        decisionCache.complexityResolved = true;
+        decisionCache.complexityLevel = null;
+      }
+
+      if (selection) {
         decisionCache.toolSemanticResolved = true;
         decisionCache.toolSemanticScores = selection.scores;
         decisionCache.toolSemanticKeep = selection.keep;
         decisionCache.toolSemanticFailed = selection.failed;
       }
-      const memoryBlock = memoryPromise ? await memoryPromise : decisionCache.memoryBlock;
-      if (memoryPromise) {
+
+      if (memoryPromise && memoryBlockValue !== null) {
         decisionCache.memoryResolved = true;
-        decisionCache.memoryBlock = memoryBlock;
+        decisionCache.memoryBlock = memoryBlockValue;
       }
-      const userMemoryBlock = userMemoryPromise ? await userMemoryPromise : decisionCache.userMemoryBlock;
-      if (userMemoryPromise) {
+      if (userMemoryPromise && userMemoryBlockValue !== null) {
         decisionCache.userMemoryResolved = true;
-        decisionCache.userMemoryBlock = userMemoryBlock;
+        decisionCache.userMemoryBlock = userMemoryBlockValue;
+      }
+      const memoryBlock = decisionCache.memoryBlock;
+      const userMemoryBlock = decisionCache.userMemoryBlock;
+
+      if (historyRanks) {
+        for (const [key, score] of historyRanks) decisionCache.historyScores.set(key, score);
       }
 
-      // Turn the verdicts into the request's suggestion: only skills that clear
+      // Turn the scores into the request's suggestion: only skills that clear
       // the threshold, best first, capped. Recorded for the initial prompt of
       // the conversation; later prompts in the same session inherit nothing.
+      if (skillScores) {
+        for (const [id, score] of skillScores) skillSuggestionScores.set(id, score);
+      }
       const suggestedSkills: SkillSuggestion[] = [...skillSuggestionScores.entries()]
         .filter(([, score]) => score >= SKILL_SUGGEST_THRESHOLD)
         .sort((a, b) => b[1] - a[1])
@@ -673,35 +622,22 @@ export default Plugin.define({
       if (suggestedSkills.length > 0) {
         console.log(`[System One Skill]: Suggesting ${suggestedSkills.length} skill(s): ${suggestedSkills.map((s) => s.id).join(", ")}.`);
       }
-      // The once-per-session gate closes only when the check actually ran to an
-      // answer: a batch that consulted at least one skill and got verdicts back,
-      // or a run with no skill questions to ask. A catalog failure or a silent
-      // backend leaves the check pending — the next user prompt retries it, and
-      // the gate closes on the first turn the classifier answers.
-      if (skillCheckEligible && (skillQuestionsAsked === 0 || skillSuggestionScores.size > 0) && !skillCatalogFailed) {
+      // The once-per-session gate closes when the check ran to an answer: every
+      // candidate was scored, or there was nothing to score. A catalog failure
+      // or an embeddings outage leaves it pending so the next prompt retries.
+      if (skillCheckEligible && !skillCatalogFailed && (skillCandidates.length === 0 || skillScores !== null)) {
+        skillCheckedOnceBySession.set(event.sessionID, promptKey);
+      } else if (skillCheckEligible && !embeddings) {
+        // Without embeddings this feature can never produce a suggestion.
         skillCheckedOnceBySession.set(event.sessionID, promptKey);
       }
       if (isNewUserRequest && promptKey) {
         skillSuggestionsBySession.set(event.sessionID, { promptKey, items: suggestedSkills });
       }
 
-      const toolCandidates = exposurePlan?.candidates ?? [];
-      const hasPerGroupAnswer = toolCandidates.some((name) => typeof decisionCache.toolGroupScores[toolGroupOf(name).id] === "number");
-      if (hasPerGroupAnswer) {
-        decisionCache.toolTierResolved = true;
-      }
-      if (!semanticToolRetrieval && toolCandidates.length > 0 && !hasPerGroupAnswer && !decisionCache.toolTierResolved) {
-        decisionCache.toolTierScore = await askSystemOne(
-          config,
-          `User request: ${userPrompt0.trim()}`,
-          "Does solving this request require running shell commands, editing or writing files, or anything beyond reading and searching? YES means it needs more than read-only tools.",
-        );
-        decisionCache.toolTierResolved = true;
-      }
       if (promptKey) requestDecisionsBySession.set(event.sessionID, decisionCache);
 
-      const complexityScore = decisionCache.complexityScore;
-      const level: EffortLevel = complexityScore === null ? "medium" : classifyComplexity(complexityScore);
+      const level: EffortLevel = decisionCache.complexityLevel ?? "medium";
 
       // ---- SUB-ROUTINE A: DECISION-DRIVEN HISTORY COMPACTION ----
       // Keeps the most recent messages verbatim (keep window sized by the level),
@@ -736,7 +672,7 @@ export default Plugin.define({
 
         // Keep the highest-relevance older prose messages verbatim, bounded so
         // a long session cannot preserve its whole tail. A null score
-        // (classifier unavailable) counts as relevant so we fail open, but the
+        // (embeddings unavailable) counts as relevant so we fail open, but the
         // bound still holds.
         const ranked = scored
           .map((s, i) => ({ ...s, i, s: s.score ?? 1 }))
@@ -744,7 +680,7 @@ export default Plugin.define({
         const preservedIdx = new Set<number>();
         for (const r of ranked) {
           if (preservedIdx.size >= COMPACT_MAX_PRESERVED) break;
-          if (r.s > COMPACT_RELEVANCE_KEEP) preservedIdx.add(r.i);
+          if (r.s > HISTORY_RELEVANCE_MIN_SCORE) preservedIdx.add(r.i);
         }
         // Preserved copies carry no tool parts and no reasoning, so no
         // tool-call id can survive past the keep window and no pair can be
@@ -760,10 +696,10 @@ export default Plugin.define({
         // ---- Incremental long-term fold ----
         // Prose messages that did not survive verbatim fold into the
         // per-session long-term block exactly once: only the ones that aged out
-        // since the last fold pass are summarized, so the classifier never
+        // since the last fold pass are summarized, so the embeddings model never
         // re-reads the same old history on every user request and older facts
         // are not redrawn away by each fresh digest run. Messages that turn out
-        // to be preserved again later (their cached verdict ranks into the
+        // to be preserved again later (their cached score ranks into the
         // preserved cap) simply travel verbatim alongside the block — harmless
         // overlap that the block caps drain away.
         let fold = historyFoldBySession.get(event.sessionID);
@@ -798,20 +734,22 @@ export default Plugin.define({
         let foldAnswered = false;
         let newLines: string[] = [];
         if (fold.pending.length > 0 && (fold.pending.length >= COMPACT_FOLD_BATCH_MIN || pendingText.length >= COMPACT_FOLD_BATCH_CHARS)) {
-          try {
-            const digest = await buildHistoryDigest(config, pendingText);
-            newLines = digest.lines;
-            foldAnswered = digest.cacheable;
-          } catch {
-            foldAnswered = false; // retry the same buffer on the next user request
+          if (embeddings) {
+            try {
+              const digest = await buildHistoryDigest(embeddings, pendingText);
+              newLines = digest.lines;
+              foldAnswered = digest.cacheable;
+            } catch {
+              foldAnswered = false; // retry the same buffer on the next user request
+            }
           }
         }
         if (foldAnswered) {
           // Marked folded even when the pass found nothing to extract: those
           // messages match no bucket keyword, and they would match none on any
-          // retry — re-asking would burn a classifier round-trip for the same
-          // silence. Only a pass the classifier could not answer keeps the
-          // buffer for the next request.
+          // retry — re-asking would burn an embeddings round-trip for the same
+          // silence. Only a pass the embeddings endpoint could not answer keeps
+          // the buffer for the next request.
           for (const p of fold.pending) fold.folded.add(p.key);
           fold.pending = [];
         }
@@ -855,7 +793,7 @@ export default Plugin.define({
       // ---- SUB-ROUTINE B: PRE-EVALUATION AND COMPLEXITY INJECTION ----
       // Uses the cached request-level classification to set maxTokens and suggest
       // the confidence tool on medium/high tasks. Tool continuations reuse it.
-      if (complexityScore !== null) {
+      if (decisionCache.complexityLevel !== null) {
         levelBySession.set(event.sessionID, level);
         if (!userEffortOverride) {
           // Clamp the level cap to opencode's pre-filled model-aware default
@@ -867,10 +805,11 @@ export default Plugin.define({
             typeof cap === "number" && cap > 0 ? Math.min(wanted, cap) : wanted;
         }
 
+        const margin = (decisionCache.complexityConfidence ?? 0).toFixed(3);
         if (level === "simple") {
-          console.log(`[System One]: Simple task (${(complexityScore * 100).toFixed(0)}%). Optimizing for speed.`);
+          console.log(`[System One]: Simple task (embedding margin ${margin}). Optimizing for speed.`);
         } else {
-          console.log(`[System One]: ${level} complexity (${(complexityScore * 100).toFixed(0)}%). Optimizing for deep thinking.`);
+          console.log(`[System One]: ${level} complexity (embedding margin ${margin}). Optimizing for deep thinking.`);
           event.system.push({
             type: "text",
             text: `This is a ${level} complexity task. Before committing to a solution, consider calling the ${CONFIDENCE_TOOL} tool with your current plan and follow its verdict.`,
@@ -953,29 +892,22 @@ export default Plugin.define({
       }
 
       // ---- SUB-ROUTINE C: TOOL EXPOSURE (only the tools this task needs) ----
-      // Drops tool groups whose purpose cannot help this request, so the model's
-      // input carries fewer tool definitions. Fails open (keeps every tool) on any
-      // classifier error and never drops the always-keep core or a tool the model
-      // has already used this session. Runs last so it always has the final word
-      // on event.tools for this request.
-      if (semanticToolRetrieval && !forceAllTools) {
-        if (exposurePlan && decisionCache.toolSemanticResolved) {
-          applySemanticToolExposure(event.tools ?? {}, exposurePlan, {
-            keep: decisionCache.toolSemanticKeep,
-            scores: decisionCache.toolSemanticScores ?? new Map(),
-            failed: decisionCache.toolSemanticFailed,
-          });
+      // Drops long-tail tools the prompt is not semantically close to, so the
+      // model's input carries fewer tool definitions. The always-keep core and
+      // any tool already used this session are untouched; a failed selection
+      // keeps every tool. `systemone_reveal_tools` restores the captured
+      // snapshot after an automatic trim, and automatic filtering resumes on the
+      // next user request.
+      if (forceAllTools) {
+        if (availableTools?.promptKey === promptKey) {
+          restoreToolExposure(event.tools ?? {}, availableTools.tools);
         }
-      } else {
-        applyToolExposure(
-          config,
-          event,
-          forceAllTools,
-          availableTools?.promptKey === promptKey ? availableTools.tools : undefined,
-          exposurePlan,
-          decisionCache.toolGroupScores,
-          decisionCache.toolTierScore,
-        );
+      } else if (semanticToolRetrieval && exposurePlan && decisionCache.toolSemanticResolved) {
+        applySemanticToolExposure(event.tools ?? {}, exposurePlan, {
+          keep: decisionCache.toolSemanticKeep,
+          scores: decisionCache.toolSemanticScores ?? new Map(),
+          failed: decisionCache.toolSemanticFailed,
+        });
       }
     });
 
@@ -1421,17 +1353,16 @@ export default Plugin.define({
 
 
     // ==========================================
-    // reflex_run: DECISION-MODEL TOOL DISPATCH (OPTIONAL FALLBACK)
+    // reflex_run: EMBEDDING TOOL DISPATCH (OPTIONAL FALLBACK)
     // A fallback the model reaches for ONLY when it cannot decide which underlying
     // tool to call for a task. It is not the default path — the model calls the real
     // tools directly whenever it knows which one fits. When it is unsure, its
-    // execute() asks the System One decision model ("choice") which sub-tool handles
-    // the task, dispatches that tool via its registered execute(), and FEEDS THE
-    // SUB-TOOL'S REAL OUTPUT BACK into this tool's result so the model sees what
-    // actually happened. The decision model is the configured model (same as every
-    // other classifier call); arguments come from the model's own reflex_run call.
-    // The shell guardrail runs before dispatch, so it is enforced however reflex_run
-    // is invoked.
+    // execute() narrows the pool by schema fit, picks the closest tool by meaning
+    // when embeddings are available, dispatches that tool via its registered
+    // execute(), and FEEDS THE SUB-TOOL'S REAL OUTPUT BACK into this tool's result
+    // so the model sees what actually happened. Arguments come from the model's own
+    // reflex_run call. The shell guardrail runs before dispatch, so it is enforced
+    // however reflex_run is invoked.
     // ==========================================
     const REFLEX_RUN_TOOL = "reflex_run";
     await ctx.tool.transform((editor) => {
@@ -1486,11 +1417,10 @@ export default Plugin.define({
 
           // Deterministic selection by schema fit: only tools whose required args the
           // model's task/target can actually satisfy are ever dispatched. If exactly
-          // one fits, it is used with no classifier. If several fit, that is the one
-          // genuine ambiguity and the decision model breaks the tie among THEM (it is
-          // given the task + each tool's real schema as context, and every option is
-          // already arg-satisfiable — not a blind pick). No fit -> report, never
-          // dispatch an unfit tool.
+          // one fits, it is used as-is. If several fit, that is the one genuine
+          // ambiguity, and the embeddings model picks the closest tool by meaning;
+          // every option is already arg-satisfiable, not a blind guess. No fit ->
+          // report, never dispatch an unfit tool.
           const fitting = fitTools(pool, task, target);
           if (fitting.length === 0) {
             return { content: `[reflex_run] No registered tool's required arguments can be satisfied by the given task/target. Call a tool directly with explicit arguments.` };
@@ -1501,8 +1431,6 @@ export default Plugin.define({
           if (fitting.length === 1) {
             chosen = fitting[0];
           } else {
-            // With embeddings, the closest tool by meaning wins when it leads by a
-            // clear margin; only a near-tie reaches the decision model.
             let semanticPick: string | undefined;
             if (embeddings) {
               const query = `${task}${target ? `\n${target}` : ""}`;
@@ -1512,31 +1440,12 @@ export default Plugin.define({
                 const scored = fitting
                   .map((t, index) => ({ name: t.name, score: vectors[index + 1] ? cosineSimilarity(queryVector, vectors[index + 1] as number[]) : -1 }))
                   .sort((a, b) => b.score - a.score);
-                if (scored.length > 0 && (scored.length === 1 || scored[0].score - scored[1].score >= 0.05)) {
-                  semanticPick = scored[0].name;
-                }
+                if (scored.length > 0) semanticPick = scored[0].name;
               }
             }
 
-            if (semanticPick) {
-              chosen = fitting.find((t) => t.name === semanticPick) as typeof fitting[number];
-              confidenceLabel = "semantic";
-            } else {
-              const state = `User task: ${task}${target ? `\nTarget: ${target}` : ""}`;
-              const criteria: Record<string, string> = {};
-              for (const t of fitting) {
-                const schemaText = describeToolSchema(t.input);
-                criteria[t.name] = schemaText ? `${t.description} | ${schemaText}` : t.description;
-              }
-              const picked = await askSystemOneChoice(
-                config,
-                state,
-                "These tools can all take the given arguments. Which one best matches the task? Consider each tool's description and input schema.",
-                criteria,
-              );
-              chosen = fitting.find((t) => t.name === picked?.choice) ?? fitting[0];
-              confidenceLabel = "tie-broken";
-            }
+            chosen = (semanticPick ? fitting.find((t) => t.name === semanticPick) : undefined) ?? fitting[0];
+            confidenceLabel = semanticPick ? "semantic" : "schema-fit";
           }
 
           const chosenName = chosen.name;
@@ -1634,11 +1543,11 @@ export default Plugin.define({
     // Watches every completed tool call and feeds the session's sliding window
     // of fingerprints. The deterministic check — same call, same result, several
     // times in the recent tail — runs on every completed call and needs no
-    // classifier. Structurally repeated calls whose output varies are judged by
-    // the classifier at most once per LOOP_FLUSH_THRESHOLD new calls; a
-    // confident loop arms the warning the context hook injects on the next model
-    // call. Runs on all tools (a loop can be a repeated read/search/shell call,
-    // not just an edit).
+    // embeddings endpoint. Structurally repeated calls whose output varies are
+    // compared by output embedding at most once per LOOP_FLUSH_THRESHOLD new
+    // calls; near-identical outputs arm the warning the context hook injects on
+    // the next model call. Runs on all tools (a loop can be a repeated
+    // read/search/shell call, not just an edit).
     // ==========================================
     await ctx.tool.hook("execute.after", async (event: any) => {
       if (event.status !== "completed") return;
@@ -1666,7 +1575,7 @@ export default Plugin.define({
       loopPendingBySession.set(sessionID, flush ? 0 : pending);
 
       // The exact-loop check is pure computation over the window, so it runs on
-      // every completed call; only the classifier judgement waits for a flush.
+      // every completed call; only the embedding comparison waits for a flush.
       try {
         const window = calls.slice(-LOOP_WINDOW);
         const exact = findExactLoop(window);
@@ -1682,20 +1591,15 @@ export default Plugin.define({
         let warning: string | null = null;
         if (candidate.exact) {
           // Deterministic: identical arguments and identical output need no
-          // classifier verdict (and cannot fail when the classifier is down).
+          // embeddings comparison (and cannot fail when the endpoint is down).
           warning = buildLoopWarning(candidate, window, null);
-        } else {
-          // The verdict cache must persist across flushes (and grow with the
-          // evidence), so it lives in loopVerdictsBySession rather than in a
-          // throwaway map.
-          const verdicts = loopVerdictsBySession.get(sessionID) ?? new Map();
-          loopVerdictsBySession.set(sessionID, verdicts);
-          warning = await checkLoopAndBuildWarning(
-            window,
-            candidate,
-            (state, question) => askSystemOneQueued(state, question),
-            verdicts,
-          );
+        } else if (embeddings) {
+          // Repeated call with varying output: warn only when the outputs are
+          // near-identical by meaning, so legitimate iteration still passes.
+          const similarity = await loopOutputSimilarity(embeddings, candidate, window);
+          if (similarity !== null && similarity >= LOOP_RESULT_SIMILARITY) {
+            warning = buildLoopWarning(candidate, window, similarity);
+          }
         }
         if (warning) {
           // Arm the warning the context hook injects on the next model call, and
@@ -1732,26 +1636,6 @@ export default Plugin.define({
             `[Syntax check]: ${filePath} has ${errors.length} syntax error(s). Fix them before continuing:\n` +
               errors.map((e) => `- ${e}`).join("\n")
           );
-        } else {
-          const sessionID: string | undefined = event.sessionID ?? event.context?.sessionID;
-          const level = sessionID ? levelBySession.get(sessionID) : undefined;
-
-          if (level === "medium" || level === "high") {
-            const { readFile } = await import("node:fs/promises");
-            const content = await readFile(filePath, "utf8");
-            const edited = event.input?.newString ?? event.input?.content ?? event.args?.newString ?? event.args?.content;
-            const excerpt = excerptAroundEdit(content, edited);
-            const bugScore = await askSystemOneQueued(
-              `Excerpt of edited file ${filePath}. It contains only the edited code plus ${SEMANTIC_CHECK_CONTEXT_LINES} lines on each side, so code outside it is not shown:\n${excerpt}`,
-              "Does this code contain a bug that would prevent it from running or produce a wrong result? Judge only the visible excerpt; do not assume bugs in code that is not shown."
-            );
-            const correctness = bugScore === null ? null : 1 - bugScore;
-            if (correctness !== null && correctness < SEMANTIC_CHECK_CONFIDENCE) {
-              notes.push(
-                `[System One check]: The edit to ${filePath} is only ${(correctness * 100).toFixed(0)}% confident to be correct (threshold ${SEMANTIC_CHECK_CONFIDENCE * 100}%). Review it before continuing.`
-              );
-            }
-          }
         }
 
         const key = `${event.sessionID ?? ""}:${filePath}`;

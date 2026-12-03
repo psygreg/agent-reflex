@@ -1,25 +1,23 @@
 // Embedding-model features.
 //
-// The OpenAI-compatible embeddings client plus the semantic answer cache,
-// long-term memory, semantic search and semantic tool retrieval built on it.
+// The OpenAI-compatible embeddings client plus every feature built on it:
+// complexity classification, semantic tool retrieval, history relevance and
+// digest extraction, skill matching, loop-output similarity, memory and
+// supersession, semantic search and the semantic answer cache.
 
 import { EMBEDDINGS_TIMEOUT_MS, SEMANTIC_CACHE_TTL_MS } from "./provider";
-import type { EmbeddingsConfig, SystemOneConfig } from "./provider";
+import type { EffortLevel, EmbeddingsConfig, SystemOneConfig } from "./provider";
 import {
-  DIGEST_BUCKETS,
+  COMPACT_SCORE_MAX_CHARS,
   MEMORY_FORGET_TOOL,
   USER_MEMORY_FORGET_TOOL,
-  USER_PREFERENCE_BUCKETS,
-  askSystemOneManyChunked,
-  buildHistoryDigest,
-  buildUserPreferenceDigest,
   contentToText,
   historyMessageKey,
   isFoldBlock,
   isStructuralMessage,
   proseOfMessage,
 } from "./decision";
-import type { ToolExposurePlan } from "./decision";
+import type { LoopCall, LoopCandidate, SkillCandidate, ToolExposurePlan } from "./decision";
 
 export const EMBEDDINGS_MAX_BATCH = 16;
 export const EMBEDDINGS_MAX_INPUT_CHARS = 8_000;
@@ -57,13 +55,12 @@ export const USER_MEMORY_CAPTURE_MAX_PENDING = 40;
 //  - the reflex_forget tool removes a fact the model names explicitly (exact,
 //    substring, or semantic candidates when the wording differs);
 //  - an explicitly remembered fact can supersede related stored facts. The
-//    candidate pairs are narrowed with embeddings first, then one classifier
-//    question per pair decides whether the older fact would now mislead future
-//    work. Only pairs above the confirmation threshold are deleted.
+//    candidate pairs are narrowed with embeddings first; a related pair is
+//    deleted only when the new fact carries update language or opposes the old
+//    fact's negation, so relatedness alone never deletes anything.
 // Background capture and compaction never delete contradictions on their own:
 // their facts come from older turns, so a newer stored fact is the safer one.
 export const MEMORY_PRUNE_MIN_SIMILARITY = 0.55;
-export const MEMORY_PRUNE_CONFIRM_SCORE = 0.85;
 export const MEMORY_PRUNE_MAX_SCAN = 400;
 export const MEMORY_PRUNE_MAX_NEW_FACTS = 8;
 export const MEMORY_PRUNE_MAX_PER_FACT = 3;
@@ -71,6 +68,134 @@ export const MEMORY_PRUNE_MAX_PAIRS = 12;
 export const MEMORY_FORGET_MIN_SIMILARITY = 0.55;
 export const MEMORY_FORGET_MAX_SCAN = 500;
 export const MEMORY_FORGET_MAX_CANDIDATES = 5;
+// Supersession without a classifier: embeddings narrow the older facts to the
+// related ones, then deterministic contradiction signals decide whether a fact
+// is obsolete. Deletion is a strong action, so a related fact alone is never
+// enough; the new fact must also carry update language or oppose the old one.
+export const MEMORY_SUPERSEDE_MIN_SIMILARITY = 0.6;
+export const MEMORY_SUPERSEDE_CHANGE_RE =
+  /\b(?:now|no longer|instead of|rather than|switch(?:ed|es|ing)? to|change(?:d|s)? to|move(?:d|s)? to|replace(?:d|s)?|deprecated|disabled|enabled|removed|added|updated?|renamed?|migrated? to|defaults? to)\b/i;
+export const MEMORY_SUPERSEDE_NEGATION_RE =
+  /\b(?:not|never|without|disabled|no longer|cannot|can't|don't|doesn't|isn't|won't)\b/i;
+
+// ---- EMBEDDING CLASSIFICATION ----
+// Complexity is a nearest-exemplar decision: the prompt is embedded once and
+// compared with a small curated set of simple/medium/high coding requests. The
+// winning tier must beat the runner-up by a clear margin, otherwise the request
+// stays medium (the historical default), so a borderline prompt never gets the
+// simple treatment by accident.
+export const COMPLEXITY_LEVELS: EffortLevel[] = ["simple", "medium", "high"];
+export const COMPLEXITY_EXEMPLARS: Record<EffortLevel, string[]> = {
+  simple: [
+    "rename this variable",
+    "fix the typo in the README",
+    "what does this function return?",
+    "add a missing semicolon",
+    "show me the contents of package.json",
+    "format this file",
+    "change this label text",
+  ],
+  medium: [
+    "add a retry loop to the HTTP client",
+    "fix the failing unit test in the parser module",
+    "implement a new CLI flag for verbose logging",
+    "refactor this component to use the new hook",
+    "update the API endpoint to validate the request body",
+    "add input validation to the settings form",
+    "write tests for the new helper",
+  ],
+  high: [
+    "design a lock-free concurrent queue and prove it has no data races",
+    "architect a multi-tenant authorization system with row-level security",
+    "diagnose a memory leak under heavy concurrent load",
+    "implement a distributed consensus protocol with leader election",
+    "optimize the database query planner across a complex schema",
+    "redesign the plugin into a new module architecture across many files",
+    "why is this test flaky under parallel execution?",
+  ],
+};
+export const COMPLEXITY_SIMPLE_MARGIN = 0.06;
+export const COMPLEXITY_HIGH_MARGIN = 0.05;
+export const COMPLEXITY_MIN_SIMILARITY = 0.45;
+
+// History relevance: how close an old message must be to the current request
+// to be preserved verbatim. Tuned on Qwen3 embeddings: on-topic decisions land
+// around 0.7, related context around 0.45, unrelated chatter below 0.3.
+export const HISTORY_RELEVANCE_MIN_SCORE = 0.35;
+
+// Structured digest buckets: the recurring kinds of fact a coding session
+// establishes and later work depends on. The bucket's keywords select candidate
+// sentences from the tail; the candidate closest to the bucket description (by
+// embedding) becomes the digest line. This keeps the SPECIFIC fact rather than
+// merely noting the topic came up, without asking a decision model.
+export interface DigestBucket {
+  description: string;
+  keywords: string[];
+}
+export const DIGEST_BUCKETS: Record<string, DigestBucket> = {
+  goal: { description: "The overall task goal, objective, or problem being solved", keywords: ["goal", "objective", "task is", "we need to", "trying to", "aim", "problem is"] },
+  architecture: { description: "Architectural structure, module boundaries, or a chosen design/approach", keywords: ["architect", "design", "structure", "module", "component", "pattern", "layer", "service", "pipeline"] },
+  requirements: { description: "Functional or non-functional requirements, scope, or acceptance criteria", keywords: ["requirement", "must", "should", "needs to", "scope", "acceptance", "criteria", "expected"] },
+  constraints: { description: "Named constraints, rules, standards, or 'must/must not' decisions to honor", keywords: ["constraint", "rule", "standard", "must not", "do not", "never", "always", "prefer", "policy", "convention", "limit", "instead of"] },
+  interfaces: { description: "Defined or changed APIs, data shapes, schemas, contracts, or key signatures", keywords: ["api", "interface", "schema", "contract", "signature", "function", "type", "endpoint", "param", "returns"] },
+  decisions: { description: "A decision that was made and its rationale", keywords: ["decided", "decision", "chose", "we will use", "going with", "instead of", "because", "rationale", "tradeoff"] },
+  files: { description: "Specific files or modules that were created, changed, or are central to the work", keywords: ["file", "folder", "directory", "path", "module", "created", "edited", "added", "renamed", ".ts", ".js", ".py", ".json", ".md"] },
+  verification: { description: "Commands to build/test/lint/run, or how correctness was verified", keywords: ["test", "run", "build", "lint", "command", "npm", "bun", "pytest", "verify", "check", "passing", "failing", "suite"] },
+  state: { description: "Prior findings, bug causes, error messages, or facts established about the code", keywords: ["bug", "error", "issue", "cause", "found", "because", "fails", "broken", "root cause", "exception", "traceback"] },
+  environment: { description: "Environment or configuration details — versions, paths, ports, env vars, dependencies", keywords: ["version", "config", "environment", "port", "env", "dependency", "install", "path", "node", "python", "docker"] },
+  pending: { description: "Open questions, TODOs, or next steps agreed but not yet completed", keywords: ["todo", "next", "later", "pending", "open question", "remaining", "still need", "follow up", "unresolved"] },
+};
+
+// User-preference buckets for the cross-project USER_REFLEX.md memory. The
+// project digest deliberately stays about the repository; this one looks for
+// the user's standing preferences, which survive the project and the task:
+// how they want to be answered, how they want work carried out, the tools and
+// conventions they favor, their environment, stable personal context, and the
+// boundaries they do not want crossed. Candidate sentences become options and
+// the embedding picks the closest one per category, so only the specific
+// preference is kept.
+export const USER_PREFERENCE_BUCKETS: Record<string, DigestBucket> = {
+  communication: {
+    description: "How the user wants answers communicated (language, tone, length, formatting, level of explanation)",
+    keywords: ["respond", "reply", "answer", "explain", "explanation", "concise", "brief", "detailed", "verbose", "tone", "language", "format", "markdown", "bullet", "short", "direct", "honest", "summarize", "summary"],
+  },
+  workflow: {
+    description: "How the user wants work carried out (planning, testing, reviewing, committing, asking before acting)",
+    keywords: ["workflow", "process", "plan", "review", "commit", "push", "confirm", "ask first", "before acting", "iterate", "verify", "approval", "autonomously", "step by step", "test suite", "run the tests", "tests first"],
+  },
+  tools: {
+    description: "Tools, libraries, commands or applications the user favors or wants avoided",
+    keywords: ["tool", "library", "framework", "package", "npm", "bun", "pnpm", "yarn", "pip", "uv", "cargo", "docker", "podman", "editor", "vim", "neovim", "vscode", "cli", "command", "instead of", "avoid"],
+  },
+  codeStyle: {
+    description: "Code style or engineering conventions the user wants followed (naming, structure, comments, typing, patterns)",
+    keywords: ["style", "naming", "convention", "comment", "typescript", "javascript", "python", "rust", "golang", "explicit", "import", "lint", "semantic", "architecture", "function", "class", "variable", "documentation", "docstring"],
+  },
+  environment: {
+    description: "The user's platform, environment or setup preferences (OS, shell, editor, device, paths, versions)",
+    keywords: ["environment", "system", "linux", "windows", "macos", "shell", "bash", "zsh", "fish", "terminal", "container", "version", "device", "distro", "arch", "nix", "fedora", "ubuntu", "debian", "desktop"],
+  },
+  personal: {
+    description: "Stable personal context or preferences unrelated to coding (language, name, accessibility, interests, constraints)",
+    keywords: ["i am", "i'm", "my name", "call me", "like", "love", "dislike", "hate", "timezone", "accessibility", "remember", "personal", "family", "schedule", "pronoun"],
+  },
+  boundaries: {
+    description: "Things the user does not want done or wants handled with care (avoid, privacy, cost, destructive actions)",
+    keywords: ["do not", "don't", "never", "avoid", "without", "must not", "forbidden", "careful", "privacy", "private", "secret", "credential", "cost", "expensive", "delete", "destructive", "stop"],
+  },
+};
+
+// Credential-shaped text never becomes a preference candidate. The memory file
+// is cross-project and long-lived, so a secret pasted into one conversation
+// must not be carried into every future one; the user can still write such a
+// fact by hand if it is genuinely a preference.
+export const MEMORY_SECRET_CANDIDATE_RE =
+  /(?:api[_-]?key|secret|password|passwd|access[_-]?token|client[_-]?secret|credential)\s*[:=]\s*\S{8,}|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|\b(?:sk|pk|ghp|gho|ghu|ghs|github_pat|xox[baprs]|AKIA)[-_]?[A-Za-z0-9_-]{12,}/i;
+
+// Loop detection: repeated calls whose outputs are near-identical are not
+// producing new information. Cosine output similarity replaces the old
+// classifier judgement; exact repeats are still caught deterministically.
+export const LOOP_RESULT_SIMILARITY = 0.9;
 
 // Semantic code/docs search bounds. The index is built on first use and then
 // refreshed incrementally (files whose mtime/size did not change keep their
@@ -281,6 +406,241 @@ export function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient
       return results[0] ?? null;
     },
   };
+}
+
+// ============ EMBEDDING CLASSIFICATION AND RETRIEVAL ============
+// Every capability that used to ask the decision model a yes/no question now
+// asks the embeddings model "what is this closest to?" instead. The decision
+// model is reserved for the safety-critical checks that need a calibrated
+// probability (command danger and the confidence tool).
+
+export interface SemanticComplexity {
+  level: EffortLevel;
+  // Margin between the winning tier and the runner-up; kept for logs.
+  confidence: number;
+}
+
+// Classifies a request into simple/medium/high by nearest exemplars. A tier
+// must win by a clear margin to change the default: simple is only chosen when
+// it wins confidently, high only with a solid lead, and medium otherwise.
+export async function classifyComplexitySemantically(
+  client: EmbeddingClient,
+  prompt: string,
+): Promise<SemanticComplexity | null> {
+  const query = prompt.trim();
+  if (!query) return { level: "medium", confidence: 0 };
+
+  const entries: Array<{ level: EffortLevel; text: string }> = [];
+  for (const level of COMPLEXITY_LEVELS) {
+    for (const text of COMPLEXITY_EXEMPLARS[level]) entries.push({ level, text });
+  }
+
+  const vectors = await client.embed([query, ...entries.map((entry) => entry.text)]);
+  const queryVector = vectors[0];
+  if (!queryVector) return null;
+  if (vectors.slice(1).some((vector) => !vector)) return null;
+
+  const perLevel = new Map<EffortLevel, number[]>();
+  entries.forEach((entry, index) => {
+    const vector = vectors[index + 1];
+    if (!vector) return;
+    const list = perLevel.get(entry.level) ?? [];
+    list.push(cosineSimilarity(queryVector, vector));
+    perLevel.set(entry.level, list);
+  });
+
+  const ranked = COMPLEXITY_LEVELS.map((level) => {
+    const scores = (perLevel.get(level) ?? []).sort((a, b) => b - a);
+    const top = scores.slice(0, 2);
+    const score = top.length > 0 ? top.reduce((sum, value) => sum + value, 0) / top.length : 0;
+    return { level, score };
+  }).sort((a, b) => b.score - a.score);
+
+  const best = ranked[0];
+  const second = ranked[1];
+  if (!best || !second) return { level: "medium", confidence: 0 };
+  const margin = best.score - second.score;
+
+  let level: EffortLevel = "medium";
+  if (best.level === "simple" && margin >= COMPLEXITY_SIMPLE_MARGIN && best.score >= COMPLEXITY_MIN_SIMILARITY) {
+    level = "simple";
+  } else if (best.level === "high" && margin >= COMPLEXITY_HIGH_MARGIN && best.score >= COMPLEXITY_MIN_SIMILARITY) {
+    level = "high";
+  }
+  return { level, confidence: margin };
+}
+
+// Ranks older prose messages by their cosine similarity to the current request.
+// Returns null when the embeddings endpoint could not score the whole set, so
+// the caller can fail open (preserve up to the cap) instead of treating missing
+// vectors as irrelevant messages.
+export async function rankHistoryMessages(
+  client: EmbeddingClient,
+  query: string,
+  messages: any[],
+  maxChars = COMPACT_SCORE_MAX_CHARS,
+): Promise<Map<string, number> | null> {
+  const scores = new Map<string, number>();
+  if (messages.length === 0) return scores;
+  const trimmedQuery = query.trim();
+  if (!trimmedQuery) return scores;
+
+  const documents = messages.map((message) => {
+    const text = proseOfMessage(message) || contentToText(message?.content);
+    return `${String(message?.role ?? "unknown").toUpperCase()}: ${text.slice(0, maxChars)}`;
+  });
+  const vectors = await client.embed([trimmedQuery, ...documents]);
+  const queryVector = vectors[0];
+  if (!queryVector) return null;
+  if (vectors.slice(1).some((vector) => !vector)) return null;
+
+  messages.forEach((message, index) => {
+    const vector = vectors[index + 1];
+    if (vector) scores.set(historyMessageKey(message), cosineSimilarity(queryVector, vector));
+  });
+  return scores;
+}
+
+// Scores a skill catalog against the opening task. The skill's own description
+// is the document; the task's recent prose is the query.
+export async function selectSkillsSemantically(
+  client: EmbeddingClient,
+  prompt: string,
+  skills: SkillCandidate[],
+): Promise<Map<string, number> | null> {
+  const scores = new Map<string, number>();
+  if (skills.length === 0) return scores;
+  const query = prompt.trim();
+  if (!query) return scores;
+
+  const documents = skills.map((skill) => {
+    const description = String(skill.description ?? "").replace(/\s+/g, " ").trim();
+    return `${skill.id}: ${description || "(no description)"}`.slice(0, 1_600);
+  });
+  const vectors = await client.embed([query, ...documents]);
+  const queryVector = vectors[0];
+  if (!queryVector) return null;
+  if (vectors.slice(1).some((vector) => !vector)) return null;
+
+  skills.forEach((skill, index) => {
+    const vector = vectors[index + 1];
+    if (vector) scores.set(skill.id, cosineSimilarity(queryVector, vector));
+  });
+  return scores;
+}
+
+// Builds the structured digest for one fold pass. Keyword matching narrows the
+// candidate sentences per bucket, then the sentence closest to that bucket's
+// description becomes the digest line. A sentence can be selected only once.
+async function selectDigestLines(
+  client: EmbeddingClient,
+  tailText: string,
+  buckets: Record<string, DigestBucket>,
+  options: { minSentenceChars: number; reject?: (sentence: string) => boolean },
+): Promise<{ lines: string[]; cacheable: boolean }> {
+  const sentences = tailText
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.replace(/^\[[A-Z]+\]:\s*/, "").trim())
+    .filter((s) => s.length > options.minSentenceChars && s.length < 400 && !options.reject?.(s));
+
+  const bucketMatches = new Map<string, string[]>();
+  const candidates = new Set<string>();
+  for (const [key, bucket] of Object.entries(buckets)) {
+    const matches = sentences
+      .filter((sentence) => {
+        const low = sentence.toLowerCase();
+        return bucket.keywords.some((word) => low.includes(word));
+      })
+      .slice(0, 8);
+    if (matches.length === 0) continue;
+    bucketMatches.set(key, matches);
+    for (const sentence of matches) candidates.add(sentence);
+  }
+  if (candidates.size === 0) return { lines: [], cacheable: true };
+
+  const bucketEntries = [...bucketMatches.keys()];
+  const candidateList = [...candidates];
+  const vectors = await client.embed([
+    ...bucketEntries.map((key) => buckets[key].description),
+    ...candidateList,
+  ]);
+  const bucketVectors = vectors.slice(0, bucketEntries.length);
+  const candidateVectors = vectors.slice(bucketEntries.length);
+  if (bucketVectors.some((vector) => !vector) || candidateVectors.some((vector) => !vector)) {
+    return { lines: [], cacheable: false };
+  }
+
+  const candidateIndex = new Map(candidateList.map((sentence, index) => [sentence, index]));
+  const pairs: Array<{ bucket: string; sentence: string; score: number }> = [];
+  bucketEntries.forEach((key, bucketIndex) => {
+    const bucketVector = bucketVectors[bucketIndex] as number[];
+    for (const sentence of bucketMatches.get(key) ?? []) {
+      const index = candidateIndex.get(sentence);
+      if (index === undefined) continue;
+      const vector = candidateVectors[index];
+      if (!vector) continue;
+      pairs.push({ bucket: key, sentence, score: cosineSimilarity(bucketVector, vector) });
+    }
+  });
+  pairs.sort((a, b) => b.score - a.score);
+
+  const usedBuckets = new Set<string>();
+  const usedSentences = new Set<string>();
+  const lines: string[] = [];
+  for (const pair of pairs) {
+    if (usedBuckets.has(pair.bucket) || usedSentences.has(pair.sentence)) continue;
+    usedBuckets.add(pair.bucket);
+    usedSentences.add(pair.sentence);
+    lines.push(`- ${buckets[pair.bucket].description}: ${pair.sentence}`);
+  }
+  return { lines, cacheable: true };
+}
+
+export async function buildHistoryDigest(
+  client: EmbeddingClient,
+  tailText: string,
+): Promise<{ lines: string[]; cacheable: boolean }> {
+  return selectDigestLines(client, tailText, DIGEST_BUCKETS, { minSentenceChars: 20 });
+}
+
+// Builds the cross-project preference digest for USER_REFLEX.md. The tail is
+// the user's own prose (never tool plumbing), the buckets are preference
+// categories, and the closest statement per category is kept. Shorter sentences
+// are considered than the project digest allows: a preference is often terse
+// ("Use bun", "No emojis").
+export async function buildUserPreferenceDigest(
+  client: EmbeddingClient,
+  tailText: string,
+): Promise<{ lines: string[]; cacheable: boolean }> {
+  return selectDigestLines(client, tailText, USER_PREFERENCE_BUCKETS, {
+    minSentenceChars: 8,
+    reject: (sentence) => MEMORY_SECRET_CANDIDATE_RE.test(sentence),
+  });
+}
+
+// Average cosine similarity between the latest output of a repeated call and
+// the earlier outputs of the same call inside the window. A high average means
+// the repetition is not producing new information. Returns null when the
+// embeddings endpoint cannot score the outputs (the caller then fails open and
+// leaves the run alone).
+export async function loopOutputSimilarity(
+  client: EmbeddingClient,
+  candidate: LoopCandidate,
+  window: LoopCall[],
+): Promise<number | null> {
+  const calls = window.filter((call) => call.key === candidate.key);
+  if (calls.length < 2) return null;
+  const texts = calls.map((call) => call.resultKey || call.result).filter((text) => text.trim());
+  if (texts.length < 2) return null;
+
+  const vectors = await client.embed(texts);
+  if (vectors.some((vector) => !vector)) return null;
+  const latest = vectors[vectors.length - 1] as number[];
+  const similarities = vectors
+    .slice(0, -1)
+    .map((vector) => cosineSimilarity(latest, vector as number[]));
+  if (similarities.length === 0) return null;
+  return similarities.reduce((sum, value) => sum + value, 0) / similarities.length;
 }
 
 // ============ SEMANTIC ANSWER CACHE ============
@@ -1078,17 +1438,41 @@ export function memoryFactText(line: string): string {
   return text.trim();
 }
 
+const MEMORY_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "when", "where", "what", "which",
+  "have", "has", "had", "are", "was", "were", "will", "would", "should", "could", "can", "may",
+  "not", "but", "its", "their", "there", "them", "they", "you", "your", "our", "use", "uses",
+  "used", "using", "now", "still", "only", "also", "than", "then", "over", "under", "after",
+  "before", "between", "about", "default", "defaults", "changed", "change", "updated", "update",
+]);
+
+function sharedContentTokens(a: string, b: string): number {
+  const tokens = (text: string) =>
+    new Set(
+      text
+        .toLowerCase()
+        .split(/[^a-z0-9_./-]+/)
+        .map((token) => token.replace(/^[-./]+|[-./]+$/g, ""))
+        .filter((token) => token.length >= 4 && !MEMORY_STOPWORDS.has(token)),
+    );
+  const left = tokens(a);
+  const right = tokens(b);
+  let shared = 0;
+  for (const token of left) if (right.has(token)) shared++;
+  return shared;
+}
+
 // Removes stored bullet facts that an explicitly remembered fact supersedes.
-// Embeddings narrow the candidates to related facts, then one classifier
-// question per pair does the actual judgement: this is a deletion path, so the
-// confirmation bar is high and a missing answer keeps the fact. Returns the
-// rewritten file text and the removed fact texts (empty when nothing changed).
+// Embeddings narrow the candidates to related facts; a pair is then removed only
+// when the new fact also carries update language ("now", "instead of",
+// "changed to") or opposes the old fact's negation, and the two share a content
+// word. Deletion is a strong action, so relatedness alone never deletes:
+// background capture and compaction still never prune on their own.
 export async function pruneSupersededMemoryFacts(
   config: SystemOneConfig,
   client: EmbeddingClient,
   markdown: string,
   newFacts: string[],
-  label = "project",
 ): Promise<{ text: string; removed: string[] }> {
   const unchanged = { text: markdown, removed: [] as string[] };
   if (!config.embeddings?.memoryPrune) return unchanged;
@@ -1139,31 +1523,17 @@ export async function pruneSupersededMemoryFacts(
   }
   if (selected.length === 0) return unchanged;
 
-  const questionsById: Record<string, string> = {};
-  selected.forEach((pair, index) => {
-    questionsById[`prune_${index}`] =
-      `Newly recorded ${label} fact:\n"${pair.fact}"\n\n` +
-      `Older stored ${label} fact:\n"${pair.unit.text}"\n\n` +
-      `Does the newly recorded fact contradict, replace, or otherwise make the older fact obsolete? ` +
-      `Answer YES only if keeping the older fact would now mislead future work. ` +
-      `Answer NO if both facts remain true or the older fact is still useful.`;
-  });
-
-  let answers: Record<string, number>;
-  try {
-    answers = await askSystemOneManyChunked(
-      config,
-      `${label === "user" ? "User preference" : "Project"} memory maintenance: new durable facts were just recorded. Decide which older stored facts are now obsolete.`,
-      questionsById,
-    );
-  } catch {
-    return unchanged; // classifier unavailable: keep every fact
-  }
-
   const confirmed: MemoryUnit[] = [];
-  selected.forEach((pair, index) => {
-    if ((answers[`prune_${index}`] ?? 0) >= MEMORY_PRUNE_CONFIRM_SCORE) confirmed.push(pair.unit);
-  });
+  for (const pair of selected) {
+    if (pair.score < MEMORY_SUPERSEDE_MIN_SIMILARITY) continue;
+    const shared = sharedContentTokens(pair.fact, pair.unit.text);
+    if (shared === 0) continue;
+    const changeCue = MEMORY_SUPERSEDE_CHANGE_RE.test(pair.fact);
+    const polarity =
+      MEMORY_SUPERSEDE_NEGATION_RE.test(pair.fact) !== MEMORY_SUPERSEDE_NEGATION_RE.test(pair.unit.text);
+    if (!changeCue && !polarity) continue;
+    confirmed.push(pair.unit);
+  }
   if (confirmed.length === 0) return unchanged;
 
   const unique = [...new Map(confirmed.map((unit) => [unit.start, unit])).values()];
@@ -1196,7 +1566,6 @@ async function appendMemoryFacts(
   lines: string[],
   sessionID: string,
   context: MemoryWriteContext,
-  scope: string,
 ): Promise<MemoryWriteResult> {
   const facts = lines
     .map(memoryFactText)
@@ -1226,7 +1595,7 @@ async function appendMemoryFacts(
     if (context.prune && context.config && context.embeddings) {
       try {
         const addedFacts = fresh.map((line) => line.replace(/^-+\s*/, ""));
-        const pruned = await pruneSupersededMemoryFacts(context.config, context.embeddings, existing, addedFacts, scope);
+        const pruned = await pruneSupersededMemoryFacts(context.config, context.embeddings, existing, addedFacts);
         if (pruned.removed.length > 0) {
           base = pruned.text;
           removed = pruned.removed;
@@ -1259,7 +1628,7 @@ export async function appendProjectMemoryFacts(
 ): Promise<MemoryWriteResult> {
   const dir = await projectAIDirectory(root);
   if (!dir) return { added: 0, removed: [] };
-  return appendMemoryFacts(`${dir}/LONGTERM.md`, LONGTERM_HEADER, ".ai/LONGTERM.md", lines, sessionID, context, "project");
+  return appendMemoryFacts(`${dir}/LONGTERM.md`, LONGTERM_HEADER, ".ai/LONGTERM.md", lines, sessionID, context);
 }
 
 // Appends user preferences to the cross-project USER_REFLEX.md. No project
@@ -1272,7 +1641,7 @@ export async function appendUserMemoryFacts(
 ): Promise<MemoryWriteResult> {
   if (!config.userMemory) return { added: 0, removed: [] };
   const file = await resolveUserMemoryFile(config);
-  return appendMemoryFacts(file, USER_REFLEX_HEADER, "USER_REFLEX.md", lines, sessionID, context, "user");
+  return appendMemoryFacts(file, USER_REFLEX_HEADER, "USER_REFLEX.md", lines, sessionID, context);
 }
 
 // Removes a fact named by the model. Literal matches (exact, then a unique
@@ -1359,12 +1728,13 @@ export async function forgetUserMemoryFact(
 // `inFlight` prevents duplicate digests from concurrent continuations.
 export async function captureProjectMemory(
   config: SystemOneConfig,
+  client: EmbeddingClient,
   root: string | undefined,
   sessionID: string,
   messages: any[],
   skipKeys?: Set<string>,
 ): Promise<number> {
-  if (!config.embeddings?.memory || !root || messages.length === 0) return 0;
+  if (!config.embeddings?.memory || !client || !root || messages.length === 0) return 0;
   const dir = await projectAIDirectory(root);
   if (!dir) return 0;
 
@@ -1383,9 +1753,9 @@ export async function captureProjectMemory(
     state.pending.push({ key, msg: message });
     state.pendingKeys.add(key);
   }
-  // Bound the buffer if the classifier stayed unavailable for a long time.
-  // The oldest overflow is dropped from memory capture rather than growing the
-  // process without limit; memory is best-effort, the session is not.
+  // Bound the buffer if the embeddings endpoint stayed unavailable for a long
+  // time. The oldest overflow is dropped from memory capture rather than growing
+  // the process without limit; memory is best-effort, the session is not.
   if (state.pending.length > MEMORY_CAPTURE_MAX_PENDING) {
     const overflow = state.pending.splice(0, state.pending.length - MEMORY_CAPTURE_MAX_PENDING);
     for (const item of overflow) {
@@ -1405,11 +1775,11 @@ export async function captureProjectMemory(
 
   let digest: { lines: string[]; cacheable: boolean };
   try {
-    digest = await buildHistoryDigest(config, pendingText);
+    digest = await buildHistoryDigest(client, pendingText);
   } catch {
     return 0; // keep the buffer and retry on a later call
   }
-  if (!digest.cacheable) return 0; // classifier unavailable: retry later
+  if (!digest.cacheable) return 0; // embeddings unavailable: retry later
 
   const keys = state.pending.map((item) => item.key);
   state.pending = [];
@@ -1427,12 +1797,13 @@ export async function captureProjectMemory(
 
 export function scheduleProjectMemoryCapture(
   config: SystemOneConfig,
+  client: EmbeddingClient,
   root: string | undefined,
   sessionID: string,
   messages: any[],
   skipKeys?: Set<string>,
 ): void {
-  if (!config.embeddings?.memory || !root) return;
+  if (!config.embeddings?.memory || !client || !root) return;
   let state = memoryCaptureBySession.get(sessionID);
   if (!state) {
     state = { captured: new Set(), pending: [], pendingKeys: new Set(), inFlight: false };
@@ -1440,7 +1811,7 @@ export function scheduleProjectMemoryCapture(
   }
   if (state.inFlight) return;
   state.inFlight = true;
-  void captureProjectMemory(config, root, sessionID, messages, skipKeys)
+  void captureProjectMemory(config, client, root, sessionID, messages, skipKeys)
     .catch(() => {
       // Memory capture is additive; a failure never affects the session.
     })
@@ -1469,10 +1840,11 @@ export const userMemoryCaptureBySession = new Map<string, UserMemoryCaptureState
 
 export async function captureUserPreferences(
   config: SystemOneConfig,
+  client: EmbeddingClient,
   sessionID: string,
   messages: any[],
 ): Promise<number> {
-  if (!config.embeddings?.userMemory || messages.length === 0) return 0;
+  if (!config.embeddings?.userMemory || !client || messages.length === 0) return 0;
 
   let state = userMemoryCaptureBySession.get(sessionID);
   if (!state) {
@@ -1515,11 +1887,11 @@ export async function captureUserPreferences(
 
   let digest: { lines: string[]; cacheable: boolean };
   try {
-    digest = await buildUserPreferenceDigest(config, pendingText);
+    digest = await buildUserPreferenceDigest(client, pendingText);
   } catch {
     return 0; // keep the buffer and retry on a later call
   }
-  if (!digest.cacheable) return 0; // classifier unavailable: retry later
+  if (!digest.cacheable) return 0; // embeddings unavailable: retry later
 
   const keys = state.pending.map((item) => item.key);
   state.pending = [];
@@ -1539,10 +1911,11 @@ export async function captureUserPreferences(
 
 export function scheduleUserMemoryCapture(
   config: SystemOneConfig,
+  client: EmbeddingClient,
   sessionID: string,
   messages: any[],
 ): void {
-  if (!config.embeddings?.userMemory) return;
+  if (!config.embeddings?.userMemory || !client) return;
   let state = userMemoryCaptureBySession.get(sessionID);
   if (!state) {
     state = { captured: new Set(), pending: [], pendingKeys: new Set(), inFlight: false };
@@ -1550,7 +1923,7 @@ export function scheduleUserMemoryCapture(
   }
   if (state.inFlight) return;
   state.inFlight = true;
-  void captureUserPreferences(config, sessionID, messages)
+  void captureUserPreferences(config, client, sessionID, messages)
     .catch(() => {
       // Preference capture is additive; a failure never affects the session.
     })

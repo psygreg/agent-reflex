@@ -5,9 +5,11 @@ description: Brief on the agent-reflex plugin's capabilities, and install or upd
 
 # agent-reflex plugin
 
-An OpenCode plugin that adds a small System One decision model (Jev, nimble, d1,
-liquid-d1...) as a classifier to the agent loop. This skill briefs the user on
-its capabilities and installs or updates it.
+An OpenCode plugin that puts an embeddings model in the agent loop for
+orchestration (complexity, tool exposure, compaction, skills, memory, search,
+loop detection) and keeps a small System One decision model (Jev, nimble, d1,
+liquid-d1...) for command-risk guarantees and confidence checks. This skill
+briefs the user on its capabilities and installs or updates it.
 
 ## Locate the installer
 
@@ -26,14 +28,24 @@ git clone https://github.com/psygreg/agent-reflex /tmp/agent-reflex
 
 ## Requirement
 
-The plugin needs a System One decision model as its classifier, served at
-`<baseURL>/systemone`: local llama.cpp (0.6+)/Ollama (0.35+)/LM Studio
-(0.4.26+), or TypeSafe's Jev through the TypeSafe API, OpenRouter, the Vercel
-AI Gateway, OpenCode Zen or OpenCode Go. A `fallbackModel` option retries the
-classifier when the primary model rejects requests (e.g. a free-model window
-closing). Every capability below is driven by this classifier, except the
-optional embedding features, which need an OpenAI-compatible text embeddings
-endpoint and stay disabled until one is configured.
+The plugin uses two local or remote models:
+
+- An OpenAI-compatible **embeddings endpoint** (`POST <baseURL>/embeddings`,
+  `{ model, input }`) drives orchestration: complexity, tool retrieval, history
+  compaction, skill suggestions, loop detection, memory, semantic search and
+  the answer cache.
+- A small **System One decision model** at `<baseURL>/systemone` is kept for the
+  safety-critical checks only: the shell guardrail, command checks before
+  `reflex_run` dispatches a shell-like tool, and the confidence tool. Local
+  llama.cpp (0.6+)/Ollama (0.35+)/LM Studio (0.4.26+), or TypeSafe's Jev through
+  the TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen or OpenCode
+  Go all serve that shape. A `fallbackModel` option retries the classifier when
+  the primary model rejects requests.
+
+Every classifier request is fitted to the decision model's context window
+(`contextWindow` option, `/models` discovery on local endpoints, or a
+conservative fallback), so a small local model is never sent an oversized
+prompt.
 
 OpenCode Go's Jev (`provider: "opencode-go"`, model `jev-1.14`) is opt-in and
 uses the OpenCode account signed in through the OpenCode integration — no
@@ -43,129 +55,90 @@ no other provider reads the account credential.
 
 ## Capabilities (brief the user with this)
 
-- **Decision-driven history compaction**: when the history grows long, the
-  recent messages are kept verbatim (a keep-window that widens with the task's
-  complexity), the most load-bearing older messages are kept too (bounded, so a
-  long session cannot preserve its whole tail), and the rest are folded into a
-  compact structured digest of the facts they established — so detail is
-  compressed rather than discarded. Structural messages (tool calls/results,
-  reasoning) past the keep window are discarded outright instead of scored:
-  the assistant turns that interpreted them are the load-bearing content.
-- **Complexity classification**: every prompt is scored *simple*, *medium* or
-  *high*; `maxTokens` is set per level and medium/high prompts get a system
-  note suggesting a confidence check before committing to a solution.
-- **Automatic effort control**: when the agent has no non-default model variant
-  or explicit effort setting, the classified level is written into each primary
-  request in the dialect the requested model actually speaks, and sets the
-  matching `maxTokens` cap. User-selected variants and effort settings take
-  precedence. Wired dialects:
-  Claude (`output_config.effort`), GPT reasoning models (`reasoning.effort` /
-  `reasoning_effort`), GLM-5.2+ (`thinking.type` + `reasoning_effort`), Xiaomi
-  MiMo V2.5+ (`thinking.type`, or `reasoning.effort` / `reasoning_effort` on
-  the Responses API and gateway routes), Google Gemini 3+ (`thinkingLevel`, or
-  `reasoning_effort` on OpenAI-compatible routes), Qwen 3.5+ / qwen-plus /
-  qwen-max (`enable_thinking` + `reasoning_effort` on Chat Completions,
-  `reasoning.effort` on Responses, `thinking.type` + `output_config.effort` on
-  the Anthropic surface), Moonshot Kimi 2.7+/K3 (`reasoning_effort` on K3,
-  `thinking.type` toggle on K2.7/K2.6), xAI Grok 4.3+ (`reasoning_effort`, or
-  `reasoning.effort` on Responses; `none` disables on grok-4.3 only, `xhigh`
-  tops out on grok-4.3/4.6+), MiniMax M3+ (`thinking.type: adaptive` stays on
-  for MiniMax-M3 agent turns because disabling it can yield empty responses;
-  `reasoning_effort` / `output_config.effort` tunes M3.1-Flash, and
-  `reasoning.effort` is used on Responses; `none` is rejected), local
-  llama.cpp/Ollama (`reasoning_effort`, plus `chat_template_kwargs` on llama.cpp). Dialects are
-  detected per request, so multimodel setups never send a foreign field;
-  models without a wired dialect stay untouched.
-- **Confidence tool**: the `systemone_check_confidence` tool scores the
+- **Embedding-driven complexity**: the request is compared with simple/medium/
+  high coding-request exemplars; a tier must win by a clear margin or the
+  request stays medium. The level sets `maxTokens` and (when the agent has no
+  explicit variant/effort setting) writes reasoning effort in the dialect the
+  requested model actually speaks. Medium/high prompts get a system note
+  suggesting a confidence check before committing to a solution.
+- **Confidence tool** (decision model): `systemone_check_confidence` scores the
   model's current line of thought and returns CONTINUE or RESTART.
-- **Tool exposure**: for each prompt the model is given only the tools it can
-  use, so the request carries fewer schemas and saves input tokens. With an
-  embeddings endpoint configured, tools are ranked by embedding their name and
-  description against the prompt (top-k long-tail tools kept) and the
-  classifier's tool-group questions are skipped. Without embeddings, the
-  classifier judges purpose groups (web, shell, edit, read, agents, other) and
-  keeps whole families. The always-keep set is the common core
-  (read/search/edit/shell/task) plus `reflex_run`, `systemone_check_confidence`,
-  `systemone_reveal_tools` and the configured `semantic_search` / memory tools,
-  so the model can always follow the confidence
-  guidance on complex tasks. Only the long tail (web, exec, subagents…) is
-  trimmed to what the task clearly needs or the model already used this session.
-  Everything is exposed if the classifier or embeddings endpoint is
-  unavailable. If filtering hides a needed tool, `systemone_reveal_tools` lists
-  the agent's tool pool and restores all its schemas for the current user
-  request.
-  OpenCode batches complexity, tool-relevance, and compaction-relevance decisions
-  per user request and reuses them across tool continuations; history-relevance
-  verdicts persist for the whole session, so each old message is judged by the
-  classifier at most once. Parallel safety/edit checks share a batch when their
-  hooks arrive together. Sequential safety and edit checks remain per action
-  because their inputs are only available then.
-- **Long-term project memory** (optional, with embeddings): in a repository
-  with a `.ai/` directory, `.ai/LONGTERM.md` is created automatically and
-  durable facts are stored there as embedded Markdown chunks. Compaction folds
-  old turns into it, a background pass also summarizes long single-turn tool
-  loops, and `reflex_remember` appends an explicit fact. A stored fact that an
-  explicit remember contradicts is removed when `memoryPrune` is on, and
-  `reflex_forget` removes any fact that is no longer applicable (by stored text,
-  or by listing the closest matches when the wording differs). Each new prompt
-  retrieves only the closest chunks. Without `.ai/` the feature does nothing
-  and creates nothing.
-- **Cross-project user-preference memory** (optional, with embeddings): a
+- **Embedding-driven history compaction**: recent messages are kept verbatim
+  (a keep-window that widens with complexity), the older prose closest to the
+  current request is preserved (bounded), and the rest is folded into a compact
+  structured digest. Structural messages (tool calls/results, reasoning) past
+  the keep window are discarded instead of scored. Folding is incremental so
+  per-request cost stays roughly flat as the session grows.
+- **Embedding-driven tool exposure**: tools are ranked by embedding their name
+  and description against the prompt (top-k long-tail tools kept). The common
+  core (read/search/edit/shell/task, plus `execute`/`search`/`skill`/`question`)
+  and any tool already used this session are never removed. `systemone_reveal_tools`
+  restores the full pool for the current request. Auto exposure requires
+  embeddings; without them every tool stays exposed.
+- **Embedding-driven skill suggestions**: on the opening prompt, the task is
+  compared with each skill description and the closest matches are suggested.
+  Follow-up prompts are not re-checked; a skill drops out once loaded.
+- **Long-term project memory** (with embeddings): in a repository with a
+  `.ai/` directory, `.ai/LONGTERM.md` is created automatically and durable
+  facts are stored there as embedded Markdown chunks. Compaction folds old
+  turns into it, a background pass also summarizes long single-turn tool loops,
+  and `reflex_remember` appends an explicit fact. A stored fact that an explicit
+  remember contradicts is removed when `memoryPrune` is on (embeddings narrow
+  the candidates, update/negation language confirms), and `reflex_forget`
+  removes any fact that is no longer applicable (by stored text, or by listing
+  the closest matches). Each new prompt retrieves only the closest chunks.
+  Without `.ai/` the feature does nothing and creates nothing.
+- **Cross-project user-preference memory** (with embeddings): a
   `USER_REFLEX.md` at a user-chosen location — the system Documents directory
   by default — records standing preferences (communication style, workflow,
   tools and conventions, environment, personal context, boundaries) and is
   always active, with or without a `.ai/` directory and even outside a
   repository. A background pass reads the user's own turns and distills them
   into preference facts; `reflex_remember_user` saves one explicitly and
-  `reflex_forget_user` removes outdated ones (listing the closest matches when
-  the wording differs). Only the closest chunks are injected per request.
-  Repository instructions and project documentation (`AGENTS.md`, anything
-  under `.ai/`) always take precedence over these preferences when they
-  conflict. The file is plain Markdown the user can edit, move, back up or copy
-  to another machine; update `userMemoryPath` if it is moved.
-- **Semantic search** (optional, with embeddings): the `semantic_search` tool
-  returns the closest code/docs chunks with file paths and line ranges, avoiding
-  repeated grep/list/read round-trips. It indexes text files incrementally and
-  skips vendor/generated directories, lockfiles and credential files. On a
-  conversation's initial prompt the plugin advises the model to use it for
-  concept-level lookups rather than guessing grep terms.
-- **Semantic answer cache** (optional, with embeddings, off by default): the
-  opening turn of a conversation is embedded and a near-duplicate above the
-  threshold returns a stored plain-text answer without a provider call. Answers
-  containing tool calls are never cached. Enable it with `"cache": true` inside
-  the `embeddings` option.
-- **Tool dispatch** (`reflex_run`): an optional fallback tool for when the model
-  cannot decide which underlying tool a task needs. It asks the decision model
-  which tool to use (a `choice` decision), runs it, and returns its real output.
-  The model calls tools directly whenever it already knows which one fits and
-  reaches for `reflex_run` only when the correct tool is unclear. The shell
-  guardrail runs before dispatch. Tool dispatch uses the same configured
-  classifier model as the rest of the plugin.
-- **Shell guardrail**: shell commands are scored for damage potential;
-  dangerous ones are denied.
+  `reflex_forget_user` removes outdated ones. Repository instructions and
+  project documentation (`AGENTS.md`, anything under `.ai/`) always take
+  precedence over these preferences.
+- **Semantic search** (with embeddings): `semantic_search` returns the closest
+  code/docs chunks with file paths and line ranges. It indexes text files
+  incrementally and skips vendor/generated directories, lockfiles and
+  credential files. The opening prompt advises the model to use it for
+  concept-level lookups.
+- **Semantic answer cache** (with embeddings, off by default): a near-duplicate
+  opening question above the threshold returns a stored plain-text answer
+  without a provider call. Answers containing tool calls are never cached.
+  Enable it with `"cache": true` inside the `embeddings` option.
+- **Embedding-driven tool dispatch** (`reflex_run`): an optional fallback for
+  when the model cannot decide which underlying tool a task needs. It narrows
+  the pool by schema fit, picks the closest tool by meaning, runs it and returns
+  its real output. The shell guardrail runs before dispatch.
+- **Shell guardrail** (decision model): shell commands are scored for damage
+  potential; dangerous ones are denied. This is the only hard block and fails
+  open when the classifier cannot answer.
+- **Embedding-driven loop detection**: identical calls with identical output
+  are flagged deterministically; repeated calls whose output varies are
+  compared by output embedding, and near-identical outputs trigger a
+  change-approach warning.
 - **Syntax checks**: after `edit`/`write` the file is checked with language
-  parsers (plus a classifier bug check on medium/high), with one retry and
-  then an ask-the-user stop.
+  parsers, with one retry and then an ask-the-user stop. No classifier call.
 - **Project agent-docs nudge**: on a conversation's initial prompt the plugin
   checks the repository root for agent guidance (`AGENTS.md` or a `.ai/`
   directory) and, when one exists, injects a one-line note telling the model
-  to read it before starting the task — once per conversation, never re-fed
-  on later prompts.
+  to read it before starting the task — once per conversation.
 
 ## OpenCode support
 
 agent-reflex is an OpenCode plugin; OpenCode is the only supported harness.
 Every capability above works there: the guardrail is a hard block, post-edit
-checks run inline, compaction is decision-driven, dynamic effort speaks each
-model's own dialect, tool exposure can remove schemas from the request, and
-`reflex_run` dispatches tools through the decision model.
+parser checks run inline, compaction is embedding-driven, dynamic effort speaks
+each model's own dialect, tool exposure can remove schemas from the request, and
+`reflex_run` dispatches tools using embeddings.
 
-## Optional embeddings configuration
+## Embeddings configuration
 
 The installer asks only where the cross-project `USER_REFLEX.md` should live
 (a top-level `userMemoryPath` option); it does not ask for the embeddings
 endpoint itself. Add an `embeddings` object to the plugin's existing options to
-enable the semantic features (the entry is preserved by updates):
+enable the orchestration features (the entry is preserved by updates):
 
 ```jsonc
 "userMemoryPath": "~/Documents/USER_REFLEX.md",
@@ -184,15 +157,20 @@ enable the semantic features (the entry is preserved by updates):
 `baseURL` defaults to `http://127.0.0.1:1118/v1`; `model` may be omitted to
 auto-discover the first model at `<baseURL>/models`. `cache` is opt-in;
 `memoryPrune` defaults to `true` and removes only facts that an explicit
-`reflex_remember` (or `reflex_remember_user`) supersedes. `userMemoryPath` is
-normally set at the options level by the installer; a directory gets
-`/USER_REFLEX.md` appended and a path ending in `.md` is used as the file. It
-defaults to `USER_REFLEX.md` in the system Documents directory. The endpoint
-must be OpenAI-compatible (`POST <baseURL>/embeddings` with
+`reflex_remember` (or `reflex_remember_user`) supersedes, with embeddings
+narrowing the candidates and update/negation language confirming the deletion.
+`userMemoryPath` is normally set at the options level by the installer; a
+directory gets `/USER_REFLEX.md` appended and a path ending in `.md` is used as
+the file. It defaults to `USER_REFLEX.md` in the system Documents directory.
+The endpoint must be OpenAI-compatible (`POST <baseURL>/embeddings` with
 `{ model, input }`). All semantic features fail open when it is unavailable.
 Repositories with a `.ai/` directory get `.ai/LONGTERM.md` created
 automatically; the user-preference file is created at its configured location,
 outside the project, and no other project files are written.
+
+If the decision model runs locally and reports a small context window, the
+plugin discovers it from `<baseURL>/models`; set the top-level `contextWindow`
+option (tokens) when the server does not report it.
 
 ## Updating an existing installation
 

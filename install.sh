@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # agent-reflex installer.
 #
-# First run: interactively walks through the classifier (System One) options
-# and the cross-project USER_REFLEX.md location, verifies that the configured
-# endpoint actually serves the System One shape (<baseURL>/systemone) before
-# anything is written, then installs each piece only for the software actually
-# present on PATH. The OpenCode plugin is
+# First run: interactively walks through the System One safety/confidence model
+# options and the cross-project USER_REFLEX.md location, verifies that the
+# configured endpoint actually serves the System One shape
+# (<baseURL>/systemone) before anything is written, then installs each piece
+# only for the software actually present on PATH. The OpenCode plugin is
 # installed through the OpenCode plugin CLI (`opencode plugin add <spec>`)
 # as a standard package when that CLI is present: the CLI installs the package
 # and adds the entry to the global config, and the installer merges the
-# classifier options into that entry. The repo's agent skill (agent-reflex) is
-# installed when it is not installed yet. Re-running only updates the plugin:
-# an existing installation is detected (local-copy install → migrated to the
-# standard package install), the configured options and an already-installed
-# skill are left untouched, and a missing skill is still installed.
+# classifier options into that entry. The embeddings endpoint that drives the
+# workflow features is added to the options afterward. The repo's agent skill
+# (agent-reflex) is installed when it is not installed yet. Re-running only
+# updates the plugin: an existing installation is detected (local-copy install
+# → migrated to the standard package install), the configured options and an
+# already-installed skill are left untouched, and a missing skill is still
+# installed.
 #
 # Requires bash and, for the config merge and the System One endpoint
 # verification, bun, node (bundled with npm) or deno — the plugin needs a
@@ -985,11 +987,13 @@ default_documents_dir() {
   printf '%s' "$dir"
 }
 
-echo "${BOLD}agent-reflex setup${RESET} — the plugin needs a ${CYAN}${BOLD}System One decision model${RESET} as its classifier."
+echo "${BOLD}agent-reflex setup${RESET} — the plugin needs a ${CYAN}${BOLD}System One decision model${RESET} for command safety and confidence checks."
 echo "It is asked through the System One endpoint at ${DIM}<baseURL>/systemone${RESET}."
+echo "${DIM}The workflow features (complexity, tool exposure, compaction, memory, search) also use an"
+echo "embeddings endpoint; add an \"embeddings\" object to the plugin options after this setup.${RESET}"
 echo
 
-echo "${BOLD}Which provider serves the classifier?${RESET}"
+echo "${BOLD}Which provider serves the decision model?${RESET}"
 echo "  ${CYAN}1)${RESET} ${BOLD}llamacpp${RESET}    ${DIM}local llama.cpp server${RESET}"
 echo "  ${CYAN}2)${RESET} ${BOLD}ollama${RESET}      ${DIM}local Ollama (0.35 onwards)${RESET}"
 echo "  ${CYAN}3)${RESET} ${BOLD}lmstudio${RESET}    ${DIM}local LM Studio (0.4.26 onwards)${RESET}"
@@ -1074,10 +1078,10 @@ ask debugLog "${BOLD}Debug log file for outgoing request bodies${RESET} ${DIM}(o
 # configured. The user is told to keep the file findable because it is theirs
 # to move, back up or copy to another machine.
 echo
-echo "${BOLD}User preference memory${RESET} ${DIM}(used by the optional embeddings features)${RESET}"
+echo "${BOLD}User preference memory${RESET} ${DIM}(used by the embeddings-driven features)${RESET}"
 echo "agent-reflex can keep a cross-project ${BOLD}USER_REFLEX.md${RESET} of your standing preferences —"
 echo "communication style, tools, workflows, personal context — and apply them in every project and task,"
-echo "with or without a .ai/ directory. It activates together with the optional embeddings features."
+echo "with or without a .ai/ directory. It activates together with the embeddings endpoint."
 echo "Until those are configured, the file is simply not created or read."
 echo "Store it somewhere you can ${BOLD}easily find and remember${RESET}: you may want to move, back up or copy"
 echo "this file to another machine later, so a short, obvious path works better than a deep one."
@@ -1419,10 +1423,12 @@ if have_cli opencode; then
   if [ "$package_installed" = 1 ]; then
     echo
     msg "${BOLD}${GREEN}Installed through the opencode CLI (standard plugin package).${RESET}"
+    msg "${DIM}Most workflow features use an embeddings endpoint; configure the \"embeddings\" option if it is not set.${RESET}"
     msg "Restart OpenCode ${BOLD}(opencode service restart)${RESET} to load the plugin."
   elif [ "$merged" = 1 ]; then
     echo
     msg "${BOLD}${GREEN}Installed (local-copy fallback).${RESET} Restart OpenCode ${BOLD}(opencode service restart)${RESET} to load the plugin."
+    msg "${DIM}Most workflow features use an embeddings endpoint; configure the \"embeddings\" option if it is not set.${RESET}"
   else
     if [ "${legacy_path:-0}" = 1 ]; then
       manual_entry "$LEGACY_PACKAGE"

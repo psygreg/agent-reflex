@@ -31,7 +31,15 @@
     //                  default. The classifier is always asked through the System
     //                  One shape (model, state, questions) at <baseURL>/systemone:
     //                  System One models return typed decisions, never text.
-    //   model          Classifier model ID. Required.
+    //   model          Classifier model ID. Required. Used only for the shell
+    //                  guardrail, command checks before reflex_run dispatches a
+    //                  shell-like tool, and the systemone_check_confidence tool.
+    //   contextWindow  Optional classifier context window in tokens. When omitted,
+    //                  a local/LAN endpoint is probed once at <baseURL>/models for
+    //                  its reported context length; otherwise the plugin uses a
+    //                  conservative fallback (4096 local, 8192 remote). Every
+    //                  System One request is fitted to this window before it is
+    //                  sent, so small local decision models never overflow.
     //   fallbackModel  Optional second classifier model on the same endpoint and
     //                  key, retried once when the primary model rejects the
     //                  request — e.g. when a limited-time free model window
@@ -44,38 +52,34 @@
     //                  memory (default: USER_REFLEX.md in the system Documents
     //                  directory). A directory gets /USER_REFLEX.md appended; a path
     //                  ending in .md is used as the file. Unlike .ai/LONGTERM.md it
-    //                  is always active when embeddings are configured, with or
+    //                  is active whenever embeddings are configured, with or
     //                  without a .ai/ directory, and it is never tied to a project.
     //                  The installer asks for this folder on a fresh install and
     //                  stores the answer here; move the file freely and update the
-    //                  path to match. Requires the optional embeddings group.
+    //                  path to match. Requires the embeddings group.
     //                  Repository instructions (AGENTS.md, .ai/) take precedence
     //                  over user preferences whenever they conflict.
     //   tools          Tool exposure: "auto" narrows the tool set to what each
-    //                  prompt needs (saving input tokens); "all" (the default
-    //                  when embeddings are not configured) keeps every tool.
-    //                  With embeddings configured and this key omitted, "auto"
-    //                  is implied. Tools are judged by purpose group (web,
-    //                  shell, edit, read, agents, other) — one question per
-    //                  group — and a kept group keeps its whole family; with
-    //                  embeddings, semantic top-k replaces the group questions.
-    //                  The common core (read/search/edit/shell/task) plus
-    //                  reflex_run is always kept, so the model keeps its direct
-    //                  tools and only the long tail is trimmed to what the task
-    //                  needs or the model already used. Everything is kept if
-    //                  the classifier or embeddings endpoint is unavailable.
+    //                  prompt needs using embeddings top-k (saving input tokens);
+    //                  "all" (the default when embeddings are not configured)
+    //                  keeps every tool. With embeddings configured and this key
+    //                  omitted, "auto" is implied. The common core (read/search/
+    //                  edit/shell/task) plus reflex_run is always kept, so the
+    //                  model keeps its direct tools and only the long tail is
+    //                  trimmed to what the task needs or the model already used.
+    //                  Auto exposure requires embeddings; without an endpoint
+    //                  every tool stays exposed.
     //   loopDetection  Stuck-loop guard: "auto" (default) watches completed tool
     //                  calls and nudges the model when it repeats the same call.
     //                  Identical arguments with identical output are flagged
     //                  deterministically; repeats whose output varies are judged
-    //                  by the classifier. "off" disables the guard.
-    //   skillSuggestions  Skill suggestions: "auto" (default) asks the classifier
-    //                  once per conversation, on its initial prompt, which skills
-    //                  available to the agent fit the task — one batched question
-    //                  per skill, riding the same System One request as the other
-    //                  decisions — and nudges the model toward the top matches.
-    //                  Follow-up prompts are not re-checked; the nudge drops a
-    //                  skill once the model loads it. "off" disables it.
+    //                  by output-embedding similarity. "off" disables the guard.
+    //   skillSuggestions  Skill suggestions: "auto" (default) compares the opening
+    //                  task with each available skill description using embeddings
+    //                  once per conversation, on its initial prompt, and nudges the
+    //                  model toward the top matches. Follow-up prompts are not
+    //                  re-checked; the nudge drops a skill once the model loads it.
+    //                  "off" disables it. Requires embeddings.
     //   agentDocs      Project guidance nudge: "auto" (default) checks the
     //                  repository root once per conversation, on its initial
     //                  prompt, and when the project carries agent guidance
@@ -83,12 +87,12 @@
     //                  one-line note asking the model to read it before
     //                  starting the task. The note is not repeated on later
     //                  prompts. "off" disables it.
-    //   embeddings     Optional OpenAI-compatible text embeddings endpoint.
-    //                  Enables semantic tool retrieval, long-term project
-    //                  memory (.ai/LONGTERM.md), cross-project user-preference
-    //                  memory (USER_REFLEX.md), the semantic_search tool and
-    //                  the opt-in semantic answer cache. The whole group is
-    //                  disabled when the key is absent. Object fields:
+    //   embeddings     OpenAI-compatible text embeddings endpoint. This is the
+    //                  main orchestration model: complexity, tool retrieval,
+    //                  history compaction, skill suggestions, loop detection,
+    //                  long-term project memory (.ai/LONGTERM.md), cross-project
+    //                  user-preference memory (USER_REFLEX.md), semantic search
+    //                  and the opt-in answer cache. Object fields:
     //                    baseURL   default http://127.0.0.1:1118/v1
     //                    model     embeddings model id; omitted = first model
     //                              from <baseURL>/models (llama.cpp reports
@@ -96,7 +100,8 @@
     //                    apiKey    optional, {env:NAME} supported
     //                    toolRetrieval (true), memory (true), search (true),
     //                    memoryPrune (true; remove facts an explicit
-    //                    reflex_remember supersedes), userMemory (true),
+    //                    reflex_remember supersedes, confirmed by update or
+    //                    negation language), userMemory (true),
     //                    userMemoryTopK (4), userMemoryMinScore (0.3),
     //                    cache (false; opt-in), cacheThreshold (0.95),
     //                    cacheMaxEntries (200), toolTopK (8),
@@ -125,8 +130,9 @@
       }
     },
 
-    // Same classifier plus the optional embeddings features: semantic tool
-    // retrieval, .ai/LONGTERM.md project memory, cross-project USER_REFLEX.md
+    // Same decision model plus the embeddings endpoint that drives orchestration:
+    // complexity, tool retrieval, history compaction, skill suggestions, loop
+    // detection, .ai/LONGTERM.md project memory, cross-project USER_REFLEX.md
     // user-preference memory, the semantic_search tool and (when "cache": true)
     // the semantic answer cache. Point baseURL at any OpenAI-compatible
     // embeddings server; 1118 is this project's test default. The model may be
@@ -139,6 +145,7 @@
     //     "provider": "llamacpp",
     //     "baseURL": "http://127.0.0.1:1123/v1",
     //     "model": "liquid-d1",
+    //     "contextWindow": 4096,
     //     "userMemoryPath": "~/Documents/USER_REFLEX.md",
     //     "embeddings": {
     //       "baseURL": "http://127.0.0.1:1118/v1",
