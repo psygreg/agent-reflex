@@ -37,10 +37,15 @@
     //                  tool, and the systemone_check_confidence tool.
     //   contextWindow  Optional classifier context window in tokens. When omitted,
     //                  a local/LAN endpoint is probed once at <baseURL>/models for
-    //                  its reported context length; otherwise the plugin uses a
-    //                  conservative fallback (4096 local, 8192 remote). Every
-    //                  System One request is fitted to this window before it is
-    //                  sent, so small local decision models never overflow.
+    //                  its reported context length and capped at 4096; a remote
+    //                  endpoint defaults to 8192. Every System One request is
+    //                  fitted to this window before it is sent, so small local
+    //                  decision models never overflow.
+    //   inferenceConcurrency
+    //                  Maximum in-flight inference requests across both models
+    //                  (1-8). When omitted: 1 if both endpoints are local, 2 if
+    //                  one is, 3 if both are remote. Set 1 on a laptop that runs
+    //                  both models locally.
     //   fallbackModel  Optional second classifier model on the same endpoint and
     //                  key, retried once when the primary model rejects the
     //                  request — e.g. when a limited-time free model window
@@ -107,7 +112,9 @@
     //                    cache (false; opt-in), cacheThreshold (0.95),
     //                    cacheMaxEntries (200), toolTopK (8),
     //                    toolMinScore (0.2), memoryTopK (4),
-    //                    memoryMinScore (0.3), timeoutMs (20000)
+    //                    memoryMinScore (0.3), timeoutMs (20000),
+    //                    batchSize (4 local, 16 remote; 1-64 texts per
+    //                    request), maxInputChars (4000 local, 8000 remote)
     //                  userMemoryPath is normally set at the options level (the
     //                  installer writes it there); embeddings.userMemoryPath is
     //                  accepted as an alias.
@@ -147,10 +154,13 @@
     //     "baseURL": "http://127.0.0.1:1123/v1",
     //     "model": "liquid-d1",
     //     "contextWindow": 4096,
+    //     "inferenceConcurrency": 1,
     //     "userMemoryPath": "~/Documents/USER_REFLEX.md",
     //     "embeddings": {
     //       "baseURL": "http://127.0.0.1:1118/v1",
     //       "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
+    //       "batchSize": 4,
+    //       "maxInputChars": 4000,
     //       "toolRetrieval": true,
     //       "memory": true,
     //       "memoryPrune": true,

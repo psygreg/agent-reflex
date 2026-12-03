@@ -6,9 +6,13 @@
 
 import { isLocalHost, systemOneHeaders } from "./provider";
 import type { EffortLevel, SystemOneConfig } from "./provider";
+import { sharedInferenceGate } from "./runtime";
 
 export const REQUEST_TIMEOUT_MS = 20_000;
-export const SYSTEMONE_MAX_BATCH_QUESTIONS = 32;
+// A decision request carries one question per independent check. Four keeps a
+// merged batch small enough that a laptop decision server never has to hold a
+// large multi-question pass in memory; larger sets are split into more requests.
+export const SYSTEMONE_MAX_BATCH_QUESTIONS = 4;
 export const SYSTEMONE_DECISION_BATCH_WINDOW_MS = 12;
 export const COMPACT_SCORE_MAX_CHARS = 4_000;
 
@@ -23,6 +27,11 @@ export const COMPACT_SCORE_MAX_CHARS = 4_000;
 // so tokenizer differences and JSON escaping stay inside the window.
 export const SYSTEMONE_DEFAULT_CONTEXT_WINDOW = 8_192;
 export const SYSTEMONE_LOCAL_CONTEXT_WINDOW = 4_096;
+// A local decision server's reported window can be much larger than the plugin
+// needs for a command or a plan. Keeping the automatic budget at 4k tokens on
+// local/LAN hosts limits the encoder sequence and activation memory; an
+// explicit `contextWindow` option can raise it.
+export const SYSTEMONE_LOCAL_CONTEXT_WINDOW_MAX = 4_096;
 export const SYSTEMONE_MIN_CONTEXT_WINDOW = 512;
 // System One answers are typed decisions, not generated text: the model emits no
 // completion tokens. The reserve is therefore a small protocol margin (model
@@ -115,7 +124,11 @@ export function classifierContextWindow(config: SystemOneConfig): Promise<number
       });
       if (!response.ok) return fallback;
       const data = (await response.json()) as any;
-      return Math.max(SYSTEMONE_MIN_CONTEXT_WINDOW, contextLengthFromModelList(data, config.model) ?? fallback);
+      const discovered = contextLengthFromModelList(data, config.model) ?? fallback;
+      return Math.max(
+        SYSTEMONE_MIN_CONTEXT_WINDOW,
+        Math.min(discovered, SYSTEMONE_LOCAL_CONTEXT_WINDOW_MAX),
+      );
     } catch {
       return fallback;
     }
@@ -552,12 +565,15 @@ async function askSystemOneQuestionsBatch(
   if (ids.length === 0) return null;
 
   const ask = async (model: string): Promise<Record<string, SystemOneAnswer> | null> => {
-    const response = await fetch(`${config.baseURL}/systemone`, {
-      method: "POST",
-      headers: await systemOneHeaders(config),
-      body: JSON.stringify({ model, state, questions }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    const headers = await systemOneHeaders(config);
+    const response = await sharedInferenceGate.run("decision", () =>
+      fetch(`${config.baseURL}/systemone`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model, state, questions }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      }),
+    );
 
     if (!response.ok) throw new SystemOneRequestError(response.status);
 
@@ -623,7 +639,7 @@ export async function askSystemOne(config: SystemOneConfig, state: string, quest
 
 // Batched noul query: one request carrying a question per decision id. Every
 // question is asked exactly once; the typed core handles the context budget and
-// the 32-question cap. Ids the backend did not answer are omitted.
+// the 4-question cap. Ids the backend did not answer are omitted.
 export async function askSystemOneMany(config: SystemOneConfig, state: string, questionsById: Record<string, string>): Promise<Record<string, number>> {
   const questions: Record<string, SystemOneQuestion> = {};
   for (const [id, instructions] of Object.entries(questionsById)) {

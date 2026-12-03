@@ -45,9 +45,20 @@ The plugin uses two local or remote models:
   repeating timeouts.
 
 Every classifier request is fitted to the decision model's context window
-(`contextWindow` option, `/models` discovery on local endpoints, or a
-conservative fallback), so a small local model is never sent an oversized
-prompt.
+(`contextWindow` option, `/models` discovery on local endpoints, capped at 4k
+tokens, or a conservative fallback), so a small local model is never sent an
+oversized prompt.
+
+Both clients share one inference gate. When the embeddings endpoint is local it allows one
+request at a time, and decision checks go before embedding batches; a top-level
+`inferenceConcurrency` (1-8) overrides it. Local embeddings default to
+4-text batches and 4,000-character inputs (`embeddings.batchSize`,
+`embeddings.maxInputChars`), request prefetch is skipped above 24 texts, and a
+first semantic search indexes at most 48 new chunks per call. This keeps a
+laptop that runs both models from queueing a large burst. The plugin can only
+limit its own requests: start each local server with one slot and a modest
+context, e.g. `llama-server ... --parallel 1 -c 2048`, so the server itself
+does not reserve several slots' worth of memory.
 
 OpenCode Go's Jev (`provider: "opencode-go"`, model `jev-1.14`) is opt-in and
 uses the OpenCode account signed in through the OpenCode integration — no

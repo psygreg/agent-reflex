@@ -5,10 +5,12 @@ import {
   createOpenCodeGoTokenProvider,
   detectBackend,
   hasUserEffortOverride,
+  isLocalHost,
   LEVEL_REQUEST,
   resolveConfig,
 } from "./provider";
 import type { EffortLevel, EmbeddingsConfig } from "./provider";
+import { configureInferenceGate } from "./runtime";
 import {
   COMPACT_FOLD_BATCH_CHARS,
   COMPACT_FOLD_BATCH_MIN,
@@ -82,6 +84,7 @@ import type {
   ToolCandidate,
 } from "./decision";
 import {
+  EMBEDDINGS_PREFETCH_MAX_TEXTS,
   HISTORY_RELEVANCE_MIN_SCORE,
   LOOP_RESULT_SIMILARITY,
   SEARCH_DEFAULT_TOP_K,
@@ -234,6 +237,30 @@ export default Plugin.define({
     // untouched.
     if (config.provider === "opencode-go" && !config.apiKey) {
       config.resolveApiKey = createOpenCodeGoTokenProvider(ctx);
+    }
+
+    // One concurrency budget for both models. On a laptop both endpoints are
+    // local and this serializes inference, so semantic prefetching and history
+    // indexing cannot pile several large requests on top of a shell check.
+    const decisionLocal = isLocalHost(config.baseURL);
+    const embeddingsLocal = config.embeddings ? isLocalHost(config.embeddings.baseURL) : false;
+    const localEndpoints = Number(decisionLocal) + Number(embeddingsLocal);
+    // The embeddings requests are the memory-heavy ones. Serialize them when
+    // the embeddings endpoint is local; a local decision endpoint alone can
+    // still share the gate with a remote embedding request.
+    const autoConcurrency = !config.embeddings ? 1 : embeddingsLocal ? 1 : decisionLocal ? 2 : 3;
+    const inferenceConcurrency = config.inferenceConcurrency ?? autoConcurrency;
+    configureInferenceGate(inferenceConcurrency);
+    console.log(
+      `[System One Orchestrator]: Inference gate: ${inferenceConcurrency} request(s) at a time ` +
+        `(${decisionLocal ? "local" : "remote"} decision, ` +
+        `${config.embeddings ? (embeddingsLocal ? "local" : "remote") : "no"} embeddings).`,
+    );
+    if (localEndpoints > 0) {
+      console.log(
+        "[System One Orchestrator]: Local inference detected. Start each local server with --parallel 1 " +
+          "and a modest -c (for example --parallel 1 -c 2048) to bound the memory its own slots reserve.",
+      );
     }
 
     // DEPRECATED options, accepted for compatibility and ignored:
@@ -603,7 +630,7 @@ export default Plugin.define({
         if (wantsHistory) addPrefetch(historyToRank.map((message) => historyEmbeddingText(message)), false);
         if (wantsSkills) addPrefetch(skillCandidates.map(skillEmbeddingDocument), true);
 
-        if (prefetchTexts.length > 1) {
+        if (prefetchTexts.length > 1 && prefetchTexts.length <= EMBEDDINGS_PREFETCH_MAX_TEXTS) {
           embeddings.prefetch(prefetchTexts, {
             stable: (_text, index) => prefetchStable[index] === true,
           });

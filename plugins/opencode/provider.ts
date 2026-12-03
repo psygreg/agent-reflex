@@ -45,6 +45,18 @@ export const PRESET_BASE_URLS: Record<string, string | undefined> = {
 // default installation never contacts this endpoint.
 export const EMBEDDINGS_DEFAULT_BASE_URL = "http://127.0.0.1:1118/v1";
 export const EMBEDDINGS_TIMEOUT_MS = 20_000;
+// Local inference servers share the machine with the decision model. Small
+// batches and short inputs keep every request inside a laptop's memory budget;
+// remote endpoints can afford larger batches.
+export const EMBEDDINGS_LOCAL_MAX_BATCH = 4;
+export const EMBEDDINGS_MAX_BATCH = 16;
+export const EMBEDDINGS_LOCAL_MAX_INPUT_CHARS = 4_000;
+export const EMBEDDINGS_MAX_INPUT_CHARS = 8_000;
+// Automatic cross-model concurrency: one request when the embeddings endpoint
+// is local (or only the decision model is configured), two when only the
+// decision endpoint is local, and three when both are remote. A top-level
+// `inferenceConcurrency` option overrides this.
+export const INFERENCE_CONCURRENCY_MAX = 8;
 // Semantic tool retrieval: the prompt is embedded and compared with each exposed
 // tool's name + description. The always-keep core and any tool already used in
 // the session are untouched; only the long-tail candidates compete for the
@@ -967,6 +979,10 @@ export interface EmbeddingsConfig {
   model?: string;
   apiKey?: string;
   timeoutMs?: number;
+  // Request batching and per-text bounds. Local endpoints default smaller so a
+  // laptop never receives several large embedding batches at once.
+  batchSize?: number;
+  maxInputChars?: number;
   // Replace the classifier-driven tool-group exposure with semantic top-k.
   toolRetrieval: boolean;
   toolTopK: number;
@@ -1013,6 +1029,10 @@ export interface SystemOneConfig {
   // Every System One request is fitted to this budget before it is sent, so a
   // decision model with a small window never receives an oversized prompt.
   contextWindow?: number;
+  // Global cap on in-flight inference requests across the decision and
+  // embeddings clients. When omitted the plugin picks 1 when both endpoints are
+  // local, 2 when only one is, and 3 when both are remote.
+  inferenceConcurrency?: number;
   // Tool exposure: "auto" uses embeddings top-k to drop long-tail tool schemas
   // the task cannot use; "all" keeps every tool. Automatic exposure requires an
   // embeddings endpoint, because the decision model is no longer asked to judge
@@ -1086,12 +1106,30 @@ export function resolveEmbeddingsConfig(
   const userMemoryPath = resolveEnv(
     (object?.userMemoryPath as string | undefined) ?? fallbackUserMemoryPath,
   );
+  const resolvedBaseURL = (baseURL || EMBEDDINGS_DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const local = isLocalHost(resolvedBaseURL);
 
   return {
-    baseURL: (baseURL || EMBEDDINGS_DEFAULT_BASE_URL).replace(/\/+$/, ""),
+    baseURL: resolvedBaseURL,
     model: model || undefined,
     apiKey: apiKey || undefined,
     timeoutMs: clampNumber(object?.timeoutMs, EMBEDDINGS_TIMEOUT_MS, 1_000, 120_000),
+    batchSize: Math.round(
+      clampNumber(
+        object?.batchSize,
+        local ? EMBEDDINGS_LOCAL_MAX_BATCH : EMBEDDINGS_MAX_BATCH,
+        1,
+        64,
+      ),
+    ),
+    maxInputChars: Math.round(
+      clampNumber(
+        object?.maxInputChars,
+        local ? EMBEDDINGS_LOCAL_MAX_INPUT_CHARS : EMBEDDINGS_MAX_INPUT_CHARS,
+        256,
+        32_000,
+      ),
+    ),
     toolRetrieval: object?.toolRetrieval !== false,
     toolTopK: Math.round(clampNumber(object?.toolTopK, TOOL_RETRIEVAL_TOP_K, 1, 64)),
     toolMinScore: clampNumber(object?.toolMinScore, TOOL_RETRIEVAL_MIN_SCORE, 0, 1),
@@ -1135,6 +1173,10 @@ export function resolveConfig(options: Record<string, unknown>): SystemOneConfig
       options.contextWindow === undefined
         ? undefined
         : Math.round(clampNumber(options.contextWindow, 0, 512, 2_000_000)) || undefined,
+    inferenceConcurrency:
+      options.inferenceConcurrency === undefined
+        ? undefined
+        : Math.round(clampNumber(options.inferenceConcurrency, 1, 1, INFERENCE_CONCURRENCY_MAX)),
     // Configuring embeddings with tool retrieval opts into automatic exposure:
     // the semantic path is what makes that mode cheap. An explicit "all" still
     // wins, and a setup without embeddings keeps the historical fail-open default.

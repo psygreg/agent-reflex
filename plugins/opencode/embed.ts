@@ -5,8 +5,17 @@
 // digest extraction, skill matching, loop-output similarity, memory and
 // supersession, semantic search and the semantic answer cache.
 
-import { EMBEDDINGS_TIMEOUT_MS, SEMANTIC_CACHE_TTL_MS } from "./provider";
+import {
+  EMBEDDINGS_LOCAL_MAX_BATCH,
+  EMBEDDINGS_LOCAL_MAX_INPUT_CHARS,
+  EMBEDDINGS_MAX_BATCH,
+  EMBEDDINGS_MAX_INPUT_CHARS,
+  EMBEDDINGS_TIMEOUT_MS,
+  SEMANTIC_CACHE_TTL_MS,
+  isLocalHost,
+} from "./provider";
 import type { EffortLevel, EmbeddingsConfig, SystemOneConfig } from "./provider";
+import { sharedInferenceGate } from "./runtime";
 import {
   COMPACT_SCORE_MAX_CHARS,
   MEMORY_FORGET_TOOL,
@@ -19,19 +28,17 @@ import {
 } from "./decision";
 import type { LoopCall, LoopCandidate, SkillCandidate, ToolExposurePlan } from "./decision";
 
-export const EMBEDDINGS_MAX_BATCH = 16;
-// One shared limit across every feature. Each feature call previously ran up to
-// four workers, so several features starting together could open ~20 requests
-// against a small local embeddings server. A shared small limit keeps parallel
-// indexing responsive without exhausting the server's slots.
-export const EMBEDDINGS_MAX_CONCURRENT_REQUESTS = 3;
-export const EMBEDDINGS_MAX_INPUT_CHARS = 8_000;
+// One shared limit across every feature. A laptop runs the embeddings and
+// decision models on the same memory; the shared inference gate serializes
+// requests when both endpoints are local, and this client keeps each batch
+// small enough that one request cannot dominate memory.
+export const EMBEDDINGS_PREFETCH_MAX_TEXTS = 24;
 // Transient vectors (prompts, history, loop outputs, search chunks) are bounded
 // tightly; stable document vectors (tool/skill descriptions, exemplars, memory
 // chunks, digest buckets) get a separate, larger cache so indexing or a long
 // session cannot evict metadata that is reused on every request.
-export const EMBEDDINGS_CACHE_MAX = 8_000;
-export const EMBEDDINGS_STABLE_CACHE_MAX = 20_000;
+export const EMBEDDINGS_CACHE_MAX = 2_000;
+export const EMBEDDINGS_STABLE_CACHE_MAX = 8_000;
 // A failed endpoint is not hammered on every model call: after a failure the
 // client waits this long before trying again. Retrieval then fails open.
 export const EMBEDDINGS_RETRY_MS = 30_000;
@@ -42,6 +49,12 @@ export const MEMORY_CHUNK_CHARS = 900;
 export const MEMORY_FACT_MAX_CHARS = 500;
 export const MEMORY_MAX_CHUNKS = 2_000;
 export const MEMORY_MAX_FILE_BYTES = 2 * 1024 * 1024;
+// Retrieval reads at most the most recent chunks of each memory file. The file
+// itself can still hold thousands, but one request never embeds the whole file
+// on a laptop; the model is told the file is available when it needs older
+// facts.
+export const MEMORY_RETRIEVAL_MAX_CHUNKS = 400;
+export const USER_MEMORY_RETRIEVAL_MAX_CHUNKS = 200;
 // Automatic capture independent of compaction. A long single-turn agent loop
 // (one user message, dozens of tool continuations) never reaches the
 // compaction path, but it still has durable facts worth memory. The capture
@@ -223,6 +236,10 @@ export const SEARCH_CHUNK_OVERLAP_LINES = 8;
 export const SEARCH_DEFAULT_TOP_K = 6;
 export const SEARCH_MAX_TOP_K = 20;
 export const SEARCH_INDEX_TTL_MS = 60 * 1_000;
+// One search must not queue an unbounded indexing run on a laptop. Each
+// refresh embeds at most this many new chunks; the index continues on the next
+// search instead of blocking on the whole repository at once.
+export const SEARCH_INDEX_MAX_CHUNKS_PER_REFRESH = 48;
 // ============ EMBEDDINGS CLIENT ============
 // One small OpenAI-compatible client shared by every semantic feature. Vectors
 // are L2-normalized on arrival, so cosine similarity is a plain dot product.
@@ -262,8 +279,8 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return dot;
 }
 
-export function embeddingInput(text: string): string {
-  return String(text ?? "").replace(/\s+/g, " ").trim().slice(0, EMBEDDINGS_MAX_INPUT_CHARS);
+export function embeddingInput(text: string, maxChars = EMBEDDINGS_MAX_INPUT_CHARS): string {
+  return String(text ?? "").replace(/\s+/g, " ").trim().slice(0, Math.max(32, Math.floor(maxChars)));
 }
 
 export type EmbeddingStableSelector = boolean | ((text: string, index: number) => boolean);
@@ -297,36 +314,21 @@ export function createEmbeddingClient(
   const stableCache = new Map<string, number[]>();
   const transientLimit = Math.max(1, Math.floor(cacheLimits.transient ?? EMBEDDINGS_CACHE_MAX));
   const stableLimit = Math.max(1, Math.floor(cacheLimits.stable ?? EMBEDDINGS_STABLE_CACHE_MAX));
+  const local = isLocalHost(config.baseURL);
+  const batchSize = Math.max(
+    1,
+    Math.floor(config.batchSize ?? (local ? EMBEDDINGS_LOCAL_MAX_BATCH : EMBEDDINGS_MAX_BATCH)),
+  );
+  const maxInputChars = Math.max(
+    256,
+    Math.floor(
+      config.maxInputChars ?? (local ? EMBEDDINGS_LOCAL_MAX_INPUT_CHARS : EMBEDDINGS_MAX_INPUT_CHARS),
+    ),
+  );
   // Texts currently being embedded. Concurrent features routinely ask for the
   // same query (complexity, tool retrieval, memory, skills), so sharing the
   // in-flight promise prevents duplicate requests before the result is cached.
   const pending = new Map<string, Promise<number[] | null>>();
-  // Global request semaphore. The per-call worker count is not enough because
-  // independent features start their own batches in parallel.
-  let activeRequests = 0;
-  const requestWaiters: Array<() => void> = [];
-  const acquireRequestSlot = async (): Promise<void> => {
-    if (activeRequests < EMBEDDINGS_MAX_CONCURRENT_REQUESTS) {
-      activeRequests++;
-      return;
-    }
-    await new Promise<void>((resolve) => requestWaiters.push(resolve));
-    // A released slot is transferred directly to this waiter, so activeRequests
-    // already includes it and must not be incremented again.
-  };
-  const releaseRequestSlot = (): void => {
-    const next = requestWaiters.shift();
-    if (next) next();
-    else activeRequests--;
-  };
-  const withRequestSlot = async <T>(task: () => Promise<T>): Promise<T> => {
-    await acquireRequestSlot();
-    try {
-      return await task();
-    } finally {
-      releaseRequestSlot();
-    }
-  };
   let resolvedModel: string | undefined = config.model;
   let modelDiscovery: Promise<string | undefined> | null = null;
   let unavailableUntil = 0;
@@ -428,7 +430,7 @@ export function createEmbeddingClient(
 
   const embed = async (texts: string[], options?: EmbeddingOptions): Promise<Array<number[] | null>> => {
     if (texts.length === 0) return [];
-    const prepared = texts.map(embeddingInput);
+    const prepared = texts.map((text) => embeddingInput(text, maxInputChars));
     const keys = prepared.map((text) => (text ? hashText(text) : ""));
     const stableByKey = new Map<string, boolean>();
     const isStable = (text: string, index: number): boolean =>
@@ -476,14 +478,16 @@ export function createEmbeddingClient(
     }
 
     const batches: Array<Array<[string, string]>> = [];
-    for (let offset = 0; offset < newEntries.length; offset += EMBEDDINGS_MAX_BATCH) {
-      batches.push(newEntries.slice(offset, offset + EMBEDDINGS_MAX_BATCH));
+    for (let offset = 0; offset < newEntries.length; offset += batchSize) {
+      batches.push(newEntries.slice(offset, offset + batchSize));
     }
 
-    // Register every batch and its per-key promises before waiting, so a
-    // concurrent embed() that asks for one of these texts joins the request.
+    // Every request goes through the shared gate, which caps total in-flight
+    // inference across both models and lets decision checks take priority.
     const batchPromises = batches.map((batch) => {
-      const request = withRequestSlot(() => requestBatch(batch.map(([, text]) => text)));
+      const request = sharedInferenceGate.run("embedding", () =>
+        requestBatch(batch.map(([, text]) => text)),
+      );
       const settled = request.then((vectors) => {
         vectors.forEach((vector, i) => {
           if (vector) remember(batch[i][0], vector, stableByKey.get(batch[i][0]) ?? false);
@@ -1473,6 +1477,8 @@ export interface MemoryRetrievalOptions {
   topK: number;
   minScore: number;
   maxChars: number;
+  // Most recent chunks considered. Omitted means every parsed chunk.
+  maxChunks?: number;
   intro: string;
   removalTool: string;
   label: string;
@@ -1487,8 +1493,12 @@ export async function retrieveMemoryFile(
   prompt: string,
   options: MemoryRetrievalOptions,
 ): Promise<string> {
-  const chunks = await readMemoryFileChunks(file);
-  if (chunks.length === 0) return "";
+  const allChunks = await readMemoryFileChunks(file);
+  if (allChunks.length === 0) return "";
+  const chunks =
+    options.maxChunks && allChunks.length > options.maxChunks
+      ? allChunks.slice(-options.maxChunks)
+      : allChunks;
 
   const vectors = await client.embed(
     [prompt, ...chunks.map(memoryChunkEmbeddingText)],
@@ -1536,6 +1546,7 @@ export async function retrieveProjectMemory(
     topK: cfg.memoryTopK,
     minScore: cfg.memoryMinScore,
     maxChars: MEMORY_MAX_CHARS,
+    maxChunks: MEMORY_RETRIEVAL_MAX_CHUNKS,
     intro:
       "[Long-term project memory] Relevant facts recorded in .ai/LONGTERM.md for this project " +
       "(retrieved for this request; the file is available if you need more):",
@@ -1558,6 +1569,7 @@ export async function retrieveUserMemory(
     topK: config.userMemoryTopK,
     minScore: config.userMemoryMinScore,
     maxChars: MEMORY_MAX_CHARS,
+    maxChunks: USER_MEMORY_RETRIEVAL_MAX_CHUNKS,
     intro:
       "[User preference memory] Standing preferences recorded in USER_REFLEX.md, shared across every project and task " +
       `(retrieved for this request; the full file is available if you need more). ${USER_MEMORY_PRECEDENCE_NOTE}` +
@@ -2146,6 +2158,10 @@ export interface SearchIndexState {
   builtAt: number;
   building: Promise<void> | null;
   totalChars: number;
+  // A partial index was built to keep one search from queueing hundreds of
+  // embedding batches. The next search continues indexing instead of waiting
+  // for the TTL to expire.
+  incomplete: boolean;
 }
 
 export const searchIndexes = new Map<string, SearchIndexState>();
@@ -2243,14 +2259,14 @@ export function chunkSearchText(content: string): Array<{ start: number; end: nu
 export async function refreshSearchIndex(root: string, client: EmbeddingClient): Promise<SearchIndexState> {
   let state = searchIndexes.get(root);
   if (!state) {
-    state = { root, files: new Map(), builtAt: 0, building: null, totalChars: 0 };
+    state = { root, files: new Map(), builtAt: 0, building: null, totalChars: 0, incomplete: true };
     searchIndexes.set(root, state);
   }
   if (state.building) {
     await state.building;
     return state;
   }
-  if (Date.now() - state.builtAt < SEARCH_INDEX_TTL_MS) return state;
+  if (!state.incomplete && Date.now() - state.builtAt < SEARCH_INDEX_TTL_MS) return state;
 
   const current = state;
   current.building = (async () => {
@@ -2264,9 +2280,11 @@ export async function refreshSearchIndex(root: string, client: EmbeddingClient):
       chunks: Array<{ start: number; end: number; text: string }>;
     }> = [];
     let totalChars = 0;
+    let pendingChunks = 0;
+    let partial = false;
 
     // Phase 1: reuse unchanged files, read/chunk changed ones. No embedding
-    // call yet, so the whole new corpus can go out in one bounded batch.
+    // call yet, so the new corpus can be bounded before it goes out.
     for (const [relativePath, info] of discovered) {
       if (totalChars >= SEARCH_TOTAL_CHARS) break;
       const cached = current.files.get(relativePath);
@@ -2287,14 +2305,23 @@ export async function refreshSearchIndex(root: string, client: EmbeddingClient):
       if (content.includes("\0")) continue; // binary data with a text extension
       const chunks = chunkSearchText(content);
       if (chunks.length === 0) continue;
+      // Stop adding new files once this refresh has enough new chunks. Files
+      // already cached stay in the index; the rest are picked up by the next
+      // search, so one query never queues the whole repository.
+      if (pending.length > 0 && pendingChunks + chunks.length > SEARCH_INDEX_MAX_CHUNKS_PER_REFRESH) {
+        partial = true;
+        break;
+      }
       const chars = chunks.reduce((n, chunk) => n + chunk.text.length, 0);
       if (totalChars + chars > SEARCH_TOTAL_CHARS) continue;
       pending.push({ relativePath, mtimeMs: info.mtimeMs, size: info.size, chunks });
+      pendingChunks += chunks.length;
       totalChars += chars;
     }
 
-    // Phase 2: embed every new chunk in one call. The client batches and runs
-    // a few requests in parallel, so first-use indexing stays responsive.
+    // Phase 2: embed this refresh's new chunks in one call. The client batches
+    // them and the shared gate keeps only one model request in flight on a
+    // local laptop.
     if (pending.length > 0) {
       const documents: string[] = [];
       for (const file of pending) {
@@ -2319,9 +2346,12 @@ export async function refreshSearchIndex(root: string, client: EmbeddingClient):
 
     current.files = nextFiles;
     current.totalChars = totalChars;
+    current.incomplete = partial;
     current.builtAt = Date.now();
     const chunkCount = [...nextFiles.values()].reduce((n, file) => n + file.chunks.length, 0);
-    console.log(`[System One Search]: Index ready: ${nextFiles.size} files, ${chunkCount} chunks.`);
+    console.log(
+      `[System One Search]: Index ready: ${nextFiles.size} files, ${chunkCount} chunks${partial ? " (partial; more on the next search)" : ""}.`,
+    );
   })().finally(() => {
     current.building = null;
   });
@@ -2396,6 +2426,9 @@ export async function semanticSearchProject(
   return (
     `[semantic_search] ${output.length} closest chunk(s) for "${trimmedQuery}":\n\n` +
     output.join("\n\n") +
+    (state.incomplete
+      ? "\n\nThe project index is still being built in bounded batches; repeat the search later for full coverage."
+      : "") +
     "\n\nFor exact identifiers, prefer grep; for whole files, use read."
   );
 }
