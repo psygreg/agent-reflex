@@ -276,6 +276,83 @@ export function latestUserPromptKey(messages: any[]): string {
 // When the primary model rejects the request (e.g. a limited-time free model
 // window closes) and a fallbackModel is configured, the question is retried
 // once on the same endpoint and key.
+//
+// ---- CLASSIFIER CIRCUIT BREAKER ----
+// A failed primary model is not retried on every subsequent safety check. It is
+// skipped for a short cooldown and traffic goes straight to the fallback (when
+// one is configured); after the cooldown the primary is probed again. This
+// reduces duplicate timeouts without changing fail-open behavior.
+export const SYSTEMONE_MODEL_FAILURE_COOLDOWN_MS = 60_000;
+const modelCircuitOpenUntil = new Map<string, number>();
+
+function modelCircuitKey(config: SystemOneConfig, model: string): string {
+  return `${config.baseURL}\u0000${model}`;
+}
+
+function isModelCircuitOpen(config: SystemOneConfig, model: string): boolean {
+  const until = modelCircuitOpenUntil.get(modelCircuitKey(config, model));
+  return typeof until === "number" && until > Date.now();
+}
+
+// Returns true only when the breaker transitions from closed to open, so the
+// warning is logged once per outage instead of on every check.
+function tripModelCircuit(config: SystemOneConfig, model: string): boolean {
+  const key = modelCircuitKey(config, model);
+  const now = Date.now();
+  const until = modelCircuitOpenUntil.get(key);
+  if (typeof until === "number" && until > now) return false;
+  modelCircuitOpenUntil.set(key, now + SYSTEMONE_MODEL_FAILURE_COOLDOWN_MS);
+  return true;
+}
+
+function resetModelCircuit(config: SystemOneConfig, model: string): void {
+  modelCircuitOpenUntil.delete(modelCircuitKey(config, model));
+}
+
+async function withModelFallback<T>(
+  config: SystemOneConfig,
+  isUsable: (value: T | null) => boolean,
+  run: (model: string) => Promise<T | null>,
+): Promise<T | null> {
+  if (!isModelCircuitOpen(config, config.model)) {
+    try {
+      const value = await run(config.model);
+      if (isUsable(value)) {
+        resetModelCircuit(config, config.model);
+        return value;
+      }
+    } catch {
+      // fall through to the breaker/fallback
+    }
+    const tripped = tripModelCircuit(config, config.model);
+    if (
+      tripped &&
+      config.fallbackModel &&
+      config.fallbackModel !== config.model &&
+      !isModelCircuitOpen(config, config.fallbackModel)
+    ) {
+      console.warn(
+        `[System One]: Classifier model "${config.model}" unavailable; using "${config.fallbackModel}" for ${Math.round(SYSTEMONE_MODEL_FAILURE_COOLDOWN_MS / 1000)}s.`,
+      );
+    }
+  }
+
+  const fallback = config.fallbackModel;
+  if (!fallback || fallback === config.model || isModelCircuitOpen(config, fallback)) return null;
+
+  try {
+    const value = await run(fallback);
+    if (isUsable(value)) {
+      resetModelCircuit(config, fallback);
+      return value;
+    }
+  } catch {
+    // fall through to tripping the fallback breaker
+  }
+  tripModelCircuit(config, fallback);
+  return null;
+}
+
 export async function askSystemOne(config: SystemOneConfig, state: string, question: string): Promise<number | null> {
   const budget = await systemOneBudget(config);
   let fittedState = truncateClassifierText(state, budget.stateChars);
@@ -320,23 +397,7 @@ export async function askSystemOne(config: SystemOneConfig, state: string, quest
     return Number.isFinite(value) ? Math.min(Math.max(value, 0), 1) : null;
   };
 
-  let answer: number | null;
-  try {
-    answer = await ask(config.model);
-  } catch {
-    answer = null;
-  }
-  if (answer !== null) return answer;
-
-  if (config.fallbackModel && config.fallbackModel !== config.model) {
-    console.warn(`[System One]: Classifier model "${config.model}" unavailable, retrying with "${config.fallbackModel}".`);
-    try {
-      return await ask(config.fallbackModel);
-    } catch {
-      return null;
-    }
-  }
-  return null;
+  return withModelFallback(config, (value) => value !== null, ask);
 }
 
 // Batched System One query: one request carrying a question per decision id, so
@@ -395,21 +456,12 @@ export async function askSystemOneMany(config: SystemOneConfig, state: string, q
     return out;
   };
 
-  try {
-    const primary = await ask(config.model);
-    if (primary && Object.keys(primary).length > 0) return primary;
-  } catch {
-    // fall through to the fallback model
-  }
-
-  if (config.fallbackModel && config.fallbackModel !== config.model) {
-    try {
-      return (await ask(config.fallbackModel)) ?? {};
-    } catch {
-      return {};
-    }
-  }
-  return {};
+  const answers = await withModelFallback(
+    config,
+    (value) => Boolean(value && Object.keys(value).length > 0),
+    ask,
+  );
+  return answers ?? {};
 }
 
 // Splits a question set into requests that fit the classifier's context window.

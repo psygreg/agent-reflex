@@ -40,7 +40,9 @@ The plugin uses two local or remote models:
   llama.cpp (0.6+)/Ollama (0.35+)/LM Studio (0.4.26+), or TypeSafe's Jev through
   the TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen or OpenCode
   Go all serve that shape. A `fallbackModel` option retries the classifier when
-  the primary model rejects requests.
+  the primary model rejects requests, and a failed primary is skipped for a
+  60-second circuit so safety checks go straight to the fallback instead of
+  repeating timeouts.
 
 Every classifier request is fitted to the decision model's context window
 (`contextWindow` option, `/models` discovery on local endpoints, or a

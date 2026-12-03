@@ -128,6 +128,12 @@ export const COMPLEXITY_SIMPLE_MARGIN = 0.06;
 export const COMPLEXITY_HIGH_MARGIN = 0.05;
 export const COMPLEXITY_MIN_SIMILARITY = 0.45;
 
+// Stable embedding texts for complexity. Kept as one helper so the request-level
+// prefetch uses exactly the same strings as the classifier.
+export function complexityEmbeddingTexts(): string[] {
+  return COMPLEXITY_LEVELS.flatMap((level) => COMPLEXITY_EXEMPLARS[level]);
+}
+
 // History relevance: how close an old message must be to the current request
 // to be preserved verbatim. Tuned on Qwen3 embeddings: on-topic decisions land
 // around 0.7, related context around 0.45, unrelated chatter below 0.3.
@@ -278,6 +284,9 @@ export interface EmbeddingClient {
   readonly config: EmbeddingsConfig;
   embed(texts: string[], options?: EmbeddingOptions): Promise<Array<number[] | null>>;
   embedOne(text: string, options?: EmbeddingOptions): Promise<number[] | null>;
+  // Starts an embedding request and discards the result. A later embed() for
+  // the same texts joins the in-flight request or hits the cache.
+  prefetch(texts: string[], options?: EmbeddingOptions): void;
 }
 
 export function createEmbeddingClient(
@@ -519,6 +528,11 @@ export function createEmbeddingClient(
       const results = await embed([text], options);
       return results[0] ?? null;
     },
+    prefetch(texts: string[], options?: EmbeddingOptions): void {
+      // The shared client already coalesces identical in-flight texts and caches
+      // results; the caller does not need the vectors yet.
+      void embed(texts, options).catch(() => undefined);
+    },
   };
 }
 
@@ -587,6 +601,12 @@ export async function classifyComplexitySemantically(
   return { level, confidence: margin };
 }
 
+// Exact text embedded for an old history message. Shared by ranking and prefetch.
+export function historyEmbeddingText(message: any, maxChars = COMPACT_SCORE_MAX_CHARS): string {
+  const text = proseOfMessage(message) || contentToText(message?.content);
+  return `${String(message?.role ?? "unknown").toUpperCase()}: ${text.slice(0, maxChars)}`;
+}
+
 // Ranks older prose messages by their cosine similarity to the current request.
 // Returns null when the embeddings endpoint could not score the whole set, so
 // the caller can fail open (preserve up to the cap) instead of treating missing
@@ -602,10 +622,7 @@ export async function rankHistoryMessages(
   const trimmedQuery = query.trim();
   if (!trimmedQuery) return scores;
 
-  const documents = messages.map((message) => {
-    const text = proseOfMessage(message) || contentToText(message?.content);
-    return `${String(message?.role ?? "unknown").toUpperCase()}: ${text.slice(0, maxChars)}`;
-  });
+  const documents = messages.map((message) => historyEmbeddingText(message, maxChars));
   const vectors = await client.embed([trimmedQuery, ...documents]);
   const queryVector = vectors[0];
   if (!queryVector) return null;
@@ -616,6 +633,12 @@ export async function rankHistoryMessages(
     if (vector) scores.set(historyMessageKey(message), cosineSimilarity(queryVector, vector));
   });
   return scores;
+}
+
+// Exact text used to represent a skill. Shared by scoring and prefetch.
+export function skillEmbeddingDocument(skill: SkillCandidate): string {
+  const description = String(skill.description ?? "").replace(/\s+/g, " ").trim();
+  return `${skill.id}: ${description || "(no description)"}`.slice(0, 1_600);
 }
 
 // Scores a skill catalog against the opening task. The skill's own description
@@ -630,10 +653,7 @@ export async function selectSkillsSemantically(
   const query = prompt.trim();
   if (!query) return scores;
 
-  const documents = skills.map((skill) => {
-    const description = String(skill.description ?? "").replace(/\s+/g, " ").trim();
-    return `${skill.id}: ${description || "(no description)"}`.slice(0, 1_600);
-  });
+  const documents = skills.map(skillEmbeddingDocument);
   const vectors = await client.embed([query, ...documents], {
     stable: (_text, index) => index > 0,
   });
@@ -1430,6 +1450,25 @@ export async function readProjectMemory(root: string | undefined): Promise<LongT
   return readMemoryFileChunks(`${dir}/LONGTERM.md`);
 }
 
+// Exact text embedded for a memory chunk. Shared by retrieval and prefetch.
+export function memoryChunkEmbeddingText(chunk: LongTermChunk): string {
+  return `${chunk.title}\n${chunk.text}`;
+}
+
+// Stable document texts for the request-level prefetch. The actual retrieval
+// still reads the same cached chunk list, so this is a cheap stat/read.
+export async function projectMemoryEmbeddingTexts(root: string | undefined): Promise<string[]> {
+  const chunks = await readProjectMemory(root);
+  return (chunks ?? []).map(memoryChunkEmbeddingText);
+}
+
+export async function userMemoryEmbeddingTexts(config: EmbeddingsConfig): Promise<string[]> {
+  if (!config.userMemory) return [];
+  const file = await resolveUserMemoryFile(config);
+  const chunks = await readMemoryFileChunks(file);
+  return chunks.map(memoryChunkEmbeddingText);
+}
+
 export interface MemoryRetrievalOptions {
   topK: number;
   minScore: number;
@@ -1452,7 +1491,7 @@ export async function retrieveMemoryFile(
   if (chunks.length === 0) return "";
 
   const vectors = await client.embed(
-    [prompt, ...chunks.map((chunk) => `${chunk.title}\n${chunk.text}`)],
+    [prompt, ...chunks.map(memoryChunkEmbeddingText)],
     { stable: (_text, index) => index > 0 },
   );
   const promptVector = vectors[0];
@@ -2376,6 +2415,13 @@ export interface SemanticToolSelection {
   failed: boolean;
 }
 
+// Exact text used to represent a tool. Shared by retrieval and the request
+// prefetch so both hit the same cache entry.
+export function toolEmbeddingDocument(name: string, tools: Record<string, any>): string {
+  const description = String(tools?.[name]?.description ?? "").replace(/\s+/g, " ").trim();
+  return `${name}: ${description || "(no description)"}`.slice(0, 1_200);
+}
+
 export async function selectToolsSemantically(
   client: EmbeddingClient,
   tools: Record<string, any>,
@@ -2387,10 +2433,7 @@ export async function selectToolsSemantically(
   const keep = new Set<string>();
   if (candidates.length === 0 || !prompt.trim()) return { scores, keep, failed: false };
 
-  const documents = candidates.map((name) => {
-    const description = String(tools?.[name]?.description ?? "").replace(/\s+/g, " ").trim();
-    return `${name}: ${description || "(no description)"}`.slice(0, 1_200);
-  });
+  const documents = candidates.map((name) => toolEmbeddingDocument(name, tools));
 
   let promptVector: number[] | null = null;
   let toolVectors: Array<number[] | null> = [];

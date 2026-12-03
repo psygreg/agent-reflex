@@ -27,7 +27,7 @@ OpenCode Go's Jev is opt-in: select `provider: "opencode-go"` (model `jev-1.14`)
 - **Embedding-driven tool dispatch** (`reflex_run`): an optional fallback for when the model cannot decide which underlying tool a task needs. It narrows the pool by schema fit, picks the closest tool by meaning, runs it and returns its real output. The shell guardrail still runs before dispatching a shell-like tool
 - **Embedding-driven stuck-loop detection**: after each completed tool call the plugin fingerprints the call and its result. Identical arguments with identical output are flagged deterministically; a repeated call whose output varies is first checked with a cheap local token comparison, and only ambiguous outputs are compared by embedding. Near-identical outputs trigger the same "change approach" warning. Detection is conservative, delivered once per loop and repeated only if the loop persists
 - **Syntax checks**: after `edit` / `write`, language parsers check the file (TypeScript/JavaScript, JSON, Bash, Python, Ruby, PHP, Perl, Lua, Go), with one retry and then an ask-the-user stop. No classifier call is involved
-- **Shell guardrail**: blocks commands that may damage a repository or remove files without backup; the same check runs before `reflex_run` dispatches a shell-like tool. An exact command's numeric danger score is cached, so repeated test/build/status commands skip the classifier; a failure is still fail-open. This is the only hard block in the plugin, and it fails open when the classifier cannot answer
+- **Shell guardrail**: blocks commands that may damage a repository or remove files without backup; the same check runs before `reflex_run` dispatches a shell-like tool. An exact command's numeric danger score is cached, so repeated test/build/status commands skip the classifier; a failed classifier trips a 60-second circuit and uses the configured fallback, if any. This is the only hard block in the plugin, and it fails open when no classifier can answer
 - **Classifier context-window safety**: every System One request (state plus questions) is fitted to the decision model's context window. The window is read from the `contextWindow` option when set, otherwise discovered once from `<baseURL>/models` on local/LAN endpoints, with a conservative fallback. Batches split by serialized request size, not only by question count, and oversized individual questions are truncated instead of overflowing the model
 
 ### Embeddings
@@ -83,7 +83,9 @@ Feature switches and tuning (defaults in parentheses):
 The semantic path fails open: if the endpoint is down, tool exposure keeps
 every tool, history is preserved within the cap, complexity stays at medium,
 memory injects nothing, `semantic_search` says so, and the answer cache simply
-misses. In a repository with a `.ai/` directory, `.ai/LONGTERM.md` is created
+misses. On a new user request, the query and its stable documents are prefetched
+in one shared batch; the individual features then join that in-flight work or
+the cache instead of opening competing requests. In a repository with a `.ai/` directory, `.ai/LONGTERM.md` is created
 automatically; the cross-project `USER_REFLEX.md` is created at its configured
 location even outside a repository. The semantic answer cache lives in plugin
 memory and is cleared when OpenCode restarts.
