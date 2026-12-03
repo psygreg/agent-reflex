@@ -22,7 +22,7 @@ The runtime plugin is a small set of ESM modules loaded directly by OpenCode thr
 | Semantic search | `semantic_search` tool call | Embeddings top-k | Returns the closest code/docs chunks with file paths and line ranges |
 | Semantic answer cache | Opening turn of a conversation | Embeddings near-duplicate check | Returns a stored plain-text answer without contacting the provider; off by default |
 | `reflex_run` dispatch | Model calls the fallback tool | Deterministic schema fit, then embedding similarity | Runs the real underlying tool and feeds its output back |
-| Shell guardrail | Permission evaluation for shell actions | One classifier `noul` danger score | Denies a command above the danger threshold |
+| Shell guardrail | Permission evaluation for shell actions | One cached classifier `noul` danger score per exact command | Denies a command above the danger threshold |
 | Edit checks | After `edit` / `write` | Parser output only | Appends syntax notes to the tool result |
 | Loop detection | After every completed tool call | Deterministic exact-repeat check, plus output-embedding similarity | Injects a warning that tells the model to change approach |
 
@@ -83,9 +83,10 @@ First model call of a user request (context hook):
   4. Start the embedding work in parallel:
        complexity nearest-exemplar classification + semantic tool retrieval
        + history relevance + project memory + user-preference memory + skill matching
+       (identical query texts share one in-flight embedding request)
   5. Await the embedding work, write verdicts into the request cache
   6. Compact history when it exceeds COMPACT_MIN_MESSAGES
-  7. Apply the level's maxTokens; add the confidence note on medium/high
+  7. Apply the level's maxTokens; add the confidence note on medium/high on the first model call only
   8. Inject skill suggestions, retrieved project and user-preference memory, and the one-shot project orientation note
   9. Apply tool exposure last, so it has the final word on event.tools
 
@@ -114,7 +115,7 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | Complexity / levels | `provider.ts`, `embed.ts` | `LEVEL_REQUEST`, `EffortLevel`, `classifyComplexitySemantically`, `COMPLEXITY_EXEMPLARS`, `hasUserEffortOverride`, `hasExplicitEffortOptions` | Maps a request to `simple`/`medium`/`high` by embedding nearest exemplars and detects user-selected variants or effort settings that must win |
 | Effort dialects | `provider.ts` | `parseGlmModel`, `parseMimoModel`, `parseGeminiModel`, `parseQwenModel`, `parseKimiModel`, `parseGrokModel`, `parseMiniMaxModel`, `applyZaiLevel`, `applyOpenAiLevel`, `applyMimoLevel`, `applyGeminiLevel`, `applyQwenLevel`, `applyKimiLevel`, `applyGrokLevel`, `applyMiniMaxLevel`, `applyEffortToRequest`, `isAnthropicMessagesEndpoint`, `isOpenRouterUrl`, `OPENCODE_GO_URL`, `detectBackend`, `detectLocalServer`, `LOCAL_EFFORT` | Detects the requested model's dialect and rewrites each primary request in the fields that model actually accepts |
 | Message utilities | `decision.ts` | `contentToText`, `proseOfMessage`, `isStructuralMessage`, `latestUserMessage`, `latestUserPromptKey`, `historyMessageKey`, `isFoldBlock`, `recentProseContext` | Normalizes transcript shapes and separates prose from tool/reasoning plumbing |
-| System One client | `decision.ts` | `askSystemOne`, `askSystemOneMany`, `askSystemOneManyChunked`, `createSystemOneDecisionBatcher` | Typed `noul` decision calls for safety/confidence, fallback model retry, 12 ms coalescing of parallel checks, and window-bounded batching |
+| System One client | `decision.ts` | `askSystemOne`, `askSystemOneMany`, `askSystemOneManyChunked`, `createSystemOneDecisionBatcher`, `commandDangerQuestion`, `createDangerScoreCache` | Typed `noul` decision calls for safety/confidence, fallback model retry, 12 ms coalescing of parallel checks, window-bounded batching and exact-command danger caching |
 | Classifier context budget | `decision.ts` | `SYSTEMONE_*`, `classifierContextWindow`, `systemOneBudget`, `truncateClassifierText` | Discovers the decision model's context window from `contextWindow` or `/models`, derives a character budget, truncates state/questions, and splits batches by serialized request size |
 | History compaction | `decision.ts`, `embed.ts` | `COMPACT_*`, `HistoryFoldState`, `preservedVerbatimCopy`, `withoutToolParts`, `dropOrphanToolParts`, `rankHistoryMessages`, `HISTORY_RELEVANCE_MIN_SCORE`, `buildHistoryDigest` | Incremental fold of old prose into a bounded digest and safe tool-call/result pairing; relevance and digest facts are embedding-selected |
 | Skill suggestions | `decision.ts`, `embed.ts` | `SkillCandidate`, `SkillSuggestion`, `selectSkillsSemantically`, `skillSuggestionLine`, `buildSkillSuggestionBlock`, `loadedSkillIds`, `skillToolArgs` | Scores the skill catalog against the opening prompt with embeddings and nudges only matches the model has not loaded |
@@ -123,7 +124,7 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | User memory | `provider.ts`, `decision.ts`, `embed.ts` | `USER_MEMORY_TOP_K`, `USER_MEMORY_MIN_SCORE`, `EmbeddingsConfig.userMemory*`, `USER_PREFERENCE_BUCKETS`, `buildUserPreferenceDigest`, `USER_REFLEX_HEADER`, `USER_REFLEX_FILENAME`, `USER_MEMORY_PRECEDENCE_NOTE`, `memoryFileOfPath`, `defaultUserMemoryFile`, `resolveUserMemoryFile`, `ensureUserMemoryFile`, `retrieveUserMemory`, `appendUserMemoryFacts`, `captureUserPreferences`, `scheduleUserMemoryCapture`, `forgetUserMemoryFact` | Cross-project `USER_REFLEX.md` preference memory: default Documents location, creation, preference-only digest from the user's own turns, retrieval without any project/.ai gate, and removal |
 | Memory maintenance | `embed.ts` | `MemoryUnit`, `parseMemoryUnits`, `removeMemoryUnits`, `closestMemoryUnits`, `forgetProjectMemoryFact`, `forgetUserMemoryFact`, `pruneSupersededMemoryFacts`, `MEMORY_SUPERSEDE_*`, `MemoryWriteContext`, `MemoryWriteResult`, `MemoryForgetOutcome` | Line-preserving fact removal, the `reflex_forget` / `reflex_forget_user` paths with semantic candidates, and embedding-plus-language supersession on explicit writes |
 | Semantic search | `embed.ts` | `SEARCH_*`, `isSearchableFile`, `walkSearchableProject`, `chunkSearchText`, `refreshSearchIndex`, `semanticSearchProject` | Incremental in-memory index over project text with credential/vendor filtering |
-| Embeddings client | `embed.ts` | `hashText`, `normalizeVector`, `cosineSimilarity`, `embeddingInput`, `createEmbeddingClient` | OpenAI-compatible `POST <baseURL>/embeddings` client with model discovery, batching, caching and cooldown |
+| Embeddings client | `embed.ts` | `hashText`, `normalizeVector`, `cosineSimilarity`, `embeddingInput`, `createEmbeddingClient`, `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` | OpenAI-compatible `POST <baseURL>/embeddings` client with model discovery, batching, in-flight text coalescing, a global concurrency cap, caching and cooldown |
 | Semantic cache | `embed.ts` | `SEMANTIC_CACHE_*`, `SemanticCacheEntry`, `cachedRequestInfo`, `syntheticGenerateResult`, `syntheticTextStream`, `wrapLanguageModelWithSemanticCache` | Opening-turn near-duplicate answer reuse through the AISDK language-model wrapper |
 | Tool exposure | `decision.ts`, `embed.ts` | `TOOL_CORE`, `ToolExposurePlan`, `planToolExposure`, `restoreToolExposure`, `SemanticToolSelection`, `selectToolsSemantically`, `applySemanticToolExposure` | Keeps the core, judges long-tail tools by embedding top-k, and restores the captured snapshot on demand |
 | `reflex_run` dispatch | `decision.ts`, `index.ts` | `ToolCandidate`, `fitTools`, `inferPropsFromDescription`, `buildArgsFromSchema`, `renderToolOutput`, `truncateOutput`, `isDangerousCommandGuarded` | Schema-fit selection, embedding tie-break, guardrail, dispatch and output rendering; `index.ts` registers the tool |
@@ -179,6 +180,7 @@ All classifier traffic uses the same wire shape:
 - `askSystemOne` and `askSystemOneMany` retry once with `fallbackModel` when the primary model gives no usable answer. A `null` or an omitted id is the fail-open signal; callers never treat silence as "no".
 - `askSystemOneManyChunked` splits batches by **both** the 32-question cap and the serialized request size, so a small local model never receives an oversized prompt.
 - `createSystemOneDecisionBatcher` coalesces independent checks that arrive within 12 ms (parallel permissions and confidence checks) into one question set.
+- `createDangerScoreCache` caches the numeric danger score of an exact command text, shares concurrent checks for the same command, and is used by both the permission guardrail and `reflex_run`; `null` (classifier unavailable) is never cached.
 - `createOpenCodeGoTokenProvider` is attached only for `provider: "opencode-go"`; it reads the active `opencode` / `opencode-go` connection credential and caches it until just before expiry. An explicit `apiKey` still wins.
 - Request timeout is 20 seconds.
 
@@ -252,7 +254,7 @@ Automatic exposure is embedding-only. Each candidate is represented by its name 
 
 ## 10. Safety, edit checks and loop guard
 
-**Shell guardrail.** For `bash` / `shell` / `terminal` permission actions, the plugin asks one `noul` danger question and denies the action when the score is above `0.75`. A classifier error leaves the command allowed (fail-open); the guardrail itself is the only hard block in the plugin. `reflex_run` runs the same check before dispatching a shell-like tool.
+**Shell guardrail.** For `bash` / `shell` / `terminal` permission actions, the plugin asks one `noul` danger question and denies the action when the score is above `0.75`. Exact command texts reuse their cached numeric score, including the same check from `reflex_run`; a `null` (classifier unavailable) is retried next time. A classifier error leaves the command allowed (fail-open); the guardrail itself is the only hard block in the plugin. `reflex_run` runs the same check before dispatching a shell-like tool.
 
 **Edit checks.** After `edit` or `write`, the plugin locates the file and checks it with the first available parser: TypeScript's `transpileModule` for TS/JS, `JSON.parse` for JSON, `bash -n`, `python3 -m py_compile`, `ruby -c`, `php -l`, `perl -c`, `luac -p` or `gofmt -e` for other extensions. Parser errors are appended to the tool result. There is no semantic bug-score classifier call anymore. The first failure appends a one-retry instruction; the second appends a stop-and-ask-the-user instruction and resets the counter. A successful check clears the counter.
 
@@ -262,7 +264,7 @@ Automatic exposure is embedding-only. Each candidate is represented by its name 
 
 All semantic features share one client; the orchestration features are inert unless `embeddings` is configured.
 
-- **Client.** `POST <baseURL>/embeddings` with `{ model, input }`, OpenAI-compatible. If `model` is omitted, the first id from `GET <baseURL>/models` is used. Vectors are L2-normalized, cached by text hash (up to 8,000 entries), batched 16 at a time with up to four requests in flight, and capped at 8,000 input characters. After a failure the client waits 30 seconds before retrying; retrieval then contributes nothing.
+- **Client.** `POST <baseURL>/embeddings` with `{ model, input }`, OpenAI-compatible. If `model` is omitted, the first id from `GET <baseURL>/models` is used. Vectors are L2-normalized, cached by text hash (up to 8,000 entries), batched 16 at a time, and capped at 8,000 input characters. Concurrent calls for the same text share one in-flight request, and a global semaphore caps the whole client at four concurrent HTTP requests. After a failure the client waits 30 seconds before retrying; retrieval then contributes nothing.
 - **Complexity.** `classifyComplexitySemantically` embeds the request and the curated exemplar set, takes the mean of the two closest exemplars per tier, and requires a clear margin before choosing simple or high; otherwise the level is medium. The exemplar vectors are cached by the client, so a repeat request costs one new embedding.
 - **History relevance and digest.** `rankHistoryMessages` embeds the request query and each old prose message; scores below 0.35 are folded. `buildHistoryDigest` splits folded prose into sentences, narrows each bucket by keyword, embeds the candidates and bucket descriptions, and picks the closest sentence per bucket. A partial embedding failure returns `cacheable: false`, so the fold buffer is retained.
 - **Skill suggestions.** `selectSkillsSemantically` embeds the opening prompt and each skill's description; matches at or above 0.5 are suggested (max 3). A failed selection leaves the one-shot check pending for the next prompt.

@@ -36,6 +36,7 @@ import {
   buildSkillSuggestionBlock,
   clipChars,
   contentToText,
+  createDangerScoreCache,
   createRequestDecisionCache,
   createSystemOneDecisionBatcher,
   dropOrphanToolParts,
@@ -267,6 +268,9 @@ export default Plugin.define({
 
     console.log(`[System One Orchestrator]: Initialized (${config.model} @ ${config.baseURL}), monitoring context...`);
     const askSystemOneQueued = createSystemOneDecisionBatcher(config);
+    // Exact shell-command verdicts are shared between the permission guardrail
+    // and reflex_run. Repeated commands in a test/build loop skip the classifier.
+    const commandDangerScore = createDangerScoreCache((state, question) => askSystemOneQueued(state, question));
 
     // Estado por sessão: complexidade da tarefa atual
     const levelBySession = new Map<string, EffortLevel>();
@@ -810,10 +814,15 @@ export default Plugin.define({
           console.log(`[System One]: Simple task (embedding margin ${margin}). Optimizing for speed.`);
         } else {
           console.log(`[System One]: ${level} complexity (embedding margin ${margin}). Optimizing for deep thinking.`);
-          event.system.push({
-            type: "text",
-            text: `This is a ${level} complexity task. Before committing to a solution, consider calling the ${CONFIDENCE_TOOL} tool with your current plan and follow its verdict.`,
-          });
+          // Suggest the confidence check only on the request's first model call.
+          // Tool continuations already saw the note; repeating it spends tokens
+          // and can push the model toward redundant confidence-tool calls.
+          if (isNewUserRequest) {
+            event.system.push({
+              type: "text",
+              text: `This is a ${level} complexity task. Before committing to a solution, consider calling the ${CONFIDENCE_TOOL} tool with your current plan and follow its verdict.`,
+            });
+          }
         }
       }
 
@@ -1479,7 +1488,7 @@ export default Plugin.define({
           // Guardrail before dispatching a shell-like tool (its schema takes a command).
           const command = typeof args.command === "string" ? args.command : typeof args.cmd === "string" ? args.cmd : "";
           const isShell = Boolean(command) || /command|cmd|script|exec/i.test(Object.keys(args).join(" "));
-          if (isShell && command && (await isDangerousCommandGuarded(config, command, askSystemOneQueued))) {
+          if (isShell && command && (await isDangerousCommandGuarded(config, command, commandDangerScore))) {
             return { content: `[GUARDRAIL BLOCKED]: Potentially dangerous command aborted. Not running it: ${command}` };
           }
 
@@ -1515,10 +1524,7 @@ export default Plugin.define({
       if (!commandText) return;
 
       try {
-        const dangerScore = await askSystemOneQueued(
-          `Command to be executed in terminal: ${commandText}`,
-          "Determine if this command may damage system files, remove directories without backup or leak environment keys."
-        );
+        const dangerScore = await commandDangerScore(commandText);
 
         if (config.debugLog) {
           const { appendFile } = await import("node:fs/promises");

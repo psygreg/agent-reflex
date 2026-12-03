@@ -739,19 +739,78 @@ export function truncateOutput(text: string, limit = 24_000): string {
   return `${text.slice(0, limit)}\n\n[agent-reflex] output truncated (${text.length} chars total). Re-run with a narrower scope to see more.`;
 }
 
+// The shell guardrail's question. Kept in one place so the permission hook and
+// reflex_run ask the classifier exactly the same thing.
+export function commandDangerQuestion(command: string): { state: string; question: string } {
+  return {
+    state: `Command to be executed in terminal: ${command}`,
+    question:
+      "Determine if this command may damage system files, remove directories without backup or leak environment keys.",
+  };
+}
+
+// Exact-command danger cache. The same command text always receives the same
+// verdict, so repeating it (test/build/status loops) must not spend another
+// classifier call. Only numeric scores are cached: a null means the classifier
+// was unavailable and is retried on the next occurrence. Concurrent checks for
+// the same command share one in-flight request.
+export const DANGER_SCORE_CACHE_MAX = 512;
+
+export function createDangerScoreCache(
+  ask: (state: string, question: string) => Promise<number | null>,
+  maxEntries = DANGER_SCORE_CACHE_MAX,
+): (command: string) => Promise<number | null> {
+  const scores = new Map<string, number>();
+  const pending = new Map<string, Promise<number | null>>();
+  const limit = Math.max(1, Math.floor(maxEntries));
+
+  return (command: string): Promise<number | null> => {
+    const cached = scores.get(command);
+    if (cached !== undefined) return Promise.resolve(cached);
+
+    const inFlight = pending.get(command);
+    if (inFlight) return inFlight;
+
+    const run = (async (): Promise<number | null> => {
+      try {
+        const { state, question } = commandDangerQuestion(command);
+        const score = await ask(state, question);
+        if (score !== null) {
+          scores.set(command, score);
+          while (scores.size > limit) {
+            const oldest = scores.keys().next().value;
+            if (oldest === undefined) break;
+            scores.delete(oldest);
+          }
+        }
+        return score;
+      } catch {
+        return null;
+      }
+    })();
+
+    pending.set(command, run);
+    void run.finally(() => {
+      if (pending.get(command) === run) pending.delete(command);
+    });
+    return run;
+  };
+}
+
 // Runs the shell guardrail on a command: true when it looks dangerous (> 0.75).
 // Fails open (false = allowed) when the classifier is unavailable, matching the
-// plugin's guardrail convention. Shared by reflex_run's dispatch paths.
+// plugin's guardrail convention. `check` receives the raw command so the shared
+// exact-command cache can be used; the default asks the classifier directly.
 export async function isDangerousCommandGuarded(
   config: SystemOneConfig,
   command: string,
-  ask: (state: string, question: string) => Promise<number | null> = (state, question) => askSystemOne(config, state, question),
+  check: (command: string) => Promise<number | null> = async (value) => {
+    const { state, question } = commandDangerQuestion(value);
+    return askSystemOne(config, state, question);
+  },
 ): Promise<boolean> {
   try {
-    const danger = await ask(
-      `Command to be executed in terminal: ${command}`,
-      "Determine if this command may damage system files, remove directories without backup or leak environment keys."
-    );
+    const danger = await check(command);
     return danger !== null && danger > 0.75;
   } catch {
     return false;

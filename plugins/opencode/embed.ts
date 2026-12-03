@@ -20,6 +20,11 @@ import {
 import type { LoopCall, LoopCandidate, SkillCandidate, ToolExposurePlan } from "./decision";
 
 export const EMBEDDINGS_MAX_BATCH = 16;
+// One shared limit across every feature. Each feature call previously ran up to
+// four workers, so several features starting together could open ~20 requests
+// against a small local embeddings server. Four matches the common llama.cpp
+// slot count and keeps parallel indexing responsive without exhausting it.
+export const EMBEDDINGS_MAX_CONCURRENT_REQUESTS = 3;
 export const EMBEDDINGS_MAX_INPUT_CHARS = 8_000;
 export const EMBEDDINGS_CACHE_MAX = 8_000;
 // A failed endpoint is not hammered on every model call: after a failure the
@@ -258,6 +263,36 @@ export interface EmbeddingClient {
 
 export function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient {
   const cache = new Map<string, number[]>();
+  // Texts currently being embedded. Concurrent features routinely ask for the
+  // same query (complexity, tool retrieval, memory, skills), so sharing the
+  // in-flight promise prevents duplicate requests before the result is cached.
+  const pending = new Map<string, Promise<number[] | null>>();
+  // Global request semaphore. The per-call worker count is not enough because
+  // independent features start their own batches in parallel.
+  let activeRequests = 0;
+  const requestWaiters: Array<() => void> = [];
+  const acquireRequestSlot = async (): Promise<void> => {
+    if (activeRequests < EMBEDDINGS_MAX_CONCURRENT_REQUESTS) {
+      activeRequests++;
+      return;
+    }
+    await new Promise<void>((resolve) => requestWaiters.push(resolve));
+    // A released slot is transferred directly to this waiter, so activeRequests
+    // already includes it and must not be incremented again.
+  };
+  const releaseRequestSlot = (): void => {
+    const next = requestWaiters.shift();
+    if (next) next();
+    else activeRequests--;
+  };
+  const withRequestSlot = async <T>(task: () => Promise<T>): Promise<T> => {
+    await acquireRequestSlot();
+    try {
+      return await task();
+    } finally {
+      releaseRequestSlot();
+    }
+  };
   let resolvedModel: string | undefined = config.model;
   let modelDiscovery: Promise<string | undefined> | null = null;
   let unavailableUntil = 0;
@@ -341,61 +376,86 @@ export function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient
     if (texts.length === 0) return [];
     const prepared = texts.map(embeddingInput);
     const keys = prepared.map((text) => (text ? hashText(text) : ""));
-    const out: Array<number[] | null> = prepared.map((text, i) => (text ? cache.get(keys[i]) ?? null : null));
+    const finish = (): Array<number[] | null> =>
+      prepared.map((text, i) => (text ? cache.get(keys[i]) ?? null : null));
 
-    // Only texts not already cached need the endpoint.
-    const missing = new Set<string>();
-    for (let i = 0; i < prepared.length; i++) {
-      if (!prepared[i] || out[i]) continue;
-      missing.add(keys[i]);
-    }
-    if (missing.size === 0) return out;
-
-    if (Date.now() < unavailableUntil) return out;
-
+    // Unique missing texts only. A key already in flight is awaited below and
+    // shares its result instead of starting another request.
     const textByKey = new Map<string, string>();
     for (let i = 0; i < prepared.length; i++) {
-      if (prepared[i] && !out[i]) textByKey.set(keys[i], prepared[i]);
+      if (prepared[i] && !cache.has(keys[i])) textByKey.set(keys[i], prepared[i]);
     }
-    const missingEntries = [...textByKey.entries()];
-    const batches: Array<Array<[string, string]>> = [];
-    for (let offset = 0; offset < missingEntries.length; offset += EMBEDDINGS_MAX_BATCH) {
-      batches.push(missingEntries.slice(offset, offset + EMBEDDINGS_MAX_BATCH));
+    if (textByKey.size === 0) return finish();
+
+    const waitForPending: Array<Promise<void>> = [];
+    const newEntries: Array<[string, string]> = [];
+    for (const entry of textByKey) {
+      const inFlight = pending.get(entry[0]);
+      if (inFlight) {
+        waitForPending.push(inFlight.then(() => undefined, () => undefined));
+      } else {
+        newEntries.push(entry);
+      }
     }
 
-    try {
-      // A handful of requests in flight keeps first-use indexing of a real
-      // repository from serializing hundreds of small round-trips.
-      let next = 0;
-      const workers = Array.from({ length: Math.min(4, batches.length) }, async () => {
-        for (;;) {
-          const batch = batches[next++];
-          if (!batch) return;
-          const vectors = await requestBatch(batch.map(([, text]) => text));
-          vectors.forEach((vector, i) => {
-            if (vector) remember(batch[i][0], vector);
-          });
-        }
+    const settlePending = async (): Promise<void> => {
+      if (waitForPending.length > 0) await Promise.all(waitForPending);
+    };
+
+    if (newEntries.length === 0) {
+      await settlePending();
+      return finish();
+    }
+
+    if (Date.now() < unavailableUntil) {
+      await settlePending();
+      return finish();
+    }
+
+    const batches: Array<Array<[string, string]>> = [];
+    for (let offset = 0; offset < newEntries.length; offset += EMBEDDINGS_MAX_BATCH) {
+      batches.push(newEntries.slice(offset, offset + EMBEDDINGS_MAX_BATCH));
+    }
+
+    // Register every batch and its per-key promises before waiting, so a
+    // concurrent embed() that asks for one of these texts joins the request.
+    const batchPromises = batches.map((batch) => {
+      const request = withRequestSlot(() => requestBatch(batch.map(([, text]) => text)));
+      const settled = request.then((vectors) => {
+        vectors.forEach((vector, i) => {
+          if (vector) remember(batch[i][0], vector);
+        });
+        return vectors;
       });
-      await Promise.all(workers);
-      if (!announced) {
-        announced = true;
-        console.log(`[System One Embeddings]: Connected to ${config.baseURL} (model ${await discoverModel()}).`);
-      }
-    } catch (error: any) {
+      batch.forEach(([key], i) => {
+        const one = settled.then((vectors) => vectors[i] ?? null).catch(() => null);
+        pending.set(key, one);
+        void one.finally(() => {
+          if (pending.get(key) === one) pending.delete(key);
+        });
+      });
+      return settled;
+    });
+
+    const results = await Promise.allSettled([...batchPromises, ...waitForPending]);
+    const failed = results.some((result) => result.status === "rejected");
+    if (failed) {
       // Fail open: retrieval simply contributes nothing while the endpoint is
       // unavailable, and is retried after a short cooldown.
       unavailableUntil = Date.now() + EMBEDDINGS_RETRY_MS;
       if (!warned) {
         warned = true;
+        const reason = results.find((result) => result.status === "rejected") as PromiseRejectedResult | undefined;
         console.warn(
-          `[System One Embeddings]: ${config.baseURL} is unavailable (${error?.message ?? error}); semantic features stay disabled for ${Math.round(EMBEDDINGS_RETRY_MS / 1000)}s.`,
+          `[System One Embeddings]: ${config.baseURL} is unavailable (${reason?.reason?.message ?? reason?.reason ?? "request failed"}); semantic features stay disabled for ${Math.round(EMBEDDINGS_RETRY_MS / 1000)}s.`,
         );
       }
-      return texts.map(() => null);
+    } else if (!announced) {
+      announced = true;
+      console.log(`[System One Embeddings]: Connected to ${config.baseURL} (model ${await discoverModel()}).`);
     }
 
-    return prepared.map((text, i) => (text ? cache.get(keys[i]) ?? null : null));
+    return finish();
   };
 
   return {
