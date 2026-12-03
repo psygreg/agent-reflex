@@ -22,11 +22,16 @@ import type { LoopCall, LoopCandidate, SkillCandidate, ToolExposurePlan } from "
 export const EMBEDDINGS_MAX_BATCH = 16;
 // One shared limit across every feature. Each feature call previously ran up to
 // four workers, so several features starting together could open ~20 requests
-// against a small local embeddings server. Four matches the common llama.cpp
-// slot count and keeps parallel indexing responsive without exhausting it.
+// against a small local embeddings server. A shared small limit keeps parallel
+// indexing responsive without exhausting the server's slots.
 export const EMBEDDINGS_MAX_CONCURRENT_REQUESTS = 3;
 export const EMBEDDINGS_MAX_INPUT_CHARS = 8_000;
+// Transient vectors (prompts, history, loop outputs, search chunks) are bounded
+// tightly; stable document vectors (tool/skill descriptions, exemplars, memory
+// chunks, digest buckets) get a separate, larger cache so indexing or a long
+// session cannot evict metadata that is reused on every request.
 export const EMBEDDINGS_CACHE_MAX = 8_000;
+export const EMBEDDINGS_STABLE_CACHE_MAX = 20_000;
 // A failed endpoint is not hammered on every model call: after a failure the
 // client waits this long before trying again. Retrieval then fails open.
 export const EMBEDDINGS_RETRY_MS = 30_000;
@@ -215,9 +220,9 @@ export const SEARCH_INDEX_TTL_MS = 60 * 1_000;
 // ============ EMBEDDINGS CLIENT ============
 // One small OpenAI-compatible client shared by every semantic feature. Vectors
 // are L2-normalized on arrival, so cosine similarity is a plain dot product.
-// Embeddings are cached by text content; a prompt is the only input that
-// changes between requests, while tool descriptions and memory chunks are
-// embedded once and then served from memory.
+// Embeddings are cached by text content in two tiers: stable documents (tool,
+// skill, exemplar, memory and digest metadata) are protected from the transient
+// prompt/history/search traffic that would otherwise evict them.
 
 // Stable non-cryptographic key for cache lookups (FNV-1a, two accumulators so
 // long texts do not collide through a single 32-bit state).
@@ -255,14 +260,34 @@ export function embeddingInput(text: string): string {
   return String(text ?? "").replace(/\s+/g, " ").trim().slice(0, EMBEDDINGS_MAX_INPUT_CHARS);
 }
 
-export interface EmbeddingClient {
-  readonly config: EmbeddingsConfig;
-  embed(texts: string[]): Promise<Array<number[] | null>>;
-  embedOne(text: string): Promise<number[] | null>;
+export type EmbeddingStableSelector = boolean | ((text: string, index: number) => boolean);
+
+export interface EmbeddingOptions {
+  // Stable documents are cached separately from prompts, history, loop outputs
+  // and search chunks. Pass true for a whole call or a predicate for mixed calls
+  // such as [query, ...documents].
+  stable?: EmbeddingStableSelector;
 }
 
-export function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient {
-  const cache = new Map<string, number[]>();
+export interface EmbeddingCacheLimits {
+  transient?: number;
+  stable?: number;
+}
+
+export interface EmbeddingClient {
+  readonly config: EmbeddingsConfig;
+  embed(texts: string[], options?: EmbeddingOptions): Promise<Array<number[] | null>>;
+  embedOne(text: string, options?: EmbeddingOptions): Promise<number[] | null>;
+}
+
+export function createEmbeddingClient(
+  config: EmbeddingsConfig,
+  cacheLimits: EmbeddingCacheLimits = {},
+): EmbeddingClient {
+  const transientCache = new Map<string, number[]>();
+  const stableCache = new Map<string, number[]>();
+  const transientLimit = Math.max(1, Math.floor(cacheLimits.transient ?? EMBEDDINGS_CACHE_MAX));
+  const stableLimit = Math.max(1, Math.floor(cacheLimits.stable ?? EMBEDDINGS_STABLE_CACHE_MAX));
   // Texts currently being embedded. Concurrent features routinely ask for the
   // same query (complexity, tool retrieval, memory, skills), so sharing the
   // in-flight promise prevents duplicate requests before the result is cached.
@@ -304,13 +329,33 @@ export function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient
     ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
   });
 
-  const remember = (key: string, vector: number[]) => {
-    cache.set(key, vector);
-    while (cache.size > EMBEDDINGS_CACHE_MAX) {
+  const evict = (cache: Map<string, number[]>, limit: number): void => {
+    while (cache.size > limit) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest);
     }
+  };
+
+  const remember = (key: string, vector: number[], stable: boolean): void => {
+    if (stable) {
+      stableCache.set(key, vector);
+      evict(stableCache, stableLimit);
+    } else {
+      transientCache.set(key, vector);
+      evict(transientCache, transientLimit);
+    }
+  };
+
+  // A stable request promotes a transient hit into the stable tier, so a later
+  // transient eviction cannot remove metadata that is now known to be reused.
+  const readCached = (key: string, stable: boolean): number[] | null => {
+    const stableVector = stableCache.get(key);
+    if (stableVector) return stableVector;
+    const transientVector = transientCache.get(key);
+    if (!transientVector) return null;
+    if (stable) remember(key, transientVector, true);
+    return transientVector;
   };
 
   const discoverModel = async (): Promise<string | undefined> => {
@@ -372,18 +417,27 @@ export function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient
     });
   };
 
-  const embed = async (texts: string[]): Promise<Array<number[] | null>> => {
+  const embed = async (texts: string[], options?: EmbeddingOptions): Promise<Array<number[] | null>> => {
     if (texts.length === 0) return [];
     const prepared = texts.map(embeddingInput);
     const keys = prepared.map((text) => (text ? hashText(text) : ""));
+    const stableByKey = new Map<string, boolean>();
+    const isStable = (text: string, index: number): boolean =>
+      typeof options?.stable === "function" ? Boolean(options.stable(text, index)) : Boolean(options?.stable);
+    for (let i = 0; i < prepared.length; i++) {
+      if (!keys[i]) continue;
+      stableByKey.set(keys[i], (stableByKey.get(keys[i]) ?? false) || isStable(prepared[i], i));
+    }
     const finish = (): Array<number[] | null> =>
-      prepared.map((text, i) => (text ? cache.get(keys[i]) ?? null : null));
+      prepared.map((text, i) => (text ? readCached(keys[i], stableByKey.get(keys[i]) ?? false) : null));
 
     // Unique missing texts only. A key already in flight is awaited below and
     // shares its result instead of starting another request.
     const textByKey = new Map<string, string>();
     for (let i = 0; i < prepared.length; i++) {
-      if (prepared[i] && !cache.has(keys[i])) textByKey.set(keys[i], prepared[i]);
+      if (prepared[i] && !readCached(keys[i], stableByKey.get(keys[i]) ?? false)) {
+        textByKey.set(keys[i], prepared[i]);
+      }
     }
     if (textByKey.size === 0) return finish();
 
@@ -423,7 +477,7 @@ export function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient
       const request = withRequestSlot(() => requestBatch(batch.map(([, text]) => text)));
       const settled = request.then((vectors) => {
         vectors.forEach((vector, i) => {
-          if (vector) remember(batch[i][0], vector);
+          if (vector) remember(batch[i][0], vector, stableByKey.get(batch[i][0]) ?? false);
         });
         return vectors;
       });
@@ -461,8 +515,8 @@ export function createEmbeddingClient(config: EmbeddingsConfig): EmbeddingClient
   return {
     config,
     embed,
-    async embedOne(text: string): Promise<number[] | null> {
-      const results = await embed([text]);
+    async embedOne(text: string, options?: EmbeddingOptions): Promise<number[] | null> {
+      const results = await embed([text], options);
       return results[0] ?? null;
     },
   };
@@ -495,7 +549,10 @@ export async function classifyComplexitySemantically(
     for (const text of COMPLEXITY_EXEMPLARS[level]) entries.push({ level, text });
   }
 
-  const vectors = await client.embed([query, ...entries.map((entry) => entry.text)]);
+  const vectors = await client.embed(
+    [query, ...entries.map((entry) => entry.text)],
+    { stable: (_text, index) => index > 0 },
+  );
   const queryVector = vectors[0];
   if (!queryVector) return null;
   if (vectors.slice(1).some((vector) => !vector)) return null;
@@ -577,7 +634,9 @@ export async function selectSkillsSemantically(
     const description = String(skill.description ?? "").replace(/\s+/g, " ").trim();
     return `${skill.id}: ${description || "(no description)"}`.slice(0, 1_600);
   });
-  const vectors = await client.embed([query, ...documents]);
+  const vectors = await client.embed([query, ...documents], {
+    stable: (_text, index) => index > 0,
+  });
   const queryVector = vectors[0];
   if (!queryVector) return null;
   if (vectors.slice(1).some((vector) => !vector)) return null;
@@ -620,10 +679,10 @@ async function selectDigestLines(
 
   const bucketEntries = [...bucketMatches.keys()];
   const candidateList = [...candidates];
-  const vectors = await client.embed([
-    ...bucketEntries.map((key) => buckets[key].description),
-    ...candidateList,
-  ]);
+  const vectors = await client.embed(
+    [...bucketEntries.map((key) => buckets[key].description), ...candidateList],
+    { stable: (_text, index) => index < bucketEntries.length },
+  );
   const bucketVectors = vectors.slice(0, bucketEntries.length);
   const candidateVectors = vectors.slice(bucketEntries.length);
   if (bucketVectors.some((vector) => !vector) || candidateVectors.some((vector) => !vector)) {
@@ -839,14 +898,14 @@ export function wrapLanguageModelWithSemanticCache(
 
   const lookup = async (info: SemanticCacheRequestInfo): Promise<{ answer?: string; vector: number[] | null }> => {
     prune();
-    // Nothing stored yet: skip the embedding call entirely, the miss path will
-    // embed only when it actually has an answer worth storing.
-    if (semanticCacheEntries.length === 0) return { vector: null };
+    // Nothing stored for this scope: skip the embedding call entirely. The miss
+    // path embeds only when it actually has an answer worth storing.
+    const scoped = semanticCacheEntries.filter((entry) => entry.scope === info.scope);
+    if (scoped.length === 0) return { vector: null };
     const vector = await client.embedOne(info.query);
     if (!vector) return { vector: null };
     let best: { entry: SemanticCacheEntry; score: number } | null = null;
-    for (const entry of semanticCacheEntries) {
-      if (entry.scope !== info.scope) continue;
+    for (const entry of scoped) {
       const score = cosineSimilarity(vector, entry.vector);
       if (!best || score > best.score) best = { entry, score };
     }
@@ -1328,7 +1387,9 @@ export async function closestMemoryUnits(
   if (scan.length === 0) return [];
   let vectors: Array<number[] | null>;
   try {
-    vectors = await client.embed([query, ...scan.map((unit) => unit.text)]);
+    vectors = await client.embed([query, ...scan.map((unit) => unit.text)], {
+      stable: (_text, index) => index > 0,
+    });
   } catch {
     return [];
   }
@@ -1390,7 +1451,10 @@ export async function retrieveMemoryFile(
   const chunks = await readMemoryFileChunks(file);
   if (chunks.length === 0) return "";
 
-  const vectors = await client.embed([prompt, ...chunks.map((chunk) => `${chunk.title}\n${chunk.text}`)]);
+  const vectors = await client.embed(
+    [prompt, ...chunks.map((chunk) => `${chunk.title}\n${chunk.text}`)],
+    { stable: (_text, index) => index > 0 },
+  );
   const promptVector = vectors[0];
   if (!promptVector) return "";
 
@@ -1546,7 +1610,9 @@ export async function pruneSupersededMemoryFacts(
 
   let vectors: Array<number[] | null>;
   try {
-    vectors = await client.embed([...facts, ...scan.map((unit) => unit.text)]);
+    vectors = await client.embed([...facts, ...scan.map((unit) => unit.text)], {
+      stable: (_text, index) => index >= facts.length,
+    });
   } catch {
     return unchanged;
   }
@@ -2329,7 +2395,9 @@ export async function selectToolsSemantically(
   let promptVector: number[] | null = null;
   let toolVectors: Array<number[] | null> = [];
   try {
-    const vectors = await client.embed([prompt, ...documents]);
+    const vectors = await client.embed([prompt, ...documents], {
+      stable: (_text, index) => index > 0,
+    });
     promptVector = vectors[0] ?? null;
     toolVectors = vectors.slice(1);
   } catch {

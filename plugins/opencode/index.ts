@@ -18,6 +18,8 @@ import {
   CONFIDENCE_TOOL,
   EDIT_TOOLS,
   LOOP_FLUSH_THRESHOLD,
+  LOOP_LEXICAL_SKIP_SIMILARITY,
+  LOOP_LEXICAL_WARN_SIMILARITY,
   LOOP_MIN_CALLS,
   LOOP_REWARN_AFTER,
   LOOP_WINDOW,
@@ -54,6 +56,7 @@ import {
   loadedSkillIds,
   loopCallDetail,
   loopCallKey,
+  loopOutputLexicalSimilarity,
   loopResultDetail,
   loopResultKey,
   mergeHistoryBlock,
@@ -1599,12 +1602,18 @@ export default Plugin.define({
           // Deterministic: identical arguments and identical output need no
           // embeddings comparison (and cannot fail when the endpoint is down).
           warning = buildLoopWarning(candidate, window, null);
-        } else if (embeddings) {
-          // Repeated call with varying output: warn only when the outputs are
-          // near-identical by meaning, so legitimate iteration still passes.
-          const similarity = await loopOutputSimilarity(embeddings, candidate, window);
-          if (similarity !== null && similarity >= LOOP_RESULT_SIMILARITY) {
-            warning = buildLoopWarning(candidate, window, similarity);
+        } else {
+          // Cheap local prefilter first: effectively identical outputs warn
+          // without an embedding call, clearly different outputs are ignored,
+          // and only the ambiguous middle band reaches the embeddings model.
+          const lexical = loopOutputLexicalSimilarity(candidate, window);
+          if (lexical !== null && lexical >= LOOP_LEXICAL_WARN_SIMILARITY) {
+            warning = buildLoopWarning(candidate, window, lexical);
+          } else if (embeddings && (lexical === null || lexical >= LOOP_LEXICAL_SKIP_SIMILARITY)) {
+            const similarity = await loopOutputSimilarity(embeddings, candidate, window);
+            if (similarity !== null && similarity >= LOOP_RESULT_SIMILARITY) {
+              warning = buildLoopWarning(candidate, window, similarity);
+            }
           }
         }
         if (warning) {

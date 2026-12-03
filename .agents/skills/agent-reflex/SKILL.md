@@ -104,8 +104,9 @@ no other provider reads the account credential.
   concept-level lookups.
 - **Semantic answer cache** (with embeddings, off by default): a near-duplicate
   opening question above the threshold returns a stored plain-text answer
-  without a provider call. Answers containing tool calls are never cached.
-  Enable it with `"cache": true` inside the `embeddings` option.
+  without a provider call. A lookup with no stored entry in the current scope
+  skips the query embedding entirely. Answers containing tool calls are never
+  cached. Enable it with `"cache": true` inside the `embeddings` option.
 - **Embedding-driven tool dispatch** (`reflex_run`): an optional fallback for
   when the model cannot decide which underlying tool a task needs. It narrows
   the pool by schema fit, picks the closest tool by meaning, runs it and returns
@@ -115,9 +116,9 @@ no other provider reads the account credential.
   score, so repeated test/build/status commands skip the classifier. This is
   the only hard block and fails open when the classifier cannot answer.
 - **Embedding-driven loop detection**: identical calls with identical output
-  are flagged deterministically; repeated calls whose output varies are
-  compared by output embedding, and near-identical outputs trigger a
-  change-approach warning.
+  are flagged deterministically; repeated calls whose output varies go through
+  a cheap local token comparison first, and only ambiguous outputs are compared
+  by embedding. Near-identical outputs trigger a change-approach warning.
 - **Syntax checks**: after `edit`/`write` the file is checked with language
   parsers, with one retry and then an ask-the-user stop. No classifier call.
 - **Project agent-docs nudge**: on a conversation's initial prompt the plugin

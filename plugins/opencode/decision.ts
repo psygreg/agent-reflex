@@ -1170,6 +1170,12 @@ export const LOOP_REPEAT_MIN = 2;
 // needs no embedding comparison at all.
 export const LOOP_EXACT_REPEATS = 3;
 export const LOOP_EXACT_TAIL = 5;
+// Cheap lexical prefilter for varying outputs. Above the warn threshold the
+// repetition is effectively identical and needs no embedding call; below the
+// skip threshold the outputs are clearly different. Only the ambiguous middle
+// band reaches the embeddings model.
+export const LOOP_LEXICAL_WARN_SIMILARITY = 0.95;
+export const LOOP_LEXICAL_SKIP_SIMILARITY = 0.5;
 // After a warning is injected the guard goes quiet until the loop has repeated
 // this many more calls, then nudges again — the model may have ignored the
 // first warning, and one nudge does not always break a stubborn loop.
@@ -1258,6 +1264,47 @@ export function loopResultDetail(result: unknown): string {
 // identical by truncation, capped to bound memory.
 export function loopResultKey(result: unknown): string {
   return contentToText(result).replace(/\s+/g, " ").trim().slice(0, 4_000);
+}
+
+// Token set for the cheap loop prefilter. Digits, hex ids and volatile counters
+// are collapsed so "at main.ts:3" and "at main.ts:4" compare as identical,
+// while unrelated outputs keep different vocabulary. Punctuation is discarded
+// because formatting changes should not hide a repeated result.
+function loopLexicalTokens(text: string): Set<string> {
+  const normalized = text
+    .toLowerCase()
+    .replace(/\b[0-9a-f]{8,}\b/g, " # ")
+    .replace(/\d+/g, " # ")
+    .replace(/[^a-z0-9_./-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return new Set(
+    (normalized ? normalized.split(" ") : [])
+      .map((token) => token.replace(/^[._/-]+|[._/-]+$/g, ""))
+      .filter(Boolean),
+  );
+}
+
+// Average lexical (token Jaccard) similarity between the latest output of a
+// repeated call and the earlier outputs of the same call. This is a pure local
+// computation used before paying for output embeddings.
+export function loopOutputLexicalSimilarity(candidate: LoopCandidate, window: LoopCall[]): number | null {
+  const calls = window.filter((call) => call.key === candidate.key);
+  if (calls.length < 2) return null;
+  const tokenSets = calls
+    .map((call) => loopLexicalTokens(call.resultKey || call.result))
+    .filter((tokens) => tokens.size > 0);
+  if (tokenSets.length < 2) return null;
+
+  const latest = tokenSets[tokenSets.length - 1];
+  const similarities: number[] = [];
+  for (const earlier of tokenSets.slice(0, -1)) {
+    let intersection = 0;
+    for (const token of latest) if (earlier.has(token)) intersection++;
+    const union = latest.size + earlier.size - intersection;
+    similarities.push(union > 0 ? intersection / union : 0);
+  }
+  return similarities.reduce((sum, value) => sum + value, 0) / similarities.length;
 }
 
 // Extract the first non-empty string among the given argument names.
