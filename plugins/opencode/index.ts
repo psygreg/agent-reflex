@@ -119,7 +119,7 @@ import {
   userMemoryEmbeddingTexts,
   wrapLanguageModelWithSemanticCache,
 } from "./embed";
-import type { MemoryForgetOutcome, MemoryWriteResult } from "./embed";
+import type { EmbeddingRole, EmbeddingTask, MemoryForgetOutcome, MemoryWriteResult } from "./embed";
 
 // ============ PROJECT AGENT-DOCS NUDGE (AGENTS.md / .ai) ============
 // It has become a convention for repositories to carry agent guidance at
@@ -511,7 +511,13 @@ export default Plugin.define({
       // same semantic query against their own candidate sets. The work starts
       // here and is awaited below; each feature fails open on its own when the
       // embeddings endpoint is unavailable.
-      const semanticQuery = recentProseContext(messages) || userPrompt0;
+      //
+      // Prefer the latest user prompt: appending recent assistant prose dilutes
+      // complexity classification and adds unrelated tool/skill vocabulary.
+      // Short follow-ups ("continue", "fix it") still fall back to the recent
+      // prose context so their meaning is not lost.
+      const recentQuery = recentProseContext(messages) || userPrompt0;
+      const requestQuery = userPrompt0.trim().length >= 24 ? userPrompt0 : recentQuery;
       const exposurePlan = planToolExposure(config, event, forceAllTools, userPrompt0);
       const semanticToolRetrieval = Boolean(
         embeddings && config.embeddings?.toolRetrieval && config.toolExposure === "auto",
@@ -571,7 +577,7 @@ export default Plugin.define({
         isNewUserRequest &&
         !decisionCache.complexityResolved &&
         embeddings &&
-        semanticQuery.trim() &&
+        requestQuery.trim() &&
         !userPrompt0.includes("[object Object]"),
       );
       const wantsToolSelection = Boolean(
@@ -580,7 +586,7 @@ export default Plugin.define({
         exposurePlan &&
         isNewUserRequest &&
         !decisionCache.toolSemanticResolved &&
-        semanticQuery.trim(),
+        requestQuery.trim(),
       );
       const wantsProjectMemory = Boolean(
         isNewUserRequest &&
@@ -588,17 +594,17 @@ export default Plugin.define({
         config.embeddings?.memory &&
         !decisionCache.memoryResolved &&
         memoryRoot &&
-        semanticQuery.trim(),
+        requestQuery.trim(),
       );
       const wantsUserMemory = Boolean(
         isNewUserRequest &&
         embeddings &&
         config.embeddings?.userMemory &&
         !decisionCache.userMemoryResolved &&
-        semanticQuery.trim(),
+        requestQuery.trim(),
       );
-      const wantsHistory = Boolean(historyToRank.length > 0 && embeddings && semanticQuery.trim());
-      const wantsSkills = Boolean(skillCheckEligible && embeddings && skillCandidates.length > 0 && semanticQuery.trim());
+      const wantsHistory = Boolean(historyToRank.length > 0 && embeddings && requestQuery.trim());
+      const wantsSkills = Boolean(skillCheckEligible && embeddings && skillCandidates.length > 0 && requestQuery.trim());
 
       // Request-level prefetch: collect every text the request will need and
       // start one shared embedding batch before the features begin. Each feature
@@ -607,25 +613,36 @@ export default Plugin.define({
       if (
         isNewUserRequest &&
         embeddings &&
-        semanticQuery.trim() &&
+        requestQuery.trim() &&
         (wantsComplexity || wantsToolSelection || wantsProjectMemory || wantsUserMemory || wantsHistory || wantsSkills)
       ) {
         const prefetchTexts: string[] = [];
         const prefetchStable: boolean[] = [];
-        const addPrefetch = (texts: string[], stable: boolean) => {
+        const prefetchTasks: Array<EmbeddingTask | undefined> = [];
+        const prefetchRoles: Array<EmbeddingRole | undefined> = [];
+        const addPrefetch = (
+          texts: string[],
+          stable: boolean,
+          task: EmbeddingTask,
+          role?: EmbeddingRole,
+        ) => {
           for (const text of texts) {
             if (!text.trim()) continue;
             prefetchTexts.push(text);
             prefetchStable.push(stable);
+            prefetchTasks.push(task);
+            prefetchRoles.push(role);
           }
         };
 
-        addPrefetch([semanticQuery], false);
-        if (wantsComplexity) addPrefetch(complexityEmbeddingTexts(), true);
+        addPrefetch([requestQuery], false, "search", "query");
+        if (wantsComplexity) addPrefetch(complexityEmbeddingTexts(), true, "classification");
         if (wantsToolSelection && exposurePlan) {
           addPrefetch(
             exposurePlan.candidates.map((name) => toolEmbeddingDocument(name, event.tools ?? {})),
             true,
+            "search",
+            "document",
           );
         }
         const [projectMemoryTexts, userMemoryTexts] = await Promise.all([
@@ -636,21 +653,30 @@ export default Plugin.define({
             ? userMemoryEmbeddingTexts(config.embeddings).catch(() => [] as string[])
             : Promise.resolve([] as string[]),
         ]);
-        if (wantsProjectMemory) addPrefetch(projectMemoryTexts, true);
-        if (wantsUserMemory) addPrefetch(userMemoryTexts, true);
-        if (wantsHistory) addPrefetch(historyToRank.map((message) => historyEmbeddingText(message)), false);
-        if (wantsSkills) addPrefetch(skillCandidates.map(skillEmbeddingDocument), true);
+        if (wantsProjectMemory) addPrefetch(projectMemoryTexts, true, "search", "document");
+        if (wantsUserMemory) addPrefetch(userMemoryTexts, true, "search", "document");
+        if (wantsHistory) {
+          addPrefetch(
+            historyToRank.map((message) => historyEmbeddingText(message)),
+            false,
+            "search",
+            "document",
+          );
+        }
+        if (wantsSkills) addPrefetch(skillCandidates.map(skillEmbeddingDocument), true, "search", "document");
 
         if (prefetchTexts.length > 1 && prefetchTexts.length <= EMBEDDINGS_PREFETCH_MAX_TEXTS) {
           embeddings.prefetch(prefetchTexts, {
             stable: (_text, index) => prefetchStable[index] === true,
+            task: (_text, index) => prefetchTasks[index],
+            role: (_text, index) => prefetchRoles[index],
           });
         }
       }
 
       const complexityPromise =
         wantsComplexity && embeddings
-          ? classifyComplexitySemantically(embeddings, semanticQuery).catch(() => null)
+          ? classifyComplexitySemantically(embeddings, requestQuery).catch(() => null)
           : null;
 
       const semanticSelectionPromise =
@@ -658,7 +684,7 @@ export default Plugin.define({
           ? selectToolsSemantically(
               embeddings,
               event.tools ?? {},
-              semanticQuery,
+              requestQuery,
               exposurePlan.candidates,
               config.embeddings as EmbeddingsConfig,
             ).catch(() => ({ scores: new Map<string, number>(), keep: new Set<string>(), failed: true }))
@@ -666,23 +692,23 @@ export default Plugin.define({
 
       const memoryPromise =
         wantsProjectMemory && embeddings && config.embeddings && memoryRoot
-          ? retrieveProjectMemory(embeddings, memoryRoot, semanticQuery, config.embeddings).catch(() => "")
+          ? retrieveProjectMemory(embeddings, memoryRoot, requestQuery, config.embeddings).catch(() => "")
           : null;
       // User-preference retrieval has no project gate: it asks the configured
       // cross-project file for the chunks closest to the current request.
       const userMemoryPromise =
         wantsUserMemory && embeddings && config.embeddings
-          ? retrieveUserMemory(embeddings, config.embeddings, semanticQuery).catch(() => "")
+          ? retrieveUserMemory(embeddings, config.embeddings, requestQuery).catch(() => "")
           : null;
 
       const historyRankingPromise =
         wantsHistory && embeddings
-          ? rankHistoryMessages(embeddings, semanticQuery, historyToRank).catch(() => null)
+          ? rankHistoryMessages(embeddings, requestQuery, historyToRank).catch(() => null)
           : null;
 
       const skillScoresPromise =
         wantsSkills && embeddings
-          ? selectSkillsSemantically(embeddings, semanticQuery, skillCandidates).catch(() => null)
+          ? selectSkillsSemantically(embeddings, requestQuery, skillCandidates).catch(() => null)
           : null;
 
       // ---- AWAIT THE PARALLEL SEMANTIC WORK ----
@@ -703,7 +729,7 @@ export default Plugin.define({
       } else if (
         isNewUserRequest &&
         !decisionCache.complexityResolved &&
-        (!embeddings || !semanticQuery.trim() || userPrompt0.includes("[object Object]"))
+        (!embeddings || !requestQuery.trim() || userPrompt0.includes("[object Object]"))
       ) {
         // No embeddings configured (or no usable prompt): keep the default and
         // stop retrying. A temporary embeddings failure stays unresolved so the

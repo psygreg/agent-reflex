@@ -50,7 +50,11 @@ export const EMBEDDINGS_TIMEOUT_MS = 20_000;
 // remote endpoints can afford larger batches.
 export const EMBEDDINGS_LOCAL_MAX_BATCH = 4;
 export const EMBEDDINGS_MAX_BATCH = 16;
-export const EMBEDDINGS_LOCAL_MAX_INPUT_CHARS = 4_000;
+// llama.cpp defaults to a 512-token physical batch. A 4,000-character text can
+// exceed that and makes the whole batch fail, so local inputs default to a
+// conservative 2,000 characters; the client also adapts downward from a server
+// "input is too large" response when a server uses an even smaller batch.
+export const EMBEDDINGS_LOCAL_MAX_INPUT_CHARS = 2_000;
 export const EMBEDDINGS_MAX_INPUT_CHARS = 8_000;
 // Automatic cross-model concurrency: one request when the embeddings endpoint
 // is local (or only the decision model is configured), two when only the

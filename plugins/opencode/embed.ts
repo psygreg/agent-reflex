@@ -117,6 +117,13 @@ export const COMPLEXITY_EXEMPLARS: Record<EffortLevel, string[]> = {
     "show me the contents of package.json",
     "format this file",
     "change this label text",
+    "what port does the server use?",
+    "where is the config file?",
+    "show me the last lines of the log",
+    "remove the unused import",
+    "fix the typo in the error message",
+    "read this file and tell me what it does",
+    "change the label text",
   ],
   medium: [
     "add a retry loop to the HTTP client",
@@ -126,6 +133,12 @@ export const COMPLEXITY_EXEMPLARS: Record<EffortLevel, string[]> = {
     "update the API endpoint to validate the request body",
     "add input validation to the settings form",
     "write tests for the new helper",
+    "add pagination to the search endpoint",
+    "make the CLI accept a verbose flag",
+    "update the CI workflow to cache dependencies",
+    "write tests for the date parser",
+    "migrate the settings screen to a new form library",
+    "add retry with backoff to the HTTP client",
   ],
   high: [
     "design a lock-free concurrent queue and prove it has no data races",
@@ -135,6 +148,11 @@ export const COMPLEXITY_EXEMPLARS: Record<EffortLevel, string[]> = {
     "optimize the database query planner across a complex schema",
     "redesign the plugin into a new module architecture across many files",
     "why is this test flaky under parallel execution?",
+    "refactor the monorepo into independent packages",
+    "design an event-sourcing migration for existing data",
+    "diagnose a deadlock under concurrent load",
+    "implement a distributed lock with failover",
+    "redesign the auth flow for multiple tenants",
   ],
 };
 export const COMPLEXITY_SIMPLE_MARGIN = 0.06;
@@ -231,8 +249,22 @@ export const LOOP_RESULT_SIMILARITY = 0.9;
 // vectors), so repeated searches do not re-embed the repository.
 export const SEARCH_FILE_MAX_BYTES = 512 * 1024;
 export const SEARCH_TOTAL_CHARS = 6 * 1024 * 1024;
-export const SEARCH_CHUNK_CHARS = 2_400;
+// Chunks are embedded as one text. 1,800 characters stays inside the 512-token
+// physical batch that llama.cpp uses by default; larger chunks were rejected by
+// the local embedding server and disabled indexing for the whole process.
+export const SEARCH_CHUNK_CHARS = 1_800;
 export const SEARCH_CHUNK_OVERLAP_LINES = 8;
+// Documentation chunks are long and mention most concepts in the project, so
+// they dominate a pure cosine ranking over code. A small code prior makes
+// "where is X implemented" land in the implementation file while exact
+// documentation questions still match their docs.
+export const SEARCH_CODE_SCORE_BOOST = 0.08;
+export const SEARCH_CODE_EXTENSIONS = new Set([
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".java",
+  ".kt", ".kts", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cs", ".rb",
+  ".php", ".swift", ".scala", ".sh", ".bash", ".zsh", ".sql", ".lua", ".ex",
+  ".exs", ".clj", ".cljs", ".vue", ".svelte", ".astro", ".dart", ".zig",
+]);
 export const SEARCH_DEFAULT_TOP_K = 6;
 export const SEARCH_MAX_TOP_K = 20;
 export const SEARCH_INDEX_TTL_MS = 60 * 1_000;
@@ -285,12 +317,47 @@ export function embeddingInput(text: string, maxChars = EMBEDDINGS_MAX_INPUT_CHA
 
 export type EmbeddingStableSelector = boolean | ((text: string, index: number) => boolean);
 
+// Some embedding models are trained with a task instruction in front of every
+// input. Nomic Embed v1.5 is the common local example: without `search_query:`
+// / `search_document:` / `classification:` / `clustering:` prefixes its vectors
+// lose a large part of their retrieval accuracy. Prefixes are applied only for
+// model ids that are known to need them, so other embedders keep their exact
+// previous input strings.
+export type EmbeddingTask = "search" | "classification" | "clustering";
+export type EmbeddingRole = "query" | "document";
+export type EmbeddingTaskSelector =
+  | EmbeddingTask
+  | ((text: string, index: number) => EmbeddingTask | undefined);
+export type EmbeddingRoleSelector =
+  | EmbeddingRole
+  | ((text: string, index: number) => EmbeddingRole | undefined);
+
 export interface EmbeddingOptions {
   // Stable documents are cached separately from prompts, history, loop outputs
   // and search chunks. Pass true for a whole call or a predicate for mixed calls
   // such as [query, ...documents].
   stable?: EmbeddingStableSelector;
+  // Task prefix family. Search is asymmetric (query vs document); the other
+  // tasks use one prefix for every input.
+  task?: EmbeddingTaskSelector;
+  role?: EmbeddingRoleSelector;
 }
+
+export function nomicTaskPrefix(
+  modelId: string | undefined,
+  task: EmbeddingTask | undefined,
+  role: EmbeddingRole | undefined,
+): string {
+  if (!task || !modelId || !/nomic[-_.]?embed/i.test(modelId)) return "";
+  if (task === "classification") return "classification: ";
+  if (task === "clustering") return "clustering: ";
+  return role === "query" ? "search_query: " : "search_document: ";
+}
+
+// A query is normally the first text of a mixed embedding call. Kept as a
+// shared selector so prefetch and the feature request produce identical input.
+export const firstTextIsQuery = (_text: string, index: number): EmbeddingRole =>
+  index === 0 ? "query" : "document";
 
 export interface EmbeddingCacheLimits {
   transient?: number;
@@ -319,7 +386,12 @@ export function createEmbeddingClient(
     1,
     Math.floor(config.batchSize ?? (local ? EMBEDDINGS_LOCAL_MAX_BATCH : EMBEDDINGS_MAX_BATCH)),
   );
-  const maxInputChars = Math.max(
+  // Effective per-text cap. A llama.cpp server started with its default
+  // physical batch (512 tokens) rejects an individual input that is too long,
+  // and an OpenAI-compatible endpoint may also have a smaller per-text limit
+  // than its context window suggests. When that happens the client lowers this
+  // cap for the rest of the process instead of failing every semantic feature.
+  let effectiveMaxInputChars = Math.max(
     256,
     Math.floor(
       config.maxInputChars ?? (local ? EMBEDDINGS_LOCAL_MAX_INPUT_CHARS : EMBEDDINGS_MAX_INPUT_CHARS),
@@ -331,6 +403,7 @@ export function createEmbeddingClient(
   const pending = new Map<string, Promise<number[] | null>>();
   let resolvedModel: string | undefined = config.model;
   let modelDiscovery: Promise<string | undefined> | null = null;
+  let discoveryFailedUntil = 0;
   let unavailableUntil = 0;
   let warned = false;
   let announced = false;
@@ -371,6 +444,7 @@ export function createEmbeddingClient(
 
   const discoverModel = async (): Promise<string | undefined> => {
     if (resolvedModel) return resolvedModel;
+    if (Date.now() < discoveryFailedUntil) return undefined;
     if (!modelDiscovery) {
       modelDiscovery = (async () => {
         try {
@@ -391,11 +465,14 @@ export function createEmbeddingClient(
     resolvedModel = await modelDiscovery;
     // A failed discovery must be retried after the client's cooldown rather
     // than pinning "no model" for the whole process lifetime.
-    if (!resolvedModel) modelDiscovery = null;
+    if (!resolvedModel) {
+      modelDiscovery = null;
+      discoveryFailedUntil = Date.now() + EMBEDDINGS_RETRY_MS;
+    }
     return resolvedModel;
   };
 
-  const requestBatch = async (texts: string[]): Promise<Array<number[] | null>> => {
+  const requestBatchOnce = async (texts: string[]): Promise<Array<number[] | null>> => {
     const model = await discoverModel();
     if (!model) throw new Error("no embeddings model configured or discoverable at <baseURL>/models");
 
@@ -407,7 +484,10 @@ export function createEmbeddingClient(
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
-      throw new Error(`embeddings endpoint ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+      throw Object.assign(
+        new Error(`embeddings endpoint ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`),
+        { status: response.status, detail },
+      );
     }
 
     const data = (await response.json()) as any;
@@ -428,9 +508,75 @@ export function createEmbeddingClient(
     });
   };
 
+  // llama.cpp (and some other local servers) answer 500 when one input is
+  // larger than the physical batch, even if the model context is bigger. That
+  // is a per-text sizing problem, not an outage: retry the texts individually
+  // with a smaller slice and remember the safe cap, instead of opening the
+  // client cooldown and disabling every semantic feature for 30 seconds.
+  const oversizedInput = (error: any): { tokens: number; batch: number } | null => {
+    const detail = String(error?.detail ?? error?.message ?? "");
+    const match = /input \((\d+) tokens\) is too large[^]*?batch size: (\d+)/i.exec(detail) ??
+      /(?:context|batch)[^]*?(\d+)[^]*?(?:process|limit)/i.exec(detail);
+    if (!match) return null;
+    const tokens = Number(match[1]);
+    const batch = Number(match[2] ?? match[1]);
+    return Number.isFinite(tokens) && tokens > 0 && Number.isFinite(batch) && batch > 0
+      ? { tokens, batch }
+      : null;
+  };
+
+  const requestBatch = async (texts: string[]): Promise<Array<number[] | null>> => {
+    try {
+      return await requestBatchOnce(texts);
+    } catch (error: any) {
+      if (!oversizedInput(error)) throw error;
+
+      const out: Array<number[] | null> = [];
+      for (const text of texts) {
+        // A previous retry may already have lowered the safe cap; apply it
+        // before spending another rejected request on the same batch.
+        let current =
+          text.length > effectiveMaxInputChars ? text.slice(0, effectiveMaxInputChars) : text;
+        let vector: number[] | null = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            vector = (await requestBatchOnce([current]))[0] ?? null;
+            break;
+          } catch (retryError: any) {
+            const limits = oversizedInput(retryError);
+            if (!limits) throw retryError;
+            // The server reports the token count of the rejected input and its
+            // physical batch size; shrink proportionally with a safety margin.
+            const ratio = Math.min(0.9, (limits.batch / limits.tokens) * 0.8);
+            const nextLength = Math.max(256, Math.floor(current.length * ratio));
+            if (nextLength >= current.length) break;
+            current = current.slice(0, nextLength);
+            effectiveMaxInputChars = Math.min(effectiveMaxInputChars, nextLength);
+          }
+        }
+        out.push(vector);
+      }
+      return out;
+    }
+  };
+
   const embed = async (texts: string[], options?: EmbeddingOptions): Promise<Array<number[] | null>> => {
     if (texts.length === 0) return [];
-    const prepared = texts.map((text) => embeddingInput(text, maxInputChars));
+    // Nomic-style prefixes need the resolved model id. A configured id is
+    // available synchronously; an auto-discovered one costs the one `/models`
+    // probe the first request would perform anyway.
+    const modelId =
+      config.model ??
+      (options?.task && Date.now() >= unavailableUntil ? await discoverModel() : undefined);
+    const taskAt = (text: string, index: number): EmbeddingTask | undefined =>
+      typeof options?.task === "function" ? options.task(text, index) : options?.task;
+    const roleAt = (text: string, index: number): EmbeddingRole | undefined =>
+      typeof options?.role === "function" ? options.role(text, index) : options?.role;
+    const prepared = texts.map((text, index) => {
+      const normalized = embeddingInput(text, effectiveMaxInputChars);
+      const prefix = nomicTaskPrefix(modelId, taskAt(normalized, index), roleAt(normalized, index));
+      return `${prefix}${normalized}`;
+    });
     const keys = prepared.map((text) => (text ? hashText(text) : ""));
     const stableByKey = new Map<string, boolean>();
     const isStable = (text: string, index: number): boolean =>
@@ -569,7 +715,7 @@ export async function classifyComplexitySemantically(
 
   const vectors = await client.embed(
     [query, ...entries.map((entry) => entry.text)],
-    { stable: (_text, index) => index > 0 },
+    { stable: (_text, index) => index > 0, task: "classification" },
   );
   const queryVector = vectors[0];
   if (!queryVector) return null;
@@ -627,7 +773,10 @@ export async function rankHistoryMessages(
   if (!trimmedQuery) return scores;
 
   const documents = messages.map((message) => historyEmbeddingText(message, maxChars));
-  const vectors = await client.embed([trimmedQuery, ...documents]);
+  const vectors = await client.embed([trimmedQuery, ...documents], {
+    task: "search",
+    role: firstTextIsQuery,
+  });
   const queryVector = vectors[0];
   if (!queryVector) return null;
   if (vectors.slice(1).some((vector) => !vector)) return null;
@@ -660,6 +809,8 @@ export async function selectSkillsSemantically(
   const documents = skills.map(skillEmbeddingDocument);
   const vectors = await client.embed([query, ...documents], {
     stable: (_text, index) => index > 0,
+    task: "search",
+    role: firstTextIsQuery,
   });
   const queryVector = vectors[0];
   if (!queryVector) return null;
@@ -705,7 +856,7 @@ async function selectDigestLines(
   const candidateList = [...candidates];
   const vectors = await client.embed(
     [...bucketEntries.map((key) => buckets[key].description), ...candidateList],
-    { stable: (_text, index) => index < bucketEntries.length },
+    { stable: (_text, index) => index < bucketEntries.length, task: "clustering" },
   );
   const bucketVectors = vectors.slice(0, bucketEntries.length);
   const candidateVectors = vectors.slice(bucketEntries.length);
@@ -776,7 +927,7 @@ export async function loopOutputSimilarity(
   const texts = calls.map((call) => call.resultKey || call.result).filter((text) => text.trim());
   if (texts.length < 2) return null;
 
-  const vectors = await client.embed(texts);
+  const vectors = await client.embed(texts, { task: "clustering" });
   if (vectors.some((vector) => !vector)) return null;
   const latest = vectors[vectors.length - 1] as number[];
   const similarities = vectors
@@ -926,7 +1077,7 @@ export function wrapLanguageModelWithSemanticCache(
     // path embeds only when it actually has an answer worth storing.
     const scoped = semanticCacheEntries.filter((entry) => entry.scope === info.scope);
     if (scoped.length === 0) return { vector: null };
-    const vector = await client.embedOne(info.query);
+    const vector = await client.embedOne(info.query, { task: "clustering" });
     if (!vector) return { vector: null };
     let best: { entry: SemanticCacheEntry; score: number } | null = null;
     for (const entry of scoped) {
@@ -961,7 +1112,7 @@ export function wrapLanguageModelWithSemanticCache(
     if (info && result?.finishReason?.unified === "stop") {
       const answer = textFromGenerateResult(result);
       if (answer) {
-        const storedVector = vector ?? (await client.embedOne(info.query));
+        const storedVector = vector ?? (await client.embedOne(info.query, { task: "clustering" }));
         if (storedVector) store(info, storedVector, answer);
       }
     }
@@ -1004,7 +1155,7 @@ export function wrapLanguageModelWithSemanticCache(
         return;
       }
       if (toolCall || finish !== "stop" || !text.trim()) return;
-      const storedVector = vector ?? (await client.embedOne(info.query));
+      const storedVector = vector ?? (await client.embedOne(info.query, { task: "clustering" }));
       if (storedVector) store(info, storedVector, text);
     })().catch(() => {
       // The cache must never affect a stream the model is already producing.
@@ -1413,6 +1564,8 @@ export async function closestMemoryUnits(
   try {
     vectors = await client.embed([query, ...scan.map((unit) => unit.text)], {
       stable: (_text, index) => index > 0,
+      task: "search",
+      role: firstTextIsQuery,
     });
   } catch {
     return [];
@@ -1502,7 +1655,7 @@ export async function retrieveMemoryFile(
 
   const vectors = await client.embed(
     [prompt, ...chunks.map(memoryChunkEmbeddingText)],
-    { stable: (_text, index) => index > 0 },
+    { stable: (_text, index) => index > 0, task: "search", role: firstTextIsQuery },
   );
   const promptVector = vectors[0];
   if (!promptVector) return "";
@@ -1663,6 +1816,8 @@ export async function pruneSupersededMemoryFacts(
   try {
     vectors = await client.embed([...facts, ...scan.map((unit) => unit.text)], {
       stable: (_text, index) => index >= facts.length,
+      task: "search",
+      role: (_text, index) => (index < facts.length ? "query" : "document"),
     });
   } catch {
     return unchanged;
@@ -2166,6 +2321,12 @@ export interface SearchIndexState {
 
 export const searchIndexes = new Map<string, SearchIndexState>();
 
+export function isCodeSearchPath(path: string): boolean {
+  const lower = path.toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  return dot > 0 && SEARCH_CODE_EXTENSIONS.has(lower.slice(dot));
+}
+
 export function isSearchableFile(name: string): boolean {
   const lower = name.toLowerCase();
   // The memory files have their own retrieval path; if a user-memory location
@@ -2327,7 +2488,7 @@ export async function refreshSearchIndex(root: string, client: EmbeddingClient):
       for (const file of pending) {
         for (const chunk of file.chunks) documents.push(`${file.relativePath}\n${chunk.text}`);
       }
-      const vectors = await client.embed(documents);
+      const vectors = await client.embed(documents, { task: "search" });
       if (vectors.length > 0 && vectors.every((vector) => !vector)) {
         throw new Error("embeddings endpoint unavailable while indexing");
       }
@@ -2401,20 +2562,27 @@ export async function semanticSearchProject(
     return "[semantic_search] No indexable text was found in the project (or the embeddings endpoint is unavailable). Use grep/glob instead.";
   }
 
-  const queryVector = await client.embedOne(trimmedQuery);
+  const queryVector = await client.embedOne(trimmedQuery, { task: "search", role: "query" });
   if (!queryVector) {
     return "[semantic_search] The embeddings endpoint is unavailable right now. Use grep/glob instead, or retry later.";
   }
 
   const matches = candidates
-    .map((chunk) => ({ chunk, score: cosineSimilarity(queryVector, chunk.vector as number[]) }))
+    .map((chunk) => {
+      const rawScore = cosineSimilarity(queryVector, chunk.vector as number[]);
+      return {
+        chunk,
+        rawScore,
+        score: rawScore + (isCodeSearchPath(chunk.path) ? SEARCH_CODE_SCORE_BOOST : 0),
+      };
+    })
     .sort((a, b) => b.score - a.score)
     .slice(0, topK);
 
   const output: string[] = [];
   let used = 0;
-  for (const { chunk, score } of matches) {
-    const header = `### ${chunk.path}:${chunk.start}-${chunk.end} (similarity ${score.toFixed(3)})`;
+  for (const { chunk, rawScore } of matches) {
+    const header = `### ${chunk.path}:${chunk.start}-${chunk.end} (similarity ${rawScore.toFixed(3)})`;
     const snippet = chunk.text.length > 900 ? `${chunk.text.slice(0, 900)}\n… [chunk truncated]` : chunk.text;
     const block = `${header}\n\`\`\`\n${snippet}\n\`\`\``;
     if (used + block.length > 12_000) break;
@@ -2473,6 +2641,8 @@ export async function selectToolsSemantically(
   try {
     const vectors = await client.embed([prompt, ...documents], {
       stable: (_text, index) => index > 0,
+      task: "search",
+      role: firstTextIsQuery,
     });
     promptVector = vectors[0] ?? null;
     toolVectors = vectors.slice(1);

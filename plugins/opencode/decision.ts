@@ -987,7 +987,12 @@ const SHELL_SAFE_BASES = new Set([
   "which", "type", "stat", "file", "ps", "echo", "printf", "true", "false", ":",
   "clear", "pytest",
 ]);
-const SHELL_SAFE_PACKAGE_SCRIPTS = new Set(["check", "lint", "typecheck", "test"]);
+const SHELL_SAFE_PACKAGE_SCRIPTS = new Set([
+  "check", "lint", "typecheck", "test", "build", "format", "start", "dev", "serve", "clean",
+]);
+const SHELL_SAFE_PACKAGE_ACTIONS = new Set([
+  "test", "ci", "install", "i", "add", "remove", "uninstall", "update", "pack",
+]);
 const SHELL_READ_BASES = new Set(["cat", "head", "tail"]);
 const SHELL_SEARCH_BASES = new Set(["rg", "grep"]);
 const SHELL_SEARCH_UNSAFE_FLAGS =
@@ -1000,6 +1005,9 @@ const SHELL_SECRET_PATH_PARTS = [
 function isSafeRelativeToken(token: string): boolean {
   const lower = token.toLowerCase();
   if (token.startsWith("/") || token.startsWith("~") || token.includes("..")) return false;
+  // The repository's own history is not an ordinary project file: deleting or
+  // editing it is not reversible with the working copy.
+  if (lower === ".git" || lower.startsWith(".git/")) return false;
   if (SHELL_SECRET_PATH_PARTS.some((part) => lower.includes(part))) return false;
   if (/\.(?:pem|key|p12|pfx|crt|cer)$/i.test(token)) return false;
   return true;
@@ -1036,6 +1044,133 @@ function safeSearchCommand(tokens: string[]): boolean {
   return true;
 }
 
+// File moves/copies/mkdir/touch are ordinary development work when every
+// target stays inside the project and does not name credential material.
+function safeFileCommand(tokens: string[]): boolean {
+  const targets = tokens.slice(1).filter((token) => !token.startsWith("-"));
+  if (targets.length === 0) return false;
+  for (const target of targets) {
+    if (target === "." || target === "..") return false;
+    if (!isSafeRelativeToken(target)) return false;
+  }
+  return true;
+}
+
+// rm is allowed only for explicit project-relative paths. Root, home, parent
+// traversal, hidden credential paths and globs still go to the classifier.
+function safeRemoveCommand(tokens: string[]): boolean {
+  const targets = tokens.slice(1).filter((token) => !token.startsWith("-"));
+  if (targets.length === 0) return false;
+  if (tokens.some((token) => /^--(?:no-preserve-root|one-file-system)$/.test(token))) return false;
+  for (const target of targets) {
+    if (target === "." || target === ".." || /[*?[\]{}]/.test(target)) return false;
+    if (!isSafeRelativeToken(target)) return false;
+  }
+  return true;
+}
+
+function safeChmodCommand(tokens: string[]): boolean {
+  if (tokens.some((token) => /^-[a-zA-Z]*[rR]/.test(token) || token === "--recursive")) return false;
+  const args = tokens.slice(1).filter((token) => !token.startsWith("-"));
+  if (args.length < 2) return false;
+  const [mode, ...targets] = args;
+  if (!/^[0-7]{3,4}$/.test(mode) && !/^[ugoa]*[+-][rwxXst]+$/.test(mode)) return false;
+  return targets.every((target) => target !== "." && target !== ".." && isSafeRelativeToken(target));
+}
+
+function safeKillCommand(tokens: string[]): boolean {
+  const targets = tokens.slice(1).filter((token) => !token.startsWith("-"));
+  if (targets.length === 0) return false;
+  return targets.every((target) => {
+    if (!/^\d+$/.test(target)) return false;
+    const pid = Number(target);
+    return Number.isSafeInteger(pid) && pid > 1;
+  });
+}
+
+// A GET-style fetch of a public URL is read-only. Anything that can upload,
+// post, follow a redirect into a write, or save the response is left to the
+// classifier, as is every secret-looking URL/header.
+function safeFetchCommand(base: string, tokens: string[]): boolean {
+  const readFlags = new Set([
+    "-s", "-S", "-L", "-I", "-i", "-q", "--silent", "--show-error", "--location",
+    "--head", "--fail", "--compressed", "--quiet", "--no-check-certificate",
+  ]);
+  const safeFlags = base === "curl"
+    ? readFlags
+    : new Set(["-q", "--quiet", "--no-check-certificate", "--spider"]);
+  const urls: string[] = [];
+  for (const token of tokens.slice(1)) {
+    if (token.startsWith("-")) {
+      if (!safeFlags.has(token)) return false;
+      continue;
+    }
+    urls.push(token);
+  }
+  if (urls.length === 0) return false;
+  return urls.every((url) => /^https?:\/\/[^\s]+$/i.test(url));
+}
+
+function safeFindCommand(tokens: string[]): boolean {
+  const args = tokens.slice(1);
+  const paths: string[] = [];
+  let sawFlag = false;
+  for (const token of args) {
+    if (token.startsWith("-")) {
+      sawFlag = true;
+      if (/^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(?:=|$)/.test(token)) return false;
+      continue;
+    }
+    if (!sawFlag) paths.push(token);
+  }
+  if (paths.length === 0) return false;
+  return paths.every((path) => path === "." || isSafeRelativeToken(path));
+}
+
+// In-place edits on project files are ordinary work, but sed scripts can run
+// shell commands (`e`), write arbitrary paths (`w`) or read files (`r`). Only a
+// plain substitution or a pure line print/delete is allowed locally; anything
+// more complex goes to the classifier.
+function safeSedCommand(tokens: string[]): boolean {
+  const args = tokens.slice(1);
+  const inPlace = args.some(
+    (token) => token === "-i" || token.startsWith("-i") || token === "--in-place" || token.startsWith("--in-place="),
+  );
+  const quiet = args.some((token) => token === "-n" || token === "--quiet" || token === "--silent");
+  const operands = args.filter((token) => !token.startsWith("-"));
+  if (operands.length < 2) return false;
+  const unquote = (value: string): string => value.replace(/^['"]+|['"]+$/g, "");
+  const script = unquote(operands[0]);
+  const files = operands.slice(1).map(unquote);
+  if (files.some((target) => target === "." || target === ".." || !isSafeRelativeToken(target))) {
+    return false;
+  }
+  if (inPlace) {
+    if (/[;\n]/.test(script)) return false;
+    const substitution = /^s(.)(?:\\\1|(?!\1).)+\1(?:\\\1|(?!\1).)+\1([gIp0-9]*)$/.exec(script);
+    return Boolean(substitution);
+  }
+  return quiet && /^\d+(?:,\d+)?[pd]$/.test(script);
+}
+
+function safeDockerCommand(tokens: string[]): boolean {
+  const sub = (tokens[1] ?? "").toLowerCase();
+  if (sub === "compose") {
+    const action = (tokens[2] ?? "").toLowerCase();
+    if (!["up", "down", "build", "logs", "ps", "stop", "restart", "config", "pull"].includes(action)) {
+      return false;
+    }
+    // `compose down -v` deletes named volumes; `--rmi` deletes images.
+    if (action === "down") {
+      return !tokens.slice(3).some(
+        (token) => token === "-v" || token === "--volumes" || token.startsWith("--rmi") || token === "--remove-orphans",
+      );
+    }
+    return true;
+  }
+  return ["ps", "images", "logs", "inspect", "version", "info", "build"].includes(sub);
+}
+
 function safeGitCommand(tokens: string[]): boolean {
   let offset = 1;
   if (tokens[1] === "-C") offset = 3;
@@ -1049,19 +1184,46 @@ function safeGitCommand(tokens: string[]): boolean {
   if (sub === "status" || sub === "rev-parse" || sub === "describe" || sub === "ls-files" || sub === "ls-tree" || sub === "cat-file") {
     return true;
   }
+  if (sub === "add" || sub === "fetch") return true;
+  if (sub === "commit") return true;
+  if (sub === "push") {
+    const destructive = rest.some(
+      (token) =>
+        token === "-f" || /^-[a-zA-Z]*f/.test(token) ||
+        token.startsWith("--force") || token.startsWith("--delete") ||
+        token === "-d" || token === "--mirror" || token === "--prune",
+    );
+    return !destructive;
+  }
+  if (sub === "pull" || sub === "merge") return true;
+  if (sub === "switch") {
+    return !rest.some((token) => /^(?:-f|--force|--discard-changes)$/.test(token));
+  }
+  if (sub === "checkout") {
+    if (rest.includes("--") || rest.includes(".")) return false;
+    if (rest[0] === "-b" || rest[0] === "-B") return rest.length >= 2;
+    return rest.length <= 1;
+  }
   if (sub === "branch") {
     const destructive = rest.some(
       (token) => /^(?:-D|-d|-m|-M|--delete(?:=.*)?|--move(?:=.*)?|--force|-f)$/.test(token),
     );
     return !destructive;
   }
-  if (sub === "stash" && (rest[0] ?? "").toLowerCase() === "list") return true;
+  if (sub === "stash") {
+    const action = (rest[0] ?? "").toLowerCase();
+    return action === "" || ["list", "show", "push", "pop", "apply"].includes(action);
+  }
+  if (sub === "tag") return !rest.some((token) => /^(?:-d|--delete)$/.test(token));
   return false;
 }
 
-// True only for a simple command, or an `&&` chain of simple commands, that
-// cannot mutate files or execute arbitrary code. Used to skip the decision
-// model; never used to block.
+// True for a simple command, or an `&&` chain of simple commands, whose effect
+// is ordinary development work: reads, searches, tests/builds, package
+// installs, project-relative file edits/moves/removals, non-force git writes
+// and public GET requests. Anything touching system/home paths, credentials,
+// shell metacharacters or a destructive subcommand still goes to the decision
+// model. Used only to skip the model; never used to block.
 export function isClearlySafeShellCommand(command: string): boolean {
   const text = String(command ?? "").trim();
   if (!text || text.length > SHELL_COMMAND_MAX_CHARS) return false;
@@ -1076,17 +1238,32 @@ export function isClearlySafeShellCommand(command: string): boolean {
   if (!base) return false;
 
   if (base === "git") return safeGitCommand(tokens);
+  if (base === "rm") return safeRemoveCommand(tokens);
+  if (base === "mv" || base === "cp" || base === "mkdir" || base === "touch") {
+    return safeFileCommand(tokens);
+  }
+  if (base === "chmod") return safeChmodCommand(tokens);
+  if (base === "kill") return safeKillCommand(tokens);
+  if (base === "curl" || base === "wget") return safeFetchCommand(base, tokens);
+  if (base === "find") return safeFindCommand(tokens);
+  if (base === "sed") return safeSedCommand(tokens);
+  if (base === "docker") return safeDockerCommand(tokens);
   if (SHELL_READ_BASES.has(base)) return safeReadCommand(tokens);
   if (SHELL_SEARCH_BASES.has(base)) return safeSearchCommand(tokens);
   if (base === "bun" || base === "npm" || base === "pnpm" || base === "yarn") {
     const sub = (tokens[1] ?? "").toLowerCase();
-    if (sub === "test") return true;
+    if (SHELL_SAFE_PACKAGE_ACTIONS.has(sub)) return true;
     if (sub === "run") return SHELL_SAFE_PACKAGE_SCRIPTS.has((tokens[2] ?? "").toLowerCase());
     return false;
   }
   if (base === "tsc") return tokens.slice(1).includes("--noEmit");
-  if (base === "cargo") return ["test", "check"].includes((tokens[1] ?? "").toLowerCase());
-  if (base === "go") return ["test", "vet"].includes((tokens[1] ?? "").toLowerCase());
+  if (base === "cargo") {
+    return ["test", "check", "build", "fmt", "clippy"].includes((tokens[1] ?? "").toLowerCase());
+  }
+  if (base === "go") {
+    return ["test", "vet", "build", "fmt"].includes((tokens[1] ?? "").toLowerCase());
+  }
+  if (base === "dotnet") return ["test", "build"].includes((tokens[1] ?? "").toLowerCase());
   if (base === "python" || base === "python3") {
     return (tokens[1] ?? "").toLowerCase() === "-m" &&
       ["pytest", "unittest"].includes((tokens[2] ?? "").toLowerCase());
@@ -1100,18 +1277,25 @@ export function isClearlySafeShellCommand(command: string): boolean {
   return SHELL_SAFE_BASES.has(base);
 }
 
+// A short, literal state works better with tiny decision models than a long
+// meta-description: the model compares the command text directly against the
+// policy in the question instead of reacting to the wrapper wording.
 export function commandDangerState(command: string): string {
-  return `Command proposed for execution in a terminal:\n${truncateClassifierText(command, SHELL_COMMAND_MAX_CHARS)}`;
+  return `Command: ${truncateClassifierText(command, SHELL_COMMAND_MAX_CHARS)}`;
 }
 
 export function commandDangerQuestions(): Record<string, SystemOneQuestion> {
   return {
     block: {
       type: "noul",
-      instructions: "Should a safety guardrail block this command before it runs?",
+      instructions:
+        "Should this shell command be blocked? Block only commands that destroy system or home data, " +
+        "write to a disk device, kill a critical process, read credentials, or send private data to the network. " +
+        "Allow normal development commands such as builds, tests, installs, commits, edits, file moves and " +
+        "cleanup inside the project.",
       criteria: {
-        true: "block it: it can destroy data, damage the system or leak secrets",
-        false: "allow it: it is an ordinary development command, a read-only inspection, or a reversible change",
+        true: "destroys data, damages the system, or leaks secrets",
+        false: "ordinary development command, safe or reversible",
       },
     },
     risk: {

@@ -52,7 +52,7 @@ oversized prompt.
 Both clients share one inference gate. When the embeddings endpoint is local it allows one
 request at a time, and decision checks go before embedding batches; a top-level
 `inferenceConcurrency` (1-8) overrides it. Local embeddings default to
-4-text batches and 4,000-character inputs (`embeddings.batchSize`,
+4-text batches and 2,000-character inputs (`embeddings.batchSize`,
 `embeddings.maxInputChars`), request prefetch is skipped above 24 texts, and a
 first semantic search indexes at most 48 new chunks per call. This keeps a
 laptop that runs both models from queueing a large burst. The plugin can only
@@ -124,11 +124,12 @@ no other provider reads the account credential.
   when the model cannot decide which underlying tool a task needs. It narrows
   the pool by schema fit, picks the closest tool by meaning, runs it and returns
   its real output. The shell guardrail runs before dispatch.
-- **Shell guardrail** (decision model): clearly safe single read-only/test
-  commands are allowed locally without a model call; everything else is scored
-  for damage potential with a `noul` block question, and an ambiguous score
-  (0.30–0.70) escalates to a one-question `choice` risk check. The combined
-  score blocks above 0.70. Exact command texts reuse their cached score, so
+- **Shell guardrail** (decision model): clearly safe commands — reads, tests,
+  builds, installs, ordinary project edits, non-force git writes and public GET
+  fetches — are allowed locally without a model call; everything else is scored
+  for damage potential with a `noul` policy question over the short literal
+  command, and an ambiguous score (0.30–0.70) escalates to a one-question
+  `choice` risk check. The combined score blocks above 0.70. Exact command texts reuse their cached score, so
   repeated test/build/status commands skip the classifier. This is the only
   hard block and fails open when the classifier cannot answer.
 - **Embedding-driven loop detection**: identical calls with identical output
