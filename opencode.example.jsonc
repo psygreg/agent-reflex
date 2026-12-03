@@ -37,7 +37,7 @@
     //                  tool, and the systemone_check_confidence tool.
     //   contextWindow  Optional classifier context window in tokens. When omitted,
     //                  a local/LAN endpoint is probed once at <baseURL>/models for
-    //                  its reported context length and capped at 4096; a remote
+    //                  its reported context length and capped at 2048; a remote
     //                  endpoint defaults to 8192. Every System One request is
     //                  fitted to this window before it is sent, so small local
     //                  decision models never overflow.
@@ -153,7 +153,7 @@
     //     "provider": "llamacpp",
     //     "baseURL": "http://127.0.0.1:1123/v1",
     //     "model": "liquid-d1",
-    //     "contextWindow": 4096,
+    //     "contextWindow": 2048,
     //     "inferenceConcurrency": 1,
     //     "userMemoryPath": "~/Documents/USER_REFLEX.md",
     //     "embeddings": {

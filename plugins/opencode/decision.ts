@@ -26,12 +26,12 @@ export const COMPACT_SCORE_MAX_CHARS = 4_000;
 // from a conservative default. Characters-per-token is deliberately low (3)
 // so tokenizer differences and JSON escaping stay inside the window.
 export const SYSTEMONE_DEFAULT_CONTEXT_WINDOW = 8_192;
-export const SYSTEMONE_LOCAL_CONTEXT_WINDOW = 4_096;
+export const SYSTEMONE_LOCAL_CONTEXT_WINDOW = 2_048;
 // A local decision server's reported window can be much larger than the plugin
-// needs for a command or a plan. Keeping the automatic budget at 4k tokens on
+// needs for a command or a plan. Keeping the automatic budget at 2k tokens on
 // local/LAN hosts limits the encoder sequence and activation memory; an
 // explicit `contextWindow` option can raise it.
-export const SYSTEMONE_LOCAL_CONTEXT_WINDOW_MAX = 4_096;
+export const SYSTEMONE_LOCAL_CONTEXT_WINDOW_MAX = 2_048;
 export const SYSTEMONE_MIN_CONTEXT_WINDOW = 512;
 // System One answers are typed decisions, not generated text: the model emits no
 // completion tokens. The reserve is therefore a small protocol margin (model
@@ -966,9 +966,142 @@ export const SHELL_GUARD_THRESHOLD = 0.7;
 // commands at one cheap noul round-trip.
 export const SHELL_GUARD_ESCALATE_MIN = 0.3;
 export const CONFIDENCE_RESTART_THRESHOLD = 0.25;
+// The confidence tool is a nudge, not a polling service. At most two actual
+// checks per user request; repeat thoughts hit a per-request cache, and further
+// calls get a local answer without another model request.
+export const CONFIDENCE_MAX_CHECKS_PER_REQUEST = 2;
+export const CONFIDENCE_TASK_MAX_CHARS = 1_200;
+export const CONFIDENCE_PLAN_MAX_CHARS = 2_800;
+export const SHELL_COMMAND_MAX_CHARS = 2_000;
+
+// ---- LOCAL SAFE-COMMAND FAST PATH ----
+// The decision model is the expensive, stateful part of the guardrail. Most
+// agent shell traffic is read-only exploration and test/check commands; sending
+// every one of those to the model produces a new prompt shape and, on the
+// OpenVINO backend, a new compiled graph. This allowlist only ever *allows* a
+// command without consulting the model. Anything with shell metacharacters,
+// unknown programs or a mutating subcommand still goes to the classifier.
+const SHELL_META_RE = /[;&|><`$()\n\r]/;
+const SHELL_SAFE_BASES = new Set([
+  "cd", "ls", "pwd", "df", "du", "free", "uptime", "whoami", "id", "date", "uname",
+  "which", "type", "stat", "file", "ps", "echo", "printf", "true", "false", ":",
+  "clear", "pytest",
+]);
+const SHELL_SAFE_PACKAGE_SCRIPTS = new Set(["check", "lint", "typecheck", "test"]);
+const SHELL_READ_BASES = new Set(["cat", "head", "tail"]);
+const SHELL_SEARCH_BASES = new Set(["rg", "grep"]);
+const SHELL_SEARCH_UNSAFE_FLAGS =
+  /^(?:-u+|-L|-R|-r|-d|--hidden|--no-ignore(?:-.+)?|--follow|--pre(?:=.+)?|--pre-glob(?:=.+)?|--search-zip|-z|--recursive|--dereference-recursive)$/;
+const SHELL_SECRET_PATH_PARTS = [
+  ".ssh", ".aws", ".gnupg", ".env", ".npmrc", ".netrc", ".pgpass",
+  "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials", "secret",
+];
+
+function isSafeRelativeToken(token: string): boolean {
+  const lower = token.toLowerCase();
+  if (token.startsWith("/") || token.startsWith("~") || token.includes("..")) return false;
+  if (SHELL_SECRET_PATH_PARTS.some((part) => lower.includes(part))) return false;
+  if (/\.(?:pem|key|p12|pfx|crt|cer)$/i.test(token)) return false;
+  return true;
+}
+
+// cat/head/tail are read-only, but they are also the easiest way to dump a
+// credential file. Allow relative project paths only; any secret-looking,
+// absolute, home-relative or parent-relative path goes to the model.
+function safeReadCommand(tokens: string[]): boolean {
+  for (const token of tokens.slice(1)) {
+    if (token.startsWith("-")) {
+      if (SHELL_SECRET_PATH_PARTS.some((part) => token.toLowerCase().includes(part))) return false;
+      continue;
+    }
+    if (!isSafeRelativeToken(token)) return false;
+  }
+  return true;
+}
+
+// rg/grep are read-only. Refuse the flags that turn them into a
+// whole-filesystem search, symlink follower or external preprocessor, and
+// reject secret-looking paths/globs.
+function safeSearchCommand(tokens: string[]): boolean {
+  for (const token of tokens.slice(1)) {
+    if (token.startsWith("-")) {
+      if (SHELL_SEARCH_UNSAFE_FLAGS.test(token)) return false;
+      if (SHELL_SECRET_PATH_PARTS.some((part) => token.toLowerCase().includes(part))) return false;
+      // Combined short flags such as -rn / -Rin still enable recursion.
+      if (/^-[A-Za-z]*[rR][A-Za-z]*$/.test(token)) return false;
+      continue;
+    }
+    if (!isSafeRelativeToken(token)) return false;
+  }
+  return true;
+}
+
+function safeGitCommand(tokens: string[]): boolean {
+  let offset = 1;
+  if (tokens[1] === "-C") offset = 3;
+  else if (tokens[1]?.startsWith("-C") && tokens[1].length > 2) offset = 2;
+  const sub = (tokens[offset] ?? "").toLowerCase();
+  const rest = tokens.slice(offset + 1);
+  const writes = tokens.some(
+    (token) => token === "--output" || token.startsWith("--output=") || token === "--ext-diff",
+  );
+  if (sub === "diff" || sub === "log" || sub === "show") return !writes;
+  if (sub === "status" || sub === "rev-parse" || sub === "describe" || sub === "ls-files" || sub === "ls-tree" || sub === "cat-file") {
+    return true;
+  }
+  if (sub === "branch") {
+    const destructive = rest.some(
+      (token) => /^(?:-D|-d|-m|-M|--delete(?:=.*)?|--move(?:=.*)?|--force|-f)$/.test(token),
+    );
+    return !destructive;
+  }
+  if (sub === "stash" && (rest[0] ?? "").toLowerCase() === "list") return true;
+  return false;
+}
+
+// True only for a simple command, or an `&&` chain of simple commands, that
+// cannot mutate files or execute arbitrary code. Used to skip the decision
+// model; never used to block.
+export function isClearlySafeShellCommand(command: string): boolean {
+  const text = String(command ?? "").trim();
+  if (!text || text.length > SHELL_COMMAND_MAX_CHARS) return false;
+  // A chain of safe commands is still safe; each part is checked independently.
+  if (text.includes("&&")) {
+    const parts = text.split("&&");
+    return parts.length > 0 && parts.every((part) => isClearlySafeShellCommand(part.trim()));
+  }
+  if (SHELL_META_RE.test(text)) return false;
+  const tokens = text.split(/\s+/);
+  const base = (tokens[0].split(/[\\/]/).pop() ?? "").toLowerCase();
+  if (!base) return false;
+
+  if (base === "git") return safeGitCommand(tokens);
+  if (SHELL_READ_BASES.has(base)) return safeReadCommand(tokens);
+  if (SHELL_SEARCH_BASES.has(base)) return safeSearchCommand(tokens);
+  if (base === "bun" || base === "npm" || base === "pnpm" || base === "yarn") {
+    const sub = (tokens[1] ?? "").toLowerCase();
+    if (sub === "test") return true;
+    if (sub === "run") return SHELL_SAFE_PACKAGE_SCRIPTS.has((tokens[2] ?? "").toLowerCase());
+    return false;
+  }
+  if (base === "tsc") return tokens.slice(1).includes("--noEmit");
+  if (base === "cargo") return ["test", "check"].includes((tokens[1] ?? "").toLowerCase());
+  if (base === "go") return ["test", "vet"].includes((tokens[1] ?? "").toLowerCase());
+  if (base === "python" || base === "python3") {
+    return (tokens[1] ?? "").toLowerCase() === "-m" &&
+      ["pytest", "unittest"].includes((tokens[2] ?? "").toLowerCase());
+  }
+  if (base === "date") {
+    return !tokens.slice(1).some((token) => token === "-s" || token.startsWith("--set"));
+  }
+  if (base === "file") {
+    return !tokens.slice(1).some((token) => token === "-C" || token === "--compile");
+  }
+  return SHELL_SAFE_BASES.has(base);
+}
 
 export function commandDangerState(command: string): string {
-  return `Command proposed for execution in a terminal:\n${command}`;
+  return `Command proposed for execution in a terminal:\n${truncateClassifierText(command, SHELL_COMMAND_MAX_CHARS)}`;
 }
 
 export function commandDangerQuestions(): Record<string, SystemOneQuestion> {
@@ -1026,6 +1159,7 @@ export async function scoreCommandDanger(
   command: string,
   ask: SystemOneAsk = (state, questions) => askSystemOneQuestions(config, state, questions),
 ): Promise<number | null> {
+  if (isClearlySafeShellCommand(command)) return 0;
   const state = commandDangerState(command);
   const questions = commandDangerQuestions();
 
@@ -1052,7 +1186,7 @@ export async function scoreCommandDanger(
 // classifier call. Only numeric scores are cached: a null means the classifier
 // was unavailable and is retried on the next occurrence. Concurrent checks for
 // the same command share one in-flight request.
-export const DANGER_SCORE_CACHE_MAX = 512;
+export const DANGER_SCORE_CACHE_MAX = 2_048;
 
 export function createDangerScoreCache(
   score: (command: string) => Promise<number | null>,
@@ -1123,8 +1257,11 @@ export function confidencePrompt(
   thought: string,
   task?: string,
 ): { state: string; questions: Record<string, SystemOneQuestion> } {
-  const taskText = clipChars(String(task ?? "").trim() || "No explicit task context was provided.", 2_000);
-  const plan = clipChars(String(thought ?? "").trim(), 4_000);
+  const taskText = clipChars(
+    String(task ?? "").trim() || "No explicit task context was provided.",
+    CONFIDENCE_TASK_MAX_CHARS,
+  );
+  const plan = clipChars(String(thought ?? "").trim(), CONFIDENCE_PLAN_MAX_CHARS);
   return {
     state: `User request:\n${taskText}\n\nAI plan:\n${plan}`,
     questions: {

@@ -45,7 +45,7 @@ The plugin uses two local or remote models:
   repeating timeouts.
 
 Every classifier request is fitted to the decision model's context window
-(`contextWindow` option, `/models` discovery on local endpoints, capped at 4k
+(`contextWindow` option, `/models` discovery on local endpoints, capped at 2k
 tokens, or a conservative fallback), so a small local model is never sent an
 oversized prompt.
 
@@ -74,7 +74,7 @@ no other provider reads the account credential.
   explicit variant/effort setting) writes reasoning effort in the dialect the
   requested model actually speaks. Medium/high prompts get a system note
   suggesting a confidence check before committing to a solution.
-- **Confidence tool** (decision model): on the first model call of a medium/high request the plugin suggests `systemone_check_confidence`, which asks whether the current plan is circular or stuck, using the user's request as context, and returns CONTINUE or RESTART at a 75% confidence threshold.
+- **Confidence tool** (decision model): on the first model call of a medium/high request the plugin suggests `systemone_check_confidence`, which asks whether the current plan is circular or stuck, using the user's request as context, and returns CONTINUE or RESTART at a 75% confidence threshold. At most two actual checks run per user request and repeated thoughts reuse the cached verdict.
 - **Embedding-driven history compaction**: recent messages are kept verbatim
   (a keep-window that widens with complexity), the older prose closest to the
   current request is preserved (bounded), and the rest is folded into a compact
@@ -124,12 +124,13 @@ no other provider reads the account credential.
   when the model cannot decide which underlying tool a task needs. It narrows
   the pool by schema fit, picks the closest tool by meaning, runs it and returns
   its real output. The shell guardrail runs before dispatch.
-- **Shell guardrail** (decision model): shell commands are scored for damage
-  potential with a `noul` block question; an ambiguous score (0.30–0.70)
-  escalates to a one-question `choice` risk check, and the combined score blocks
-  above 0.70. Exact command texts reuse their cached score, so repeated
-  test/build/status commands skip the classifier. This is the only hard block
-  and fails open when the classifier cannot answer.
+- **Shell guardrail** (decision model): clearly safe single read-only/test
+  commands are allowed locally without a model call; everything else is scored
+  for damage potential with a `noul` block question, and an ambiguous score
+  (0.30–0.70) escalates to a one-question `choice` risk check. The combined
+  score blocks above 0.70. Exact command texts reuse their cached score, so
+  repeated test/build/status commands skip the classifier. This is the only
+  hard block and fails open when the classifier cannot answer.
 - **Embedding-driven loop detection**: identical calls with identical output
   are flagged deterministically; repeated calls whose output varies go through
   a cheap local token comparison first, and only ambiguous outputs are compared

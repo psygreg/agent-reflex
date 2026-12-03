@@ -40,6 +40,7 @@ import {
   buildLoopWarning,
   buildSkillSuggestionBlock,
   clipChars,
+  CONFIDENCE_MAX_CHECKS_PER_REQUEST,
   CONFIDENCE_RESTART_THRESHOLD,
   contentToText,
   createDangerScoreCache,
@@ -321,6 +322,12 @@ export default Plugin.define({
     // Latest user request text per session. The confidence tool grounds its
     // judgement in this task instead of evaluating a plan in isolation.
     const latestUserPromptBySession = new Map<string, string>();
+    // Per-request confidence state: a repeated thought returns the cached verdict
+    // and at most two actual model checks run for one user request.
+    const confidenceStateBySession = new Map<
+      string,
+      { promptKey: string; count: number; cache: Map<string, string> }
+    >();
     // Incremental long-term fold state per session. `folded` holds the message
     // identities already summarized into the block (scored by the same identity
     // key as the history verdicts, so a message is folded at most once per
@@ -397,6 +404,10 @@ export default Plugin.define({
       const userMessage = latestUserMessage(messages);
       const userPrompt0 = contentToText(userMessage?.content);
       if (userPrompt0.trim()) latestUserPromptBySession.set(event.sessionID, userPrompt0);
+      const confidenceState = confidenceStateBySession.get(event.sessionID);
+      if (!confidenceState || confidenceState.promptKey !== promptKey) {
+        confidenceStateBySession.set(event.sessionID, { promptKey, count: 0, cache: new Map() });
+      }
       let decisionCache = promptKey ? requestDecisionsBySession.get(event.sessionID) : undefined;
       // True exactly for the first model call of a user request. Compaction and
       // history scoring are request-level decisions, so they only run here; tool
@@ -1119,7 +1130,7 @@ export default Plugin.define({
       editor.add({
         name: CONFIDENCE_TOOL,
         description:
-          "Ask System One to evaluate your current line of thought against the user's request before you commit to it. Pass your reasoning so far, or your draft solution. Returns a confidence score and a verdict. If the verdict is RESTART, discard that line of thought and solve the problem again more directly.",
+          "Ask System One to evaluate your current line of thought against the user's request before you commit to it. Pass your reasoning so far, or your draft solution. Returns a confidence score and a verdict. If the verdict is RESTART, discard that line of thought and solve the problem again more directly. At most two actual checks run per user request; repeated thoughts reuse the previous verdict.",
         input: {
           type: "object",
           properties: {
@@ -1138,25 +1149,39 @@ export default Plugin.define({
 
           const task = latestUserPromptBySession.get(sessionID) ?? "";
           const threshold = Math.round((1 - CONFIDENCE_RESTART_THRESHOLD) * 100);
+          let state = confidenceStateBySession.get(sessionID);
+          if (!state) {
+            state = { promptKey: "", count: 0, cache: new Map() };
+            confidenceStateBySession.set(sessionID, state);
+          }
+          const cached = state.cache.get(thought);
+          if (cached) return { content: cached };
+          if (state.count >= CONFIDENCE_MAX_CHECKS_PER_REQUEST) {
+            return {
+              content: `Confidence check limit (${CONFIDENCE_MAX_CHECKS_PER_REQUEST}) reached for this request. Continue with your current approach and only re-check after the next user message.`,
+            };
+          }
+          state.count++;
 
           try {
             const assessment = await assessConfidence(config, thought, task, askSystemOneQueued);
 
+            let content: string;
             if (!assessment) {
-              return { content: "System One confidence check unavailable. Continue with your current approach." };
+              content = "System One confidence check unavailable. Continue with your current approach.";
+            } else {
+              const pct = (assessment.confidence * 100).toFixed(1);
+              console.log(`[System One Tool]: Thought confidence ${pct}% (threshold ${threshold}%).`);
+              content = assessment.restart
+                ? `Confidence ${pct}% is below the ${threshold}% threshold. Verdict: RESTART. Discard this line of thought and solve the problem again, focusing on the cleanest, most direct solution.`
+                : `Confidence ${pct}%. Verdict: CONTINUE.`;
             }
-
-            const pct = (assessment.confidence * 100).toFixed(1);
-            console.log(`[System One Tool]: Thought confidence ${pct}% (threshold ${threshold}%).`);
-
-            if (assessment.restart) {
-              return {
-                content: `Confidence ${pct}% is below the ${threshold}% threshold. Verdict: RESTART. Discard this line of thought and solve the problem again, focusing on the cleanest, most direct solution.`,
-              };
-            }
-            return { content: `Confidence ${pct}%. Verdict: CONTINUE.` };
+            state.cache.set(thought, content);
+            return { content };
           } catch (error: any) {
-            return { content: `System One confidence check failed (${error.message}). Continue with your current approach.` };
+            const content = `System One confidence check failed (${error.message}). Continue with your current approach.`;
+            state.cache.set(thought, content);
+            return { content };
           }
         },
       });
