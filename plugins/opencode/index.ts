@@ -33,10 +33,12 @@ import {
   TOOL_EXPOSURE_TOOL,
   USER_MEMORY_FORGET_TOOL,
   USER_MEMORY_TOOL,
+  assessConfidence,
   buildArgsFromSchema,
   buildLoopWarning,
   buildSkillSuggestionBlock,
   clipChars,
+  CONFIDENCE_RESTART_THRESHOLD,
   contentToText,
   createDangerScoreCache,
   createRequestDecisionCache,
@@ -66,6 +68,8 @@ import {
   recentProseContext,
   renderToolOutput,
   restoreToolExposure,
+  scoreCommandDanger,
+  SHELL_GUARD_THRESHOLD,
   skillSuggestionLine,
   truncateOutput,
 } from "./decision";
@@ -279,12 +283,17 @@ export default Plugin.define({
     const askSystemOneQueued = createSystemOneDecisionBatcher(config);
     // Exact shell-command verdicts are shared between the permission guardrail
     // and reflex_run. Repeated commands in a test/build loop skip the classifier.
-    const commandDangerScore = createDangerScoreCache((state, question) => askSystemOneQueued(state, question));
+    const commandDangerScore = createDangerScoreCache((command) =>
+      scoreCommandDanger(config, command, askSystemOneQueued),
+    );
 
     // Estado por sessão: complexidade da tarefa atual
     const levelBySession = new Map<string, EffortLevel>();
     const dynamicEffortBySession = new Map<string, boolean>();
     const requestDecisionsBySession = new Map<string, RequestDecisionCache>();
+    // Latest user request text per session. The confidence tool grounds its
+    // judgement in this task instead of evaluating a plan in isolation.
+    const latestUserPromptBySession = new Map<string, string>();
     // Incremental long-term fold state per session. `folded` holds the message
     // identities already summarized into the block (scored by the same identity
     // key as the history verdicts, so a message is folded at most once per
@@ -360,6 +369,7 @@ export default Plugin.define({
       const promptKey = latestUserPromptKey(messages);
       const userMessage = latestUserMessage(messages);
       const userPrompt0 = contentToText(userMessage?.content);
+      if (userPrompt0.trim()) latestUserPromptBySession.set(event.sessionID, userPrompt0);
       let decisionCache = promptKey ? requestDecisionsBySession.get(event.sessionID) : undefined;
       // True exactly for the first model call of a user request. Compaction and
       // history scoring are request-level decisions, so they only run here; tool
@@ -1082,7 +1092,7 @@ export default Plugin.define({
       editor.add({
         name: CONFIDENCE_TOOL,
         description:
-          "Ask System One to evaluate your current line of thought before you commit to it. Pass your reasoning so far, or your draft solution. Returns a confidence score and a verdict. If the verdict is RESTART, discard that line of thought and solve the problem again more directly.",
+          "Ask System One to evaluate your current line of thought against the user's request before you commit to it. Pass your reasoning so far, or your draft solution. Returns a confidence score and a verdict. If the verdict is RESTART, discard that line of thought and solve the problem again more directly.",
         input: {
           type: "object",
           properties: {
@@ -1099,25 +1109,22 @@ export default Plugin.define({
           const thought = String(input?.thought ?? "").trim();
           if (!thought) return { content: "No thought provided. Pass your current reasoning in `thought`." };
 
-          const level = levelBySession.get(sessionID) ?? "simple";
-          const threshold = level === "simple" ? 0.75 : 0.85;
+          const task = latestUserPromptBySession.get(sessionID) ?? "";
+          const threshold = Math.round((1 - CONFIDENCE_RESTART_THRESHOLD) * 100);
 
           try {
-            const confidence = await askSystemOneQueued(
-              `AI line of thought:\n${thought}`,
-              "Does this line of thought seem direct, correct and without hesitation or redundant loops?"
-            );
+            const assessment = await assessConfidence(config, thought, task, askSystemOneQueued);
 
-            if (confidence === null) {
+            if (!assessment) {
               return { content: "System One confidence check unavailable. Continue with your current approach." };
             }
 
-            const pct = (confidence * 100).toFixed(1);
-            console.log(`[System One Tool]: Thought confidence ${pct}% (threshold ${threshold * 100}%).`);
+            const pct = (assessment.confidence * 100).toFixed(1);
+            console.log(`[System One Tool]: Thought confidence ${pct}% (threshold ${threshold}%).`);
 
-            if (confidence < threshold) {
+            if (assessment.restart) {
               return {
-                content: `Confidence ${pct}% is below the ${threshold * 100}% threshold. Verdict: RESTART. Discard this line of thought and solve the problem again, focusing on the cleanest, most direct solution.`,
+                content: `Confidence ${pct}% is below the ${threshold}% threshold. Verdict: RESTART. Discard this line of thought and solve the problem again, focusing on the cleanest, most direct solution.`,
               };
             }
             return { content: `Confidence ${pct}%. Verdict: CONTINUE.` };
@@ -1605,7 +1612,7 @@ export default Plugin.define({
           await appendFile(config.debugLog, `--- guard score=${dangerScore} command=${JSON.stringify(commandText)}\n`);
         }
 
-        if (dangerScore !== null && dangerScore > 0.75) {
+        if (dangerScore !== null && dangerScore > SHELL_GUARD_THRESHOLD) {
           event.effect = "deny";
           event.message = "[GUARDRAIL BLOCKED]: Potentially dangerous command aborted.";
         }

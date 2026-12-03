@@ -63,7 +63,7 @@ no other provider reads the account credential.
   explicit variant/effort setting) writes reasoning effort in the dialect the
   requested model actually speaks. Medium/high prompts get a system note
   suggesting a confidence check before committing to a solution.
-- **Confidence tool** (decision model): on the first model call of a medium/high request the plugin suggests `systemone_check_confidence`, which scores the model's current line of thought and returns CONTINUE or RESTART.
+- **Confidence tool** (decision model): on the first model call of a medium/high request the plugin suggests `systemone_check_confidence`, which asks whether the current plan is circular or stuck, using the user's request as context, and returns CONTINUE or RESTART at a 75% confidence threshold.
 - **Embedding-driven history compaction**: recent messages are kept verbatim
   (a keep-window that widens with complexity), the older prose closest to the
   current request is preserved (bounded), and the rest is folded into a compact
@@ -114,9 +114,11 @@ no other provider reads the account credential.
   the pool by schema fit, picks the closest tool by meaning, runs it and returns
   its real output. The shell guardrail runs before dispatch.
 - **Shell guardrail** (decision model): shell commands are scored for damage
-  potential; dangerous ones are denied. Exact command texts reuse their cached
-  score, so repeated test/build/status commands skip the classifier. This is
-  the only hard block and fails open when the classifier cannot answer.
+  potential with a `noul` block question; an ambiguous score (0.30–0.70)
+  escalates to a one-question `choice` risk check, and the combined score blocks
+  above 0.70. Exact command texts reuse their cached score, so repeated
+  test/build/status commands skip the classifier. This is the only hard block
+  and fails open when the classifier cannot answer.
 - **Embedding-driven loop detection**: identical calls with identical output
   are flagged deterministically; repeated calls whose output varies go through
   a cheap local token comparison first, and only ambiguous outputs are compared

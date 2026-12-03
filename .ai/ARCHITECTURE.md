@@ -4,7 +4,7 @@
 
 ## 1. What agent-reflex is
 
-agent-reflex is an **OpenCode V2 plugin** that puts an **embeddings model** in the agent loop and keeps a small **System One decision model** for safety-critical checks. The embeddings model drives orchestration: complexity, tool exposure, history compaction, skill suggestions, loop detection, memory, semantic search and answer caching. The decision model is asked only typed `noul` questions at `<baseURL>/systemone` for command danger and the confidence tool, and every classifier request is fitted to that model's context window before it is sent.
+agent-reflex is an **OpenCode V2 plugin** that puts an **embeddings model** in the agent loop and keeps a small **System One decision model** for safety-critical checks. The embeddings model drives orchestration: complexity, tool exposure, history compaction, skill suggestions, loop detection, memory, semantic search and answer caching. The decision model is asked typed `noul`/`choice` questions at `<baseURL>/systemone` for command danger and the confidence tool, and every classifier request is fitted to that model's context window before it is sent.
 
 The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider/embeddings configuration and effort dialects; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints, edit-check parsers and `reflex_run` helpers; `embed.ts` holds the embeddings client and every semantic feature. The repository also ships a Bash installer, an annotated configuration reference, and an agent skill that briefs other agents and drives the installer.
 
@@ -22,7 +22,7 @@ The runtime plugin is a small set of ESM modules loaded directly by OpenCode thr
 | Semantic search | `semantic_search` tool call | Embeddings top-k | Returns the closest code/docs chunks with file paths and line ranges |
 | Semantic answer cache | Opening turn of a conversation | Embeddings near-duplicate check | Returns a stored plain-text answer without contacting the provider; off by default |
 | `reflex_run` dispatch | Model calls the fallback tool | Deterministic schema fit, then embedding similarity | Runs the real underlying tool and feeds its output back |
-| Shell guardrail | Permission evaluation for shell actions | One cached classifier `noul` danger score per exact command | Denies a command above the danger threshold |
+| Shell guardrail | Permission evaluation for shell actions | One cached classifier request per exact command (`noul` block, escalating to `choice` risk only when ambiguous) | Denies a command when the combined danger score is above 0.70 |
 | Edit checks | After `edit` / `write` | Parser output only | Appends syntax notes to the tool result |
 | Loop detection | After every completed tool call | Deterministic exact-repeat check, lexical prefilter, plus output-embedding similarity for ambiguous outputs | Injects a warning that tells the model to change approach |
 
@@ -116,7 +116,7 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | Complexity / levels | `provider.ts`, `embed.ts` | `LEVEL_REQUEST`, `EffortLevel`, `classifyComplexitySemantically`, `COMPLEXITY_EXEMPLARS`, `hasUserEffortOverride`, `hasExplicitEffortOptions` | Maps a request to `simple`/`medium`/`high` by embedding nearest exemplars and detects user-selected variants or effort settings that must win |
 | Effort dialects | `provider.ts` | `parseGlmModel`, `parseMimoModel`, `parseGeminiModel`, `parseQwenModel`, `parseKimiModel`, `parseGrokModel`, `parseMiniMaxModel`, `applyZaiLevel`, `applyOpenAiLevel`, `applyMimoLevel`, `applyGeminiLevel`, `applyQwenLevel`, `applyKimiLevel`, `applyGrokLevel`, `applyMiniMaxLevel`, `applyEffortToRequest`, `isAnthropicMessagesEndpoint`, `isOpenRouterUrl`, `OPENCODE_GO_URL`, `detectBackend`, `detectLocalServer`, `LOCAL_EFFORT` | Detects the requested model's dialect and rewrites each primary request in the fields that model actually accepts |
 | Message utilities | `decision.ts` | `contentToText`, `proseOfMessage`, `isStructuralMessage`, `latestUserMessage`, `latestUserPromptKey`, `historyMessageKey`, `isFoldBlock`, `recentProseContext` | Normalizes transcript shapes and separates prose from tool/reasoning plumbing |
-| System One client | `decision.ts` | `askSystemOne`, `askSystemOneMany`, `askSystemOneManyChunked`, `createSystemOneDecisionBatcher`, `commandDangerQuestion`, `createDangerScoreCache`, `SYSTEMONE_MODEL_FAILURE_COOLDOWN_MS` | Typed `noul` decision calls for safety/confidence, fallback model retry, a 60-second per-model circuit breaker, 12 ms coalescing of parallel checks, window-bounded batching and exact-command danger caching |
+| System One client | `decision.ts` | `SystemOneQuestion`, `SystemOneAnswer`, `askSystemOneQuestions`, `askSystemOne`, `askSystemOneMany`, `askSystemOneManyChunked`, `createSystemOneDecisionBatcher`, `commandDangerQuestions`, `scoreCommandDanger`, `createDangerScoreCache`, `SHELL_GUARD_THRESHOLD`, `SHELL_GUARD_ESCALATE_MIN`, `assessConfidence`, `confidencePrompt`, `SYSTEMONE_MODEL_FAILURE_COOLDOWN_MS` | Typed `noul`/`choice` decision calls for safety/confidence, fallback model retry, protocol-error detection, a 60-second per-model circuit breaker, 12 ms coalescing of parallel checks, window-bounded batching and exact-command danger caching |
 | Classifier context budget | `decision.ts` | `SYSTEMONE_*`, `classifierContextWindow`, `systemOneBudget`, `truncateClassifierText` | Discovers the decision model's context window from `contextWindow` or `/models`, derives a character budget, truncates state/questions, and splits batches by serialized request size |
 | History compaction | `decision.ts`, `embed.ts` | `COMPACT_*`, `HistoryFoldState`, `preservedVerbatimCopy`, `withoutToolParts`, `dropOrphanToolParts`, `rankHistoryMessages`, `HISTORY_RELEVANCE_MIN_SCORE`, `buildHistoryDigest` | Incremental fold of old prose into a bounded digest and safe tool-call/result pairing; relevance and digest facts are embedding-selected |
 | Skill suggestions | `decision.ts`, `embed.ts` | `SkillCandidate`, `SkillSuggestion`, `selectSkillsSemantically`, `skillSuggestionLine`, `buildSkillSuggestionBlock`, `loadedSkillIds`, `skillToolArgs` | Scores the skill catalog against the opening prompt with embeddings and nudges only matches the model has not loaded |
@@ -148,7 +148,7 @@ The plugin registers up to eight tools:
 
 | Tool | Registered when | Purpose |
 |---|---|---|
-| `systemone_check_confidence` | Always | Scores the model's current reasoning; returns `CONTINUE` or `RESTART` (threshold 0.75 simple, 0.85 medium/high) |
+| `systemone_check_confidence` | Always | Scores whether the model's current plan is circular or stuck, grounded in the user's request; returns `CONTINUE` or `RESTART` at a 75% confidence threshold |
 | `systemone_reveal_tools` | Always | Lists the request's captured tool pool and restores every schema removed by automatic exposure |
 | `semantic_search` | `embeddings.search` | Semantic code/docs search with file paths and line ranges |
 | `reflex_remember` | `embeddings.memory` | Appends an explicit durable fact to `.ai/LONGTERM.md`; with `memoryPrune` on, related facts that the new one supersedes (confirmed by embedding plus update/negation language) are removed |
@@ -159,11 +159,11 @@ The plugin registers up to eight tools:
 
 ## 6. System One client (safety and confidence only)
 
-The decision model no longer answers complexity, tool, history, skill or loop questions. It is asked only `noul` questions for the safety-critical paths:
+The decision model no longer answers complexity, tool, history, skill or loop questions. It is asked typed questions for the safety-critical paths:
 
-- the shell guardrail (`>` 0.75 denies the action),
-- the command check before `reflex_run` dispatches a shell-like tool,
-- the `systemone_check_confidence` tool.
+- the shell guardrail (`>` 0.70 denies the action) — one `noul` block question, escalating to a `choice` risk question only when the block score is ambiguous (0.30–0.70),
+- the command check before `reflex_run` dispatches a shell-like tool (the same staged check),
+- the `systemone_check_confidence` tool — one `noul` circularity question grounded in the user's request.
 
 All classifier traffic uses the same wire shape:
 
@@ -172,17 +172,20 @@ All classifier traffic uses the same wire shape:
   "model": "<classifier model>",
   "state": "<context>",
   "questions": {
-    "q": { "type": "noul", "instructions": "..." }
+    "id": { "type": "noul | choice | score", "instructions": "...", "criteria": "..." }
   }
 }
 ```
 
-- `noul` answers are read from `answers.<id>.noul` and clamped to `[0, 1]`.
+- `noul` answers are read from `answers.<id>.noul`; `choice` answers carry `choice` and `probabilities`; `score` answers carry `score` and `probabilities`. Probabilities and `noul` values are clamped to `[0, 1]`.
+- `askSystemOneQuestions` is the typed core: it fits the serialized request to the context budget, splits sets by the 32-question cap and by the serialized request size, and returns parsed answers by id. `askSystemOne`, `askSystemOneMany` and `askSystemOneManyChunked` are noul-only wrappers over it.
+- A missing answer for an id is returned as absent, never as a false verdict; callers fail open.
 - `askSystemOne` and `askSystemOneMany` retry once with `fallbackModel` when the primary model gives no usable answer. A `null` or an omitted id is the fail-open signal; callers never treat silence as "no".
-- `withModelFallback` opens a 60-second per-model circuit after a primary failure. Further checks skip the failed model and go straight to the fallback; after the cooldown the primary is probed again. A successful call closes that model's circuit. Both models being open makes later checks return `null` immediately instead of repeating timeouts.
-- `askSystemOneManyChunked` splits batches by **both** the 32-question cap and the serialized request size, so a small local model never receives an oversized prompt.
-- `createSystemOneDecisionBatcher` coalesces independent checks that arrive within 12 ms (parallel permissions and confidence checks) into one question set.
-- `createDangerScoreCache` caches the numeric danger score of an exact command text, shares concurrent checks for the same command, and is used by both the permission guardrail and `reflex_run`; `null` (classifier unavailable) is never cached.
+- `withModelFallback` opens a 60-second per-model circuit after a primary failure. Further checks skip the failed model and go straight to the fallback; after the cooldown the primary is probed again. A successful call closes that model's circuit. Both models being open makes later checks return `null` immediately instead of repeating timeouts. A `400`/`422` answer means the endpoint is alive but the question shape is unsupported (for example a backend without `choice`), so it returns null without opening the circuit; an escalated guardrail check then keeps its block score.
+- `createSystemOneDecisionBatcher` coalesces independent typed checks that arrive within 12 ms (parallel permissions and confidence checks) into one request. Each item keeps its own state inside its question instructions so distinct decisions remain independent.
+- `createDangerScoreCache` caches the combined danger score of an exact command text, shares concurrent checks for the same command, and is used by both the permission guardrail and `reflex_run`; `null` (classifier unavailable) is never cached.
+- `scoreCommandDanger` asks the guardrail's `noul` block question first. A clearly safe (< 0.30) or clearly dangerous (> 0.70) answer is returned immediately; only the ambiguous middle band escalates to the `choice` risk question, and the danger score becomes the maximum of the block probability and the destructive/exfiltration probability. A backend that rejects the choice question keeps the block score.
+- `assessConfidence` asks whether the plan is circular or repetitive, with the latest user request prepended to the state. The tool reports `1 - P(circular)` and restarts below a 75% confidence threshold.
 - `createOpenCodeGoTokenProvider` is attached only for `provider: "opencode-go"`; it reads the active `opencode` / `opencode-go` connection credential and caches it until just before expiry. An explicit `apiKey` still wins.
 - Request timeout is 20 seconds.
 
@@ -194,7 +197,7 @@ All classifier traffic uses the same wire shape:
 2. on a local/LAN endpoint, a one-time `GET <baseURL>/models` probe reading `n_ctx`, `n_ctx_train`, `context_length`, `max_model_len`, `max_context_length` or `context_window` from the selected model's metadata;
 3. a conservative fallback: 4,096 tokens locally, 8,192 remotely.
 
-`systemOneBudget` reserves 15% of the window for output (256–1,024 tokens), estimates 3 characters per token, allocates 35% of the character budget to `state` and the rest to questions, and caps a single question at 6,000 characters. `truncateClassifierText` keeps both ends of an oversized text with a visible marker. A failed probe is cached with the fallback instead of retrying every call.
+`systemOneBudget` keeps only a 2% protocol reserve (64–256 tokens) because a decision model emits typed answers, not generated completion text. It estimates 3 characters per token and gives the state the whole remaining character budget rather than a fixed 35% share. `fitSystemOneRequest` shrinks the shared state first, then the longest question instruction, then criteria descriptions last, so typed labels survive as long as possible; `truncateClassifierText` keeps both ends of an oversized text with a visible marker. A failed probe is cached with the fallback instead of retrying every call.
 
 ## 7. Complexity, effort and model dialects
 
@@ -256,7 +259,7 @@ Automatic exposure is embedding-only. Each candidate is represented by its name 
 
 ## 10. Safety, edit checks and loop guard
 
-**Shell guardrail.** For `bash` / `shell` / `terminal` permission actions, the plugin asks one `noul` danger question and denies the action when the score is above `0.75`. Exact command texts reuse their cached numeric score, including the same check from `reflex_run`; a `null` (classifier unavailable) is retried next time. A classifier error leaves the command allowed (fail-open); the guardrail itself is the only hard block in the plugin. `reflex_run` runs the same check before dispatching a shell-like tool.
+**Shell guardrail.** For `bash` / `shell` / `terminal` permission actions, the plugin asks one `noul` block question and denies the action when the score is above `0.70`. When the block score is ambiguous (`0.30`–`0.70`) it escalates to one `choice` risk question and uses the maximum of the two signals, so a command the single yes/no question misses can still be caught by the risk classification; a backend that rejects the choice question keeps the block score. Exact command texts reuse their cached combined score, including the same check from `reflex_run`; a `null` (classifier unavailable) is retried next time. A classifier error leaves the command allowed (fail-open); the guardrail itself is the only hard block in the plugin. `reflex_run` runs the same check before dispatching a shell-like tool.
 
 **Edit checks.** After `edit` or `write`, the plugin locates the file and checks it with the first available parser: TypeScript's `transpileModule` for TS/JS, `JSON.parse` for JSON, `bash -n`, `python3 -m py_compile`, `ruby -c`, `php -l`, `perl -c`, `luac -p` or `gofmt -e` for other extensions. Parser errors are appended to the tool result. There is no semantic bug-score classifier call anymore. The first failure appends a one-retry instruction; the second appends a stop-and-ask-the-user instruction and resets the counter. A successful check clears the counter.
 
@@ -370,7 +373,7 @@ Embeddings object:
 
 | Failure | Behavior |
 |---|---|
-| Classifier unreachable, rejects, or returns malformed JSON | The primary model's circuit opens for 60 seconds and checks go straight to the configured fallback; with both models open, later checks return null immediately. The shell guardrail and `reflex_run` command check allow the action (fail-open); the confidence tool reports that it is unavailable. Orchestration is unaffected because it no longer uses the classifier |
+| Classifier unreachable, rejects, or returns malformed JSON | The primary model's circuit opens for 60 seconds and checks go straight to the configured fallback; with both models open, later checks return null immediately. A 400/422 response is treated as an unsupported question shape (not an outage), so an escalated guardrail check keeps its block score without opening the circuit. The shell guardrail and `reflex_run` command check allow the action (fail-open); the confidence tool reports that it is unavailable. Orchestration is unaffected because it no longer uses the classifier |
 | Classifier window smaller than the request | The context budget truncates state/questions and splits batches so no request exceeds the window; oversized single questions are truncated rather than dropped |
 | Embeddings endpoint unreachable | Complexity stays medium; semantic tool selection keeps every tool; history ranking fails open (missing scores count as relevant up to the preservation cap) and folds wait for a later retry; skill suggestions stay pending; loop detection falls back to exact repeats and high-lexical matches; project and user memory inject nothing; `semantic_search` says it is unavailable; `reflex_forget` / `reflex_forget_user` fall back to literal matching and return no semantic candidates; the answer cache misses; requests resume after the 30-second cooldown |
 | Memory supersession check fails | The new fact is still written and every older fact is kept (fail-open) |
@@ -394,7 +397,7 @@ The invariant is consistent: classifier and embeddings failures degrade features
 
 ## 18. Extension points
 
-| A new classifier safety check | Add it to the `createSystemOneDecisionBatcher` pending set or call `askSystemOne` from the hook in `index.ts`, and define the fail-open default when the answer is `null` |
+| A new classifier safety check | Add a typed question to `commandDangerQuestions` / `scoreCommandDanger`, or call `askSystemOneQuestions` (typed) or `askSystemOne` (noul) from the hook in `index.ts`, and define the fail-open default when the answer is `null` |
 | A new effort dialect | Add a model parser and an in-place applier in `provider.ts`, wire it into `detectBackend`, add any per-level constants, and document the fields in this file and the example config |
 | A new embeddings feature | Add the config field in `resolveEmbeddingsConfig` (`provider.ts`), build it on the shared client in `embed.ts`, keep the failure path silent, and register a tool in `index.ts` only if the feature is user-invoked |
 | A new provider preset | Add to `PRESET_BASE_URLS` (`provider.ts`), then to `install.sh` `PRESET_URL` / `PRESET_MODEL` / `PRESET_HINT` and the provider prompt case; update the README and `opencode.example.jsonc` |

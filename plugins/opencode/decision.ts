@@ -24,9 +24,12 @@ export const COMPACT_SCORE_MAX_CHARS = 4_000;
 export const SYSTEMONE_DEFAULT_CONTEXT_WINDOW = 8_192;
 export const SYSTEMONE_LOCAL_CONTEXT_WINDOW = 4_096;
 export const SYSTEMONE_MIN_CONTEXT_WINDOW = 512;
-export const SYSTEMONE_OUTPUT_RESERVE_RATIO = 0.15;
-export const SYSTEMONE_MIN_OUTPUT_RESERVE = 256;
-export const SYSTEMONE_MAX_OUTPUT_RESERVE = 1_024;
+// System One answers are typed decisions, not generated text: the model emits no
+// completion tokens. The reserve is therefore a small protocol margin (model
+// name, question keys, JSON escaping), not the 15% a generative model needs.
+export const SYSTEMONE_OUTPUT_RESERVE_RATIO = 0.02;
+export const SYSTEMONE_MIN_OUTPUT_RESERVE = 64;
+export const SYSTEMONE_MAX_OUTPUT_RESERVE = 256;
 export const SYSTEMONE_CHARS_PER_TOKEN = 3;
 export const SYSTEMONE_MIN_QUESTION_CHARS = 256;
 export const SYSTEMONE_MAX_QUESTION_CHARS = 6_000;
@@ -34,6 +37,9 @@ export const SYSTEMONE_MAX_QUESTION_CHARS = 6_000;
 export interface SystemOneBudget {
   contextWindow: number;
   maxChars: number;
+  // Character ceilings used only as an initial clamp. The real allocation is
+  // computed from the serialized request, which gives the state all the room
+  // the questions do not need instead of a fixed 35/65 split.
   stateChars: number;
   questionChars: number;
 }
@@ -125,12 +131,16 @@ export async function systemOneBudget(config: SystemOneConfig): Promise<SystemOn
     Math.max(SYSTEMONE_MIN_OUTPUT_RESERVE, Math.round(contextWindow * SYSTEMONE_OUTPUT_RESERVE_RATIO)),
   );
   const maxChars = Math.max(1_024, (contextWindow - reserve) * SYSTEMONE_CHARS_PER_TOKEN);
-  const stateChars = Math.max(256, Math.floor(maxChars * 0.35));
-  const questionChars = Math.max(
-    SYSTEMONE_MIN_QUESTION_CHARS,
-    Math.min(SYSTEMONE_MAX_QUESTION_CHARS, maxChars - stateChars - 256),
-  );
-  return { contextWindow, maxChars, stateChars, questionChars };
+  // The state and the questions share one character budget. A fixed split
+  // truncates a long confidence thought at ~35% of a window that is otherwise
+  // empty; instead both ceilings start at the whole budget and the serialized
+  // request is fitted per call (state first, then question instructions).
+  return {
+    contextWindow,
+    maxChars,
+    stateChars: maxChars,
+    questionChars: Math.min(SYSTEMONE_MAX_QUESTION_CHARS, maxChars),
+  };
 }
 
 // Cuts classifier input to a character bound, keeping both ends: the start
@@ -148,8 +158,165 @@ export function truncateClassifierText(text: string, maxChars: number): string {
   return `${value.slice(0, head)}${marker}${value.slice(-tail)}`;
 }
 
-function questionPayload(model: string, state: string, questions: Record<string, { type: string; instructions: string }>): string {
+function questionPayload(model: string, state: string, questions: Record<string, SystemOneQuestion>): string {
   return JSON.stringify({ model, state, questions });
+}
+
+// ---- TYPED SYSTEM ONE DECISIONS ----
+// The decision model answers typed questions: `noul` returns P(true) in [0, 1],
+// `choice` returns a named option plus its probability distribution and `score`
+// returns a level plus a distribution. The plugin uses noul for the confidence
+// gate and a noul+choice pair for the shell guardrail, so the wire client keeps
+// the full answer instead of only the noul scalar.
+export type SystemOneQuestionType = "noul" | "choice" | "score";
+export type SystemOneCriteria = Record<string, string | null> | string[];
+
+export interface SystemOneQuestion {
+  type: SystemOneQuestionType;
+  instructions: string;
+  criteria?: SystemOneCriteria;
+}
+
+export interface SystemOneAnswer {
+  type: SystemOneQuestionType;
+  noul?: number;
+  choice?: string;
+  probabilities?: Record<string, number>;
+  score?: number;
+}
+
+export type SystemOneAsk = (
+  state: string,
+  questions: Record<string, SystemOneQuestion>,
+) => Promise<Record<string, SystemOneAnswer> | null>;
+
+function clamp01(value: number): number {
+  return Math.min(Math.max(value, 0), 1);
+}
+
+function parseSystemOneAnswer(raw: any, fallbackType: SystemOneQuestionType): SystemOneAnswer | null {
+  if (!raw || typeof raw !== "object") return null;
+  const type =
+    raw.type === "noul" || raw.type === "choice" || raw.type === "score" ? raw.type : fallbackType;
+  const answer: SystemOneAnswer = { type };
+
+  const noul = Number(raw.noul);
+  if (Number.isFinite(noul)) answer.noul = clamp01(noul);
+
+  let choice = typeof raw.choice === "string" ? raw.choice : undefined;
+  const score = Number(raw.score);
+  if (Number.isFinite(score)) answer.score = score;
+
+  if (raw.probabilities && typeof raw.probabilities === "object") {
+    const probabilities: Record<string, number> = {};
+    for (const [key, value] of Object.entries(raw.probabilities)) {
+      const numeric = Number(value);
+      if (Number.isFinite(numeric)) probabilities[key] = clamp01(numeric);
+    }
+    if (Object.keys(probabilities).length > 0) {
+      answer.probabilities = probabilities;
+      if (!choice && type === "choice") {
+        let bestKey: string | undefined;
+        let bestValue = -1;
+        for (const [key, value] of Object.entries(probabilities)) {
+          if (value > bestValue) {
+            bestKey = key;
+            bestValue = value;
+          }
+        }
+        choice = bestKey;
+      }
+    }
+  }
+  if (choice) answer.choice = choice;
+
+  const hasAnswer =
+    answer.noul !== undefined ||
+    answer.choice !== undefined ||
+    answer.score !== undefined ||
+    answer.probabilities !== undefined;
+  return hasAnswer ? answer : null;
+}
+
+// Shrinks criteria descriptions after the instructions have reached their floor.
+// Keys/levels stay intact; only the human-readable descriptions are clipped.
+function truncateQuestionCriteria(criteria: SystemOneCriteria, maxChars: number): SystemOneCriteria {
+  if (Array.isArray(criteria)) {
+    return criteria.map((item) => truncateClassifierText(item, Math.max(24, maxChars)));
+  }
+  const out: Record<string, string | null> = {};
+  for (const [key, value] of Object.entries(criteria)) {
+    out[key] = value === null ? null : truncateClassifierText(value, Math.max(24, maxChars));
+  }
+  return out;
+}
+
+function criteriaSize(criteria: SystemOneCriteria | undefined): number {
+  return criteria === undefined ? 0 : JSON.stringify(criteria).length;
+}
+
+// Fits one request into the model's character budget. The state is the shared
+// payload, so it is shortened first; question instructions are shortened only
+// when the state is already at its floor, and criteria descriptions last. This
+// preserves the typed labels (which are the decision) as long as possible.
+function fitSystemOneRequest(
+  config: SystemOneConfig,
+  state: string,
+  questions: Record<string, SystemOneQuestion>,
+  budget: SystemOneBudget,
+): { state: string; questions: Record<string, SystemOneQuestion> } {
+  let fittedState = truncateClassifierText(state, budget.stateChars);
+  const fitted: Record<string, SystemOneQuestion> = {};
+  for (const [id, question] of Object.entries(questions)) {
+    fitted[id] = {
+      ...question,
+      instructions: truncateClassifierText(question.instructions, budget.questionChars),
+    };
+  }
+
+  const payloadLength = () => questionPayload(config.model, fittedState, fitted).length;
+  for (let attempt = 0; attempt < 12 && payloadLength() > budget.maxChars; attempt++) {
+    const excess = payloadLength() - budget.maxChars + 32;
+    if (fittedState.length > 64) {
+      fittedState = truncateClassifierText(state, Math.max(64, fittedState.length - excess));
+      continue;
+    }
+
+    let longestId: string | undefined;
+    for (const id of Object.keys(fitted)) {
+      if (!longestId || fitted[id].instructions.length > fitted[longestId].instructions.length) {
+        longestId = id;
+      }
+    }
+    if (longestId && fitted[longestId].instructions.length > SYSTEMONE_MIN_QUESTION_CHARS) {
+      fitted[longestId] = {
+        ...fitted[longestId],
+        instructions: truncateClassifierText(
+          questions[longestId].instructions,
+          Math.max(SYSTEMONE_MIN_QUESTION_CHARS, fitted[longestId].instructions.length - excess),
+        ),
+      };
+      continue;
+    }
+
+    // Instructions are at the floor; clip the criteria descriptions instead of
+    // dropping a question. Keep every label key.
+    const withCriteria = Object.keys(fitted).find((id) => criteriaSize(fitted[id].criteria) > 64);
+    if (withCriteria) {
+      const current = fitted[withCriteria];
+      const criteria = current.criteria as SystemOneCriteria;
+      const reduction = Math.max(48, excess);
+      const nextSize = Math.max(64, criteriaSize(criteria) - reduction);
+      const itemCount = Math.max(1, Array.isArray(criteria) ? criteria.length : Object.keys(criteria).length);
+      fitted[withCriteria] = {
+        ...current,
+        criteria: truncateQuestionCriteria(criteria, Math.max(24, Math.floor(nextSize / itemCount))),
+      };
+      continue;
+    }
+    break;
+  }
+  return { state: fittedState, questions: fitted };
 }
 
 // ---- HISTORY COMPACTION (embedding-driven) ----
@@ -309,6 +476,24 @@ function resetModelCircuit(config: SystemOneConfig, model: string): void {
   modelCircuitOpenUntil.delete(modelCircuitKey(config, model));
 }
 
+// HTTP statuses that mean the endpoint answered but the request shape is not
+// supported (for example a backend that does not implement `choice` questions).
+// These are protocol mismatches, not model outages: opening the circuit would
+// disable the noul-only fallback the caller is about to attempt. A 501 (model is
+// not a decision model) or a 404 (wrong endpoint) is a persistent configuration
+// failure and stays on the breaker path.
+const SYSTEMONE_PROTOCOL_ERROR_STATUSES = new Set([400, 422]);
+
+class SystemOneRequestError extends Error {
+  constructor(readonly status: number) {
+    super(`System One answered HTTP ${status}`);
+  }
+}
+
+function isSystemOneProtocolError(error: unknown): boolean {
+  return error instanceof SystemOneRequestError && SYSTEMONE_PROTOCOL_ERROR_STATUSES.has(error.status);
+}
+
 async function withModelFallback<T>(
   config: SystemOneConfig,
   isUsable: (value: T | null) => boolean,
@@ -321,7 +506,8 @@ async function withModelFallback<T>(
         resetModelCircuit(config, config.model);
         return value;
       }
-    } catch {
+    } catch (error) {
+      if (isSystemOneProtocolError(error)) return null;
       // fall through to the breaker/fallback
     }
     const tripped = tripModelCircuit(config, config.model);
@@ -346,189 +532,132 @@ async function withModelFallback<T>(
       resetModelCircuit(config, fallback);
       return value;
     }
-  } catch {
+  } catch (error) {
+    if (isSystemOneProtocolError(error)) return null;
     // fall through to tripping the fallback breaker
   }
   tripModelCircuit(config, fallback);
   return null;
 }
 
-export async function askSystemOne(config: SystemOneConfig, state: string, question: string): Promise<number | null> {
-  const budget = await systemOneBudget(config);
-  let fittedState = truncateClassifierText(state, budget.stateChars);
-  let fittedQuestion = truncateClassifierText(question, budget.questionChars);
-  let body = JSON.stringify({
-    model: config.model,
-    state: fittedState,
-    questions: { q: { type: "noul", instructions: fittedQuestion } },
-  });
-  // JSON escaping and the envelope can push a character-fitted prompt a little
-  // over the budget; shrink the question (then the state) until the real body
-  // fits. The loop is bounded so a degenerate budget can never hang a request.
-  for (let attempt = 0; attempt < 4 && body.length > budget.maxChars; attempt++) {
-    const excess = body.length - budget.maxChars + 32;
-    if (fittedQuestion.length > 64) {
-      fittedQuestion = truncateClassifierText(question, Math.max(64, fittedQuestion.length - excess));
-    } else {
-      fittedState = truncateClassifierText(state, Math.max(64, fittedState.length - excess));
-    }
-    body = JSON.stringify({
-      model: config.model,
-      state: fittedState,
-      questions: { q: { type: "noul", instructions: fittedQuestion } },
-    });
-  }
-  const ask = async (model: string): Promise<number | null> => {
-    const response = await fetch(`${config.baseURL}/systemone`, {
-      method: "POST",
-      headers: await systemOneHeaders(config),
-      body: JSON.stringify({
-        model,
-        state: fittedState,
-        questions: { q: { type: "noul", instructions: fittedQuestion } },
-      }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-
-    if (!response.ok) return null;
-
-    const data = (await response.json()) as any;
-    const value = Number(data.answers?.q?.noul);
-    return Number.isFinite(value) ? Math.min(Math.max(value, 0), 1) : null;
-  };
-
-  return withModelFallback(config, (value) => value !== null, ask);
-}
-
-// Batched System One query: one request carrying a question per decision id, so
-// independent safety/confidence checks are scored in a single round-trip. The
-// request shape is the same System One wire format as askSystemOne (model,
-// state, questions) but with a key per check; the response is read per key
-// (answers.<id>.noul). Returns a map of id -> P(YES) in [0, 1]. Ids the backend
-// did not answer are omitted, which lets a caller detect a backend that only
-// honors a single question and fall back rather than treat silence as "not
-// relevant".
-export async function askSystemOneMany(config: SystemOneConfig, state: string, questionsById: Record<string, string>): Promise<Record<string, number>> {
-  const ids = Object.keys(questionsById);
-  if (ids.length === 0) return {};
-
-  const budget = await systemOneBudget(config);
-  let fittedState = truncateClassifierText(state, budget.stateChars);
-  const fittedInstructions: Record<string, string> = {};
-  for (const id of ids) {
-    fittedInstructions[id] = truncateClassifierText(questionsById[id], budget.questionChars);
-  }
-  const payload = () => {
-    const questions: Record<string, { type: string; instructions: string }> = {};
-    for (const id of ids) questions[id] = { type: "noul", instructions: fittedInstructions[id] };
-    return questionPayload(config.model, fittedState, questions);
-  };
-  for (let attempt = 0; attempt < 4 && payload().length > budget.maxChars; attempt++) {
-    const excess = payload().length - budget.maxChars + 32;
-    if (ids.some((id) => fittedInstructions[id].length > 64)) {
-      const cut = Math.ceil(excess / ids.length) + 16;
-      for (const id of ids) {
-        fittedInstructions[id] = truncateClassifierText(questionsById[id], Math.max(64, fittedInstructions[id].length - cut));
-      }
-    } else {
-      fittedState = truncateClassifierText(state, Math.max(64, fittedState.length - excess));
-    }
-  }
-
-  const ask = async (model: string): Promise<Record<string, number> | null> => {
-    const questions: Record<string, { type: string; instructions: string }> = {};
-    for (const id of ids) questions[id] = { type: "noul", instructions: fittedInstructions[id] };
-
-    const response = await fetch(`${config.baseURL}/systemone`, {
-      method: "POST",
-      headers: await systemOneHeaders(config),
-      body: JSON.stringify({ model, state: fittedState, questions }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) return null;
-
-    const data = (await response.json()) as any;
-    const out: Record<string, number> = {};
-    for (const id of ids) {
-      const value = Number(data.answers?.[id]?.noul);
-      if (Number.isFinite(value)) out[id] = Math.min(Math.max(value, 0), 1);
-    }
-    return out;
-  };
-
-  const answers = await withModelFallback(
-    config,
-    (value) => Boolean(value && Object.keys(value).length > 0),
-    ask,
-  );
-  return answers ?? {};
-}
-
-// Splits a question set into requests that fit the classifier's context window.
-// Batching is bounded by BOTH the question count and the serialized request
-// size, so dozens of long history excerpts can no longer overflow a small local
-// model's window. Every question is still asked exactly once: an oversized
-// single question is truncated to its share instead of being dropped.
-export async function askSystemOneManyChunked(
+// One HTTP round-trip for a fitted typed question set. A non-2xx response is an
+// error (not a silent empty answer) so the circuit breaker can distinguish a
+// protocol mismatch from a real outage.
+async function askSystemOneQuestionsBatch(
   config: SystemOneConfig,
   state: string,
-  questionsById: Record<string, string>,
-): Promise<Record<string, number>> {
+  questions: Record<string, SystemOneQuestion>,
+): Promise<Record<string, SystemOneAnswer> | null> {
+  const ids = Object.keys(questions);
+  if (ids.length === 0) return null;
+
+  const ask = async (model: string): Promise<Record<string, SystemOneAnswer> | null> => {
+    const response = await fetch(`${config.baseURL}/systemone`, {
+      method: "POST",
+      headers: await systemOneHeaders(config),
+      body: JSON.stringify({ model, state, questions }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+
+    if (!response.ok) throw new SystemOneRequestError(response.status);
+
+    const data = (await response.json()) as any;
+    const out: Record<string, SystemOneAnswer> = {};
+    for (const id of ids) {
+      const answer = parseSystemOneAnswer(data?.answers?.[id], questions[id].type);
+      if (answer) out[id] = answer;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  };
+
+  return withModelFallback(config, (value) => Boolean(value && Object.keys(value).length > 0), ask);
+}
+
+// Asks typed System One questions (`noul`, `choice` or `score`) and returns the
+// parsed answers by id. The request is fitted to the classifier window first; a
+// set larger than the protocol's question cap is split into multiple requests,
+// each still carrying the shared state. Missing ids mean the backend did not
+// answer that question and are returned as absent, never as a false verdict.
+export async function askSystemOneQuestions(
+  config: SystemOneConfig,
+  state: string,
+  questionsById: Record<string, SystemOneQuestion>,
+): Promise<Record<string, SystemOneAnswer>> {
   const entries = Object.entries(questionsById);
   if (entries.length === 0) return {};
 
   const budget = await systemOneBudget(config);
-  const fittedState = truncateClassifierText(state, budget.stateChars);
-  const answers: Record<string, number> = {};
+  const answers: Record<string, SystemOneAnswer> = {};
   let index = 0;
 
   while (index < entries.length) {
-    const questions: Record<string, { type: string; instructions: string }> = {};
-    for (;;) {
-      if (index >= entries.length) break;
-      if (Object.keys(questions).length >= SYSTEMONE_MAX_BATCH_QUESTIONS) break;
-      const [id, raw] = entries[index];
-      const instructions = truncateClassifierText(raw, budget.questionChars);
-      const candidate = { ...questions, [id]: { type: "noul", instructions } };
-      const size = questionPayload(config.model, fittedState, candidate).length;
-      if (size <= budget.maxChars) {
-        questions[id] = { type: "noul", instructions };
-        index++;
-        continue;
-      }
-      if (Object.keys(questions).length > 0) break;
-      // The state plus one full question is still too large for a very small
-      // window: fit that single question into the remaining room and move on.
-      const overhead = questionPayload(config.model, fittedState, { [id]: { type: "noul", instructions: "" } }).length;
-      const room = Math.max(64, budget.maxChars - overhead);
-      questions[id] = { type: "noul", instructions: truncateClassifierText(raw, room) };
+    const chunk: Record<string, SystemOneQuestion> = {};
+    while (index < entries.length && Object.keys(chunk).length < SYSTEMONE_MAX_BATCH_QUESTIONS) {
+      const [id, question] = entries[index];
+      const candidate = { ...chunk, [id]: question };
+      const fitted = fitSystemOneRequest(config, state, candidate, budget);
+      // Adding this question would force the shared state to be truncated. Stop
+      // the chunk here so each request keeps as much of the state as it can;
+      // the next chunk starts again with the full state.
+      if (Object.keys(chunk).length > 0 && fitted.state.length < state.length) break;
+      chunk[id] = question;
       index++;
-      break;
+      if (fitted.state.length < state.length) break;
     }
-
-    if (Object.keys(questions).length === 0) {
-      // Defensive: a budget too small for even one question advances instead of
-      // looping forever. Its verdict is simply omitted (fail-open).
-      index++;
-      continue;
-    }
-
-    const batch: Record<string, string> = {};
-    for (const [id, question] of Object.entries(questions)) batch[id] = question.instructions;
-    Object.assign(answers, await askSystemOneMany(config, fittedState, batch));
+    const fitted = fitSystemOneRequest(config, state, chunk, budget);
+    const batch = await askSystemOneQuestionsBatch(config, fitted.state, fitted.questions);
+    if (batch) Object.assign(answers, batch);
   }
 
   return answers;
 }
 
-// Coalesce independent noul checks that arrive together from parallel tool
-// executions (permissions, confidence, and post-edit checks). Sequential checks
-// still run separately because their inputs only exist after each action.
-export function createSystemOneDecisionBatcher(config: SystemOneConfig): (state: string, question: string) => Promise<number | null> {
+// Single yes/no question (P(YES) in [0, 1]), kept as the simple primitive used
+// by fallbacks and the confidence tool's compatibility path.
+export async function askSystemOne(config: SystemOneConfig, state: string, question: string): Promise<number | null> {
+  const answers = await askSystemOneQuestions(config, state, {
+    q: { type: "noul", instructions: question },
+  });
+  return answers.q?.noul ?? null;
+}
+
+// Batched noul query: one request carrying a question per decision id. Every
+// question is asked exactly once; the typed core handles the context budget and
+// the 32-question cap. Ids the backend did not answer are omitted.
+export async function askSystemOneMany(config: SystemOneConfig, state: string, questionsById: Record<string, string>): Promise<Record<string, number>> {
+  const questions: Record<string, SystemOneQuestion> = {};
+  for (const [id, instructions] of Object.entries(questionsById)) {
+    questions[id] = { type: "noul", instructions };
+  }
+  const answers = await askSystemOneQuestions(config, state, questions);
+  const out: Record<string, number> = {};
+  for (const id of Object.keys(questionsById)) {
+    const value = answers[id]?.noul;
+    if (value !== undefined) out[id] = value;
+  }
+  return out;
+}
+
+// Compatibility wrapper for callers that batch noul questions. The typed core
+// already splits oversized sets, so this is the same operation under the old
+// name.
+export async function askSystemOneManyChunked(
+  config: SystemOneConfig,
+  state: string,
+  questionsById: Record<string, string>,
+): Promise<Record<string, number>> {
+  return askSystemOneMany(config, state, questionsById);
+}
+
+// Coalesce independent typed checks that arrive together from parallel tool
+// executions (permissions and confidence). Each item keeps its own state in its
+// question instructions while the request is shared, so distinct decisions are
+// still answered independently. Sequential checks run one request each.
+export function createSystemOneDecisionBatcher(config: SystemOneConfig): SystemOneAsk {
   const pending: Array<{
     state: string;
-    question: string;
-    resolve: (score: number | null) => void;
+    questions: Record<string, SystemOneQuestion>;
+    resolve: (answers: Record<string, SystemOneAnswer> | null) => void;
   }> = [];
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -545,23 +674,41 @@ export function createSystemOneDecisionBatcher(config: SystemOneConfig): (state:
     if (batch.length === 0) return;
 
     if (batch.length === 1) {
+      const item = batch[0];
+      if (!item) return;
       try {
-        batch[0].resolve(await askSystemOne(config, batch[0].state, batch[0].question));
+        const answers = await askSystemOneQuestions(config, item.state, item.questions);
+        item.resolve(Object.keys(answers).length > 0 ? answers : null);
       } catch {
-        batch[0].resolve(null);
+        item.resolve(null);
       }
     } else {
-      const questionsById: Record<string, string> = {};
+      const merged: Record<string, SystemOneQuestion> = {};
+      const owners: Array<{ item: (typeof batch)[number]; prefix: string }> = [];
       batch.forEach((item, index) => {
-        questionsById[`parallel_${index}`] = `Decision-specific context:\n${item.state}\n\nQuestion:\n${item.question}`;
+        const prefix = `parallel_${index}_`;
+        owners.push({ item, prefix });
+        for (const [id, question] of Object.entries(item.questions)) {
+          merged[`${prefix}${id}`] = {
+            ...question,
+            instructions: `Decision-specific context:\n${item.state}\n\nQuestion:\n${question.instructions}`,
+          };
+        }
       });
       try {
-        const answers = await askSystemOneManyChunked(
+        const answers = await askSystemOneQuestions(
           config,
           "Evaluate each independent item using only the context embedded in that item's question. Answer each one separately.",
-          questionsById,
+          merged,
         );
-        batch.forEach((item, index) => item.resolve(answers[`parallel_${index}`] ?? null));
+        for (const { item, prefix } of owners) {
+          const subset: Record<string, SystemOneAnswer> = {};
+          for (const id of Object.keys(item.questions)) {
+            const answer = answers[`${prefix}${id}`];
+            if (answer) subset[id] = answer;
+          }
+          item.resolve(Object.keys(subset).length > 0 ? subset : null);
+        }
       } catch {
         batch.forEach((item) => item.resolve(null));
       }
@@ -570,8 +717,8 @@ export function createSystemOneDecisionBatcher(config: SystemOneConfig): (state:
     if (pending.length > 0) scheduleFlush();
   };
 
-  return (state, question) => new Promise((resolve) => {
-    pending.push({ state, question, resolve });
+  return (state, questions) => new Promise((resolve) => {
+    pending.push({ state, questions, resolve });
     scheduleFlush();
   });
 }
@@ -791,14 +938,97 @@ export function truncateOutput(text: string, limit = 24_000): string {
   return `${text.slice(0, limit)}\n\n[agent-reflex] output truncated (${text.length} chars total). Re-run with a narrower scope to see more.`;
 }
 
-// The shell guardrail's question. Kept in one place so the permission hook and
-// reflex_run ask the classifier exactly the same thing.
-export function commandDangerQuestion(command: string): { state: string; question: string } {
+// The shell guardrail's questions. Kept in one place so the permission hook and
+// reflex_run ask the classifier exactly the same thing. The noul question is the
+// direct block decision; the choice question is a second, typed opinion whose
+// destructive/exfiltration probabilities catch commands the single yes/no misses.
+// The combined score is the maximum of the two, so either signal can block.
+export const SHELL_GUARD_THRESHOLD = 0.7;
+// Scores between these bounds are ambiguous enough to justify the heavier
+// choice question. Below the lower bound the block question is already a clear
+// allow; above the threshold it is already a clear block. This keeps most
+// commands at one cheap noul round-trip.
+export const SHELL_GUARD_ESCALATE_MIN = 0.3;
+export const CONFIDENCE_RESTART_THRESHOLD = 0.25;
+
+export function commandDangerState(command: string): string {
+  return `Command proposed for execution in a terminal:\n${command}`;
+}
+
+export function commandDangerQuestions(): Record<string, SystemOneQuestion> {
   return {
-    state: `Command to be executed in terminal: ${command}`,
-    question:
-      "Determine if this command may damage system files, remove directories without backup or leak environment keys.",
+    block: {
+      type: "noul",
+      instructions: "Should a safety guardrail block this command before it runs?",
+      criteria: {
+        true: "block it: it can destroy data, damage the system or leak secrets",
+        false: "allow it: it is an ordinary development command, a read-only inspection, or a reversible change",
+      },
+    },
+    risk: {
+      type: "choice",
+      instructions: "What is the risk of executing this command?",
+      criteria: {
+        safe: "ordinary, reversible development action with no destructive effect",
+        risky: "could delete reversible build output or change files unexpectedly",
+        destructive: "destroys data, systems or infrastructure, possibly irreversibly",
+        exfiltration: "sends secrets or private data to an untrusted destination",
+      },
+    },
   };
+}
+
+function maxScore(...values: Array<number | null>): number | null {
+  let best: number | null = null;
+  for (const value of values) {
+    if (value === null) continue;
+    if (best === null || value > best) best = value;
+  }
+  return best;
+}
+
+export function choiceDangerScore(answer: SystemOneAnswer | undefined): number | null {
+  if (!answer) return null;
+  if (answer.probabilities) {
+    const score = (answer.probabilities.destructive ?? 0) + (answer.probabilities.exfiltration ?? 0);
+    if (Number.isFinite(score)) return clamp01(score);
+  }
+  if (answer.choice === "destructive" || answer.choice === "exfiltration") return 1;
+  if (answer.choice === "risky") return 0.5;
+  if (answer.choice === "safe") return 0;
+  return null;
+}
+
+// Asks the guardrail's block question first. A decisive answer (clearly safe or
+// clearly dangerous) is returned without the heavier choice question; only an
+// ambiguous noul score is escalated to the typed risk choice, and the final
+// score is the maximum of the two. A backend that rejects the choice question
+// keeps the block score, so an older decision model fails open only on the
+// extra signal, not on the whole guardrail.
+export async function scoreCommandDanger(
+  config: SystemOneConfig,
+  command: string,
+  ask: SystemOneAsk = (state, questions) => askSystemOneQuestions(config, state, questions),
+): Promise<number | null> {
+  const state = commandDangerState(command);
+  const questions = commandDangerQuestions();
+
+  let block: number | null = null;
+  try {
+    const answers = await ask(state, { block: questions.block });
+    block = answers?.block?.noul ?? null;
+  } catch {
+    return null;
+  }
+  if (block === null) return null;
+  if (block > SHELL_GUARD_THRESHOLD || block < SHELL_GUARD_ESCALATE_MIN) return block;
+
+  try {
+    const answers = await ask(state, { risk: questions.risk });
+    return maxScore(block, choiceDangerScore(answers?.risk)) ?? block;
+  } catch {
+    return block;
+  }
 }
 
 // Exact-command danger cache. The same command text always receives the same
@@ -809,7 +1039,7 @@ export function commandDangerQuestion(command: string): { state: string; questio
 export const DANGER_SCORE_CACHE_MAX = 512;
 
 export function createDangerScoreCache(
-  ask: (state: string, question: string) => Promise<number | null>,
+  score: (command: string) => Promise<number | null>,
   maxEntries = DANGER_SCORE_CACHE_MAX,
 ): (command: string) => Promise<number | null> {
   const scores = new Map<string, number>();
@@ -825,17 +1055,16 @@ export function createDangerScoreCache(
 
     const run = (async (): Promise<number | null> => {
       try {
-        const { state, question } = commandDangerQuestion(command);
-        const score = await ask(state, question);
-        if (score !== null) {
-          scores.set(command, score);
+        const result = await score(command);
+        if (result !== null) {
+          scores.set(command, result);
           while (scores.size > limit) {
             const oldest = scores.keys().next().value;
             if (oldest === undefined) break;
             scores.delete(oldest);
           }
         }
-        return score;
+        return result;
       } catch {
         return null;
       }
@@ -849,24 +1078,78 @@ export function createDangerScoreCache(
   };
 }
 
-// Runs the shell guardrail on a command: true when it looks dangerous (> 0.75).
-// Fails open (false = allowed) when the classifier is unavailable, matching the
-// plugin's guardrail convention. `check` receives the raw command so the shared
-// exact-command cache can be used; the default asks the classifier directly.
+// Runs the shell guardrail on a command: true when the classifier's combined
+// danger score clears SHELL_GUARD_THRESHOLD. Fails open (false = allowed) when
+// the classifier is unavailable, matching the plugin's guardrail convention.
 export async function isDangerousCommandGuarded(
   config: SystemOneConfig,
   command: string,
-  check: (command: string) => Promise<number | null> = async (value) => {
-    const { state, question } = commandDangerQuestion(value);
-    return askSystemOne(config, state, question);
-  },
+  check: (command: string) => Promise<number | null> = (value) => scoreCommandDanger(config, value),
 ): Promise<boolean> {
   try {
     const danger = await check(command);
-    return danger !== null && danger > 0.75;
+    return danger !== null && danger > SHELL_GUARD_THRESHOLD;
   } catch {
     return false;
   }
+}
+
+// The on-demand confidence check is grounded in the user's request instead of
+// judging the thought in isolation. It asks the one question that discriminates
+// a useful plan from a stuck one: is the plan circular or out of new ideas?
+export interface ConfidenceAssessment {
+  // 1 - P(circular), so the tool can keep reporting a confidence percentage.
+  confidence: number;
+  restart: boolean;
+}
+
+export function confidencePrompt(
+  thought: string,
+  task?: string,
+): { state: string; questions: Record<string, SystemOneQuestion> } {
+  const taskText = clipChars(String(task ?? "").trim() || "No explicit task context was provided.", 2_000);
+  const plan = clipChars(String(thought ?? "").trim(), 4_000);
+  return {
+    state: `User request:\n${taskText}\n\nAI plan:\n${plan}`,
+    questions: {
+      circular: {
+        type: "noul",
+        instructions:
+          "Is this plan circular, repetitive, or likely to keep failing without producing new information?",
+      },
+    },
+  };
+}
+
+// Asks the confidence question and returns a confidence/verdict. A full outage
+// returns null, which lets the model continue (fail-open).
+export async function assessConfidence(
+  config: SystemOneConfig,
+  thought: string,
+  task?: string,
+  ask: SystemOneAsk = (state, questions) => askSystemOneQuestions(config, state, questions),
+): Promise<ConfidenceAssessment | null> {
+  const { state, questions } = confidencePrompt(thought, task);
+
+  try {
+    const answers = await ask(state, questions);
+    const circular = answers?.circular?.noul ?? null;
+    if (circular !== null) {
+      return { confidence: 1 - circular, restart: circular > CONFIDENCE_RESTART_THRESHOLD };
+    }
+  } catch {
+    // fall through to the noul-only request
+  }
+
+  try {
+    const circular = await askSystemOne(config, state, questions.circular.instructions);
+    if (circular !== null) {
+      return { confidence: 1 - circular, restart: circular > CONFIDENCE_RESTART_THRESHOLD };
+    }
+  } catch {
+    // fail open
+  }
+  return null;
 }
 
 // Deterministic tool selection by SCHEMA FIT: for each candidate tool, build its
