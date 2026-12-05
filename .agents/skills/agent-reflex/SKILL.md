@@ -124,14 +124,18 @@ no other provider reads the account credential.
   when the model cannot decide which underlying tool a task needs. It narrows
   the pool by schema fit, picks the closest tool by meaning, runs it and returns
   its real output. The shell guardrail runs before dispatch.
-- **Shell guardrail** (decision model): clearly safe commands — reads, tests,
-  builds, installs, ordinary project edits, non-force git writes and public GET
-  fetches — are allowed locally without a model call; everything else is scored
-  for damage potential with a `noul` policy question over the short literal
-  command, and an ambiguous score (0.30–0.70) escalates to a one-question
-  `choice` risk check. The combined score blocks above 0.70. Exact command texts reuse their cached score, so
-  repeated test/build/status commands skip the classifier. This is the only
-  hard block and fails open when the classifier cannot answer.
+- **Shell guardrail** (decision model): a local command analyzer recognizes
+  ordinary development traffic — reads, tests, builds, installs, project-relative
+  edits/moves/cleanup, non-force git writes, public GET fetches, project-relative
+  pipelines/redirections and safe `cd` chains — and allows it without a model
+  call. A command with a concrete dangerous shape (root/home deletion, disk
+  writes, privilege escalation, credential reads, remote uploads, destructive
+  git, critical-process kills) is confirmed with a `noul` policy question plus a
+  one-question `choice` risk check; an unknown command is escalated only when it
+  carries a concrete risk marker. The confirmed danger score blocks above 0.70.
+  Exact command texts reuse their cached score, so repeated test/build/status
+  commands skip the classifier. This is the only hard block and fails open when
+  the classifier cannot answer.
 - **Embedding-driven loop detection**: identical calls with identical output
   are flagged deterministically; repeated calls whose output varies go through
   a cheap local token comparison first, and only ambiguous outputs are compared

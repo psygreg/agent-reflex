@@ -232,6 +232,9 @@ export default Plugin.define({
       console.warn("[System One Orchestrator]: Missing 'model' or 'baseURL' in plugin options. Orchestration disabled.");
       return;
     }
+    // The local shell analysis resolves project-relative paths against the
+    // workspace the plugin was loaded for.
+    config.shellCwd = ctx.location?.directory;
     // OpenCode Go's decision models are sold through the OpenCode account, not a
     // separate API key. Resolve its bearer token from the signed-in integration
     // only when that provider was explicitly selected; every other preset is

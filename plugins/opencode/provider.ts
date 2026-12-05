@@ -1033,6 +1033,10 @@ export interface SystemOneConfig {
   // Every System One request is fitted to this budget before it is sent, so a
   // decision model with a small window never receives an oversized prompt.
   contextWindow?: number;
+  // Workspace root used by the local shell analysis. Set from the plugin
+  // location at setup; relative command paths are resolved against it so a
+  // project-relative write is not mistaken for an outside path.
+  shellCwd?: string;
   // Global cap on in-flight inference requests across the decision and
   // embeddings clients. When omitted the plugin picks 1 when both endpoints are
   // local, 2 when only one is, and 3 when both are remote.

@@ -32,9 +32,11 @@
     //                  One shape (model, state, questions) at <baseURL>/systemone:
     //                  System One models return typed decisions, never text.
     //   model          Classifier model ID. Required. Used only for the shell
-    //                  guardrail (noul block, plus choice risk when ambiguous),
-    //                  command checks before reflex_run dispatches a shell-like
-    //                  tool, and the systemone_check_confidence tool.
+    //                  guardrail (local analyzer first; noul block plus choice
+    //                  risk confirmation for a concrete dangerous shape, or for
+    //                  an unknown command carrying a risk marker), command checks
+    //                  before reflex_run dispatches a shell-like tool, and the
+    //                  systemone_check_confidence tool.
     //   contextWindow  Optional classifier context window in tokens. When omitted,
     //                  a local/LAN endpoint is probed once at <baseURL>/models for
     //                  its reported context length and capped at 2048; a remote
