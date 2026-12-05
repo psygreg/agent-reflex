@@ -102,6 +102,7 @@ import {
   ensureUserMemoryFile,
   forgetProjectMemoryFact,
   forgetUserMemoryFact,
+  healProjectMemoryFile,
   historyEmbeddingText,
   loopOutputSimilarity,
   projectAIDirectory,
@@ -298,9 +299,12 @@ export default Plugin.define({
         console.log(`[System One Embeddings]: Enabled ${features.join(", ")} via ${config.embeddings.baseURL}.`);
       }
       // Make the opt-in visible immediately: a repository with .ai/ gets its
-      // LONGTERM.md before the first prompt, even before any fact exists.
+      // LONGTERM.md before the first prompt, even before any fact exists. The
+      // same check heals duplicates written by older plugin versions.
       if (config.embeddings.memory) {
-        await ensureProjectMemoryFile(ctx.location?.directory);
+        if (await ensureProjectMemoryFile(ctx.location?.directory)) {
+          await healProjectMemoryFile(ctx.location?.directory);
+        }
       }
       // The cross-project user-preference file is outside every project, so
       // its configured location is created once at startup, independently of
@@ -440,7 +444,9 @@ export default Plugin.define({
       // older turns even when this session never reaches compaction.
       const projectDirectory = ctx.location?.directory;
       if (isNewUserRequest && config.embeddings?.memory) {
-        await ensureProjectMemoryFile(projectDirectory);
+        if (await ensureProjectMemoryFile(projectDirectory)) {
+          await healProjectMemoryFile(projectDirectory);
+        }
       }
       if (isNewUserRequest && config.embeddings?.userMemory) {
         await ensureUserMemoryFile(config.embeddings);
@@ -1318,7 +1324,7 @@ export default Plugin.define({
         editor.add({
           name: MEMORY_TOOL,
           description:
-            "Save a durable project fact to .ai/LONGTERM.md so future sessions can retrieve it: a user preference, a convention, a non-obvious architectural decision, a gotcha, or an environment detail. Do not store transient task state or anything already obvious from the code. A fact saved here supersedes contradicting stored facts when memory pruning is enabled. Only available in projects carrying a .ai/ directory.",
+            "Save a durable project fact to .ai/LONGTERM.md so future sessions can retrieve it: a user preference, a convention, a non-obvious architectural decision, a gotcha, or an environment detail. Do not store transient task state, anything already obvious from the code, or content already documented in AGENTS.md or ARCHITECTURE.md; the memory writer drops such duplicates automatically. A fact saved here supersedes contradicting stored facts when memory pruning is enabled. Only available in projects carrying a .ai/ directory.",
           input: {
             type: "object",
             properties: {
@@ -1348,7 +1354,7 @@ export default Plugin.define({
               const aiDir = await projectAIDirectory(root);
               return {
                 content: aiDir
-                  ? `[${MEMORY_TOOL}] Not saved: the fact is already present in .ai/LONGTERM.md.`
+                  ? `[${MEMORY_TOOL}] Not saved: the fact is already present in .ai/LONGTERM.md or covered by the repository's agent documentation.`
                   : `[${MEMORY_TOOL}] Not saved: project memory is disabled because this repository has no .ai/ directory.`,
               };
             }

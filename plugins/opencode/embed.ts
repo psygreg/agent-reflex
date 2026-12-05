@@ -74,6 +74,31 @@ export const USER_MEMORY_CAPTURE_BATCH_MIN = 2;
 export const USER_MEMORY_CAPTURE_BATCH_CHARS = 1_200;
 export const USER_MEMORY_CAPTURE_MAX_PENDING = 40;
 
+// Duplicate control for both memory files. A fact is redundant when it
+// reproduces a sentence from the project's guidance documents (AGENTS.md and
+// ARCHITECTURE.md) or substantially repeats a stored fact. Comparison is
+// lexical and deterministic so it keeps working when embeddings are offline;
+// embeddings only decide retrieval, never whether a write is safe.
+export const MEMORY_DUPLICATE_MIN_TOKENS = 5;
+export const MEMORY_DUPLICATE_OVERLAP = 0.85;
+export const MEMORY_DUPLICATE_MIN_CHARS = 24;
+// Healing is bounded to the most recent facts so a pathological file cannot
+// turn startup into an unbounded pairwise scan.
+export const MEMORY_HEAL_MAX_UNITS = 2_000;
+export const MEMORY_GUIDANCE_MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const MEMORY_GUIDANCE_MAX_UNITS = 4_000;
+export const MEMORY_GUIDANCE_FILES = ["AGENTS.md", "agents.md", "ARCHITECTURE.md", "architecture.md"];
+// Sentence-shape guards for the healer. Hard-wrapped guidance prose used to be
+// stored one line at a time, leaving facts that stop on a connector ("... sections
+// of") or start mid-sentence on a lowercase noun ("directory with ..."). These
+// shapes are removed as noise, while a lowercase imperative or command stays.
+const MEMORY_FRAGMENT_END_RE =
+  /\b(?:of|to|in|for|with|and|or|the|a|an|from|by|as|at|on|into|over|under|that|which|when|where|while|because|if|than|via|per|about|between|through|across|within|without|against|during|before|after|above|below|onto|upon)\s*[.!?]*$/i;
+const MEMORY_FRAGMENT_START_RE =
+  /^(?:directory|file|folder|module|component|section|line|path|entry|item|value|name|list|set|map|object|array|string|number|boolean|function|method|class|interface|type|property|field|key|code|snippet|block|part|portion|rest)\b/i;
+const MEMORY_SENTENCE_VERB_RE =
+  /\b(?:is|are|was|were|be|been|being|has|have|had|do|does|did|can|could|may|might|must|shall|should|will|would|use|uses|used|run|runs|ran|keep|keeps|kept|add|adds|added|remove|removes|removed|prefer|prefers|avoid|avoids|ensure|ensures|check|checks|verify|verifies|update|updates|change|changes|set|sets|write|writes|read|reads|create|creates|move|moves|live|lives|store|stores|contain|contains|need|needs|require|requires|support|supports|allow|allows|provide|provides|make|makes|work|works|belong|belongs|apply|applies|follow|follows|call|calls|return|returns|handle|handles|own|owns|target|targets|cover|covers|default|defaults)\b/i;
+
 // Memory maintenance. There are two removal paths:
 //  - the reflex_forget tool removes a fact the model names explicitly (exact,
 //    substring, or semantic candidates when the wording differs);
@@ -832,9 +857,7 @@ async function selectDigestLines(
   buckets: Record<string, DigestBucket>,
   options: { minSentenceChars: number; reject?: (sentence: string) => boolean },
 ): Promise<{ lines: string[]; cacheable: boolean }> {
-  const sentences = tailText
-    .split(/(?<=[.!?])\s+|\n+/)
-    .map((s) => s.replace(/^\[[A-Z]+\]:\s*/, "").trim())
+  const sentences = [...new Set(splitMemorySentences(tailText))]
     .filter((s) => s.length > options.minSentenceChars && s.length < 400 && !options.reject?.(s));
 
   const bucketMatches = new Map<string, string[]>();
@@ -1224,6 +1247,12 @@ export interface LongTermChunk {
 
 export const longTermCache = new Map<string, { mtimeMs: number; size: number; chunks: LongTermChunk[] }>();
 export const memoryWriteQueues = new Map<string, Promise<void>>();
+// Guidance-document sentences are stable metadata: parse them once per
+// mtime/size and reuse the result across memory writes in the same process.
+export const guidanceUnitsCache = new Map<string, { mtimeMs: number; size: number; units: string[] }>();
+// Signature of the last auto-heal pass per memory file, so a startup/first-prompt
+// check is a stat-only no-op until the memory file or a guidance document changes.
+const memoryHealSignatures = new Map<string, string>();
 
 // Per-session progress for the automatic capture pass. `captured` holds message
 // identities already summarized into LONGTERM.md; `pending` holds aged-out prose
@@ -1547,6 +1576,314 @@ export function removeMemoryUnits(markdown: string, units: MemoryUnit[]): string
   }
   while (collapsed.length > 0 && !collapsed[collapsed.length - 1].trim()) collapsed.pop();
   return `${collapsed.join("\n")}\n`;
+}
+
+// ============ MEMORY DUPLICATE DETECTION AND AUTO-HEAL ============
+// A memory file has two repetition failure modes: it copies a sentence that is
+// already part of the repository's guidance (AGENTS.md / ARCHITECTURE.md), or
+// it stores the same fact again under a later date. Exact-line dedupe cannot
+// see either once the wording changes, so every write compares against guidance
+// sentences and stored units by normalized content tokens. The same comparison
+// powers the startup heal, which clears duplicates written by older versions.
+
+// Splits prose into fact-sized sentences. Lines are joined before sentence
+// splitting so a hard-wrapped sentence is never stored as a fragment; Markdown
+// headings, fenced code and table pipes are handled so a heading cannot become
+// a bullet fact. Message prefixes such as `[USER]:` are stripped per line.
+export function splitMemorySentences(text: string): string[] {
+  const sentences: string[] = [];
+  let block: string[] = [];
+  let inFence = false;
+
+  const flush = () => {
+    if (block.length === 0) return;
+    const joined = block
+      .map((line) => line.replace(/^\s*>\s?/, ""))
+      .join(" ")
+      .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    block = [];
+    if (!joined) return;
+    for (const part of joined.split(/(?<=[.!?])\s+(?=[A-Z0-9"'`(\[])/)) {
+      const sentence = part.trim();
+      if (sentence) sentences.push(sentence);
+    }
+  };
+
+  for (const raw of text.replace(/\r\n?/g, "\n").split("\n")) {
+    const line = raw.trim();
+    if (/^(?:```|~~~)/.test(line)) {
+      flush();
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (!line) {
+      flush();
+      continue;
+    }
+    if (/^#{1,6}\s+/.test(line)) {
+      flush();
+      continue;
+    }
+    if (/^\|/.test(line)) {
+      flush();
+      const row = line
+        .replace(/^\|+|\|+$/g, "")
+        .split("|")
+        .map((cell) => cell.trim())
+        .filter(Boolean)
+        .join(" — ");
+      if (row) sentences.push(row);
+      continue;
+    }
+    if (/^(?:[-*+]|\d+[.)])\s+/.test(line)) {
+      flush();
+      block.push(line);
+      continue;
+    }
+    block.push(line.replace(/^\[[A-Z]+\]:\s*/, ""));
+  }
+  flush();
+  return sentences;
+}
+
+// Guidance-document sentences, used as the "already documented" reference set.
+// Headings and code blocks are dropped by splitMemorySentences; short labels
+// are ignored because they cannot carry a durable fact by themselves.
+export function parseGuidanceUnits(markdown: string): string[] {
+  return splitMemorySentences(markdown)
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence.length >= 8);
+}
+
+function stripMemoryMarkup(value: string): string {
+  return value
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/[*_~]+/g, "");
+}
+
+function memoryComparableText(value: string): string {
+  return stripMemoryMarkup(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function memoryCompareTokens(text: string): Set<string> {
+  return new Set(
+    memoryComparableText(text)
+      .split(" ")
+      .filter((token) => token.length >= 3 && !MEMORY_STOPWORDS.has(token)),
+  );
+}
+
+interface PreparedMemoryFact {
+  text: string;
+  key: string;
+  tokens: Set<string>;
+}
+
+function prepareMemoryFact(text: string): PreparedMemoryFact {
+  return {
+    text: text.trim(),
+    key: memoryComparableText(text),
+    tokens: memoryCompareTokens(text),
+  };
+}
+
+function preparedMemoryFactsRedundant(candidate: PreparedMemoryFact, reference: PreparedMemoryFact): boolean {
+  if (!candidate.key || !reference.key) return false;
+  if (candidate.key === reference.key) return true;
+  if (
+    candidate.key.length >= MEMORY_DUPLICATE_MIN_CHARS &&
+    reference.key.includes(candidate.key)
+  ) {
+    return true;
+  }
+  if (
+    reference.key.length >= MEMORY_DUPLICATE_MIN_CHARS &&
+    candidate.key.includes(reference.key)
+  ) {
+    return true;
+  }
+  if (candidate.tokens.size < MEMORY_DUPLICATE_MIN_TOKENS) return false;
+  let shared = 0;
+  for (const token of candidate.tokens) if (reference.tokens.has(token)) shared++;
+  return shared / candidate.tokens.size >= MEMORY_DUPLICATE_OVERLAP;
+}
+
+// True when a candidate fact restates a reference sentence closely enough to be
+// redundant. The token check is containment-based (the candidate must be
+// almost entirely covered), so one fact can mention a guidance topic without
+// being discarded merely because the document also mentions it.
+export function memoryFactsRedundant(candidate: string, reference: string): boolean {
+  return preparedMemoryFactsRedundant(prepareMemoryFact(candidate), prepareMemoryFact(reference));
+}
+
+// A heading, code fence or empty markup line is not a durable fact. Older
+// digest passes could select one and append it as `- ## Heading`.
+export function isMemoryFactJunk(value: string): boolean {
+  const text = value.trim().replace(/^(?:(?:[-*+]|\d+[.)])\s+)+/, "").trim();
+  if (!text) return true;
+  if (/^#{1,6}\s+/.test(text)) return true;
+  if (/^(?:```|~~~|<!--)/.test(text)) return true;
+  if (memoryComparableText(text).length < 2) return true;
+  if (MEMORY_FRAGMENT_END_RE.test(text)) return true;
+  const start = text.replace(/^["'`*_>\s]+/, "");
+  if (
+    /^[a-z]/.test(start) &&
+    MEMORY_FRAGMENT_START_RE.test(start) &&
+    !MEMORY_SENTENCE_VERB_RE.test(text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// Reads the repository's guidance files from the root and the .ai/ directory.
+// The files are an optional layer: a missing or unreadable document simply
+// contributes no references and never blocks a memory write.
+async function readProjectGuidanceUnits(root: string, dir: string): Promise<string[]> {
+  const { stat, readFile } = await import("node:fs/promises");
+  const units = new Set<string>();
+  for (const name of MEMORY_GUIDANCE_FILES) {
+    for (const base of [root, dir]) {
+      const file = `${base}/${name}`;
+      try {
+        const info = await stat(file);
+        if (!info.isFile() || info.size > MEMORY_GUIDANCE_MAX_FILE_BYTES) continue;
+        const cached = guidanceUnitsCache.get(file);
+        if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+          for (const unit of cached.units) units.add(unit);
+          continue;
+        }
+        const parsed = parseGuidanceUnits(await readFile(file, "utf8")).slice(0, MEMORY_GUIDANCE_MAX_UNITS);
+        if (guidanceUnitsCache.size >= 32) {
+          const oldest = guidanceUnitsCache.keys().next().value;
+          if (oldest) guidanceUnitsCache.delete(oldest);
+        }
+        guidanceUnitsCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, units: parsed });
+        for (const unit of parsed) units.add(unit);
+      } catch {
+        // Missing/unreadable guidance: no reference sentence from this file.
+      }
+    }
+  }
+  return [...units];
+}
+
+// Chooses the units an auto-heal should remove. Guidance copies and junk always
+// go; within the file, the most informative copy of a duplicate group is kept
+// (longest text, newer section on a tie), so healing never leaves the group
+// without a fact or prefers a truncated copy.
+export function findRedundantMemoryUnits(units: MemoryUnit[], guidance: string[] = []): MemoryUnit[] {
+  const scan = units.slice(-MEMORY_HEAL_MAX_UNITS);
+  const references = guidance.map(prepareMemoryFact);
+  const keptFacts: PreparedMemoryFact[] = [];
+  const keptUnits: MemoryUnit[] = [];
+  const removed: MemoryUnit[] = [];
+
+  for (const unit of scan) {
+    const text = unit.text.trim();
+    if (isMemoryFactJunk(text)) {
+      removed.push(unit);
+      continue;
+    }
+    const fact = prepareMemoryFact(text);
+    if (references.some((reference) => preparedMemoryFactsRedundant(fact, reference))) {
+      removed.push(unit);
+      continue;
+    }
+    let duplicate = -1;
+    for (let index = 0; index < keptFacts.length; index++) {
+      if (preparedMemoryFactsRedundant(fact, keptFacts[index])) {
+        duplicate = index;
+        break;
+      }
+    }
+    if (duplicate === -1) {
+      keptFacts.push(fact);
+      keptUnits.push(unit);
+      continue;
+    }
+    const existing = keptFacts[duplicate];
+    const keepNew =
+      fact.text.length > existing.text.length ||
+      (fact.text.length === existing.text.length && unit.start > keptUnits[duplicate].start);
+    if (keepNew) {
+      removed.push(keptUnits[duplicate]);
+      keptFacts[duplicate] = fact;
+      keptUnits[duplicate] = unit;
+    } else {
+      removed.push(unit);
+    }
+  }
+  return removed;
+}
+
+async function memoryHealSignature(file: string, root: string, dir: string): Promise<string | undefined> {
+  const { stat } = await import("node:fs/promises");
+  let info: { mtimeMs: number; size: number; isFile: () => boolean };
+  try {
+    info = await stat(file);
+  } catch {
+    return undefined;
+  }
+  if (!info.isFile()) return undefined;
+  const parts = [`memory:${info.mtimeMs}:${info.size}`];
+  for (const name of MEMORY_GUIDANCE_FILES) {
+    for (const base of [root, dir]) {
+      const path = `${base}/${name}`;
+      try {
+        const doc = await stat(path);
+        parts.push(`${path}:${doc.mtimeMs}:${doc.size}`);
+      } catch {
+        // Absence is stable too: adding the file changes the signature.
+      }
+    }
+  }
+  return parts.join("|");
+}
+
+// Removes duplicates and non-fact noise from an existing .ai/LONGTERM.md. Runs
+// once per file/docs change (a stat-only check otherwise), so repositories that
+// used an older plugin heal automatically at startup without paying a scan on
+// every prompt. Failure is silent and leaves the file untouched.
+export async function healProjectMemoryFile(root: string | undefined): Promise<number> {
+  const dir = await projectAIDirectory(root);
+  if (!dir || !root) return 0;
+  const file = `${dir}/LONGTERM.md`;
+  const before = await memoryHealSignature(file, root, dir);
+  if (!before || memoryHealSignatures.get(file) === before) return 0;
+
+  const removed = await queueMemoryWrite(file, async () => {
+    const { readFile, writeFile } = await import("node:fs/promises");
+    const existing = await readFile(file, "utf8").catch(() => undefined);
+    if (existing === undefined) return 0;
+    const units = parseMemoryUnits(existing);
+    const guidance = await readProjectGuidanceUnits(root, dir);
+    const duplicates = findRedundantMemoryUnits(units, guidance);
+    if (duplicates.length === 0) return 0;
+    const next = removeMemoryUnits(existing, duplicates);
+    if (next === existing) return 0;
+    await writeFile(file, next);
+    longTermCache.delete(file);
+    console.log(`[System One Memory]: Auto-healed ${duplicates.length} duplicate fact(s) in .ai/LONGTERM.md.`);
+    return duplicates.length;
+  }).catch((error: any) => {
+    console.warn(`[System One Memory]: Could not auto-heal .ai/LONGTERM.md (${error?.message ?? error}).`);
+    return 0;
+  });
+
+  const after = await memoryHealSignature(file, root, dir);
+  if (after) memoryHealSignatures.set(file, after);
+  return removed;
 }
 
 // The closest stored facts to a free-form query. Used only to point the model
@@ -1898,6 +2235,7 @@ async function appendMemoryFacts(
   lines: string[],
   sessionID: string,
   context: MemoryWriteContext,
+  referenceUnits: string[] = [],
 ): Promise<MemoryWriteResult> {
   const facts = lines
     .map(memoryFactText)
@@ -1913,11 +2251,23 @@ async function appendMemoryFacts(
     });
     const existing = await readFile(file, "utf8").catch(() => "");
     const seen = new Set(existing.split(/\r?\n/).map(normalizeMemoryLine));
+    const existingFacts = parseMemoryUnits(existing)
+      .map((unit) => unit.text.trim())
+      .filter((text) => text && !isMemoryFactJunk(text))
+      .map(prepareMemoryFact);
+    const references = referenceUnits.map(prepareMemoryFact);
     const fresh: string[] = [];
     for (const fact of facts) {
       const key = normalizeMemoryLine(fact);
-      if (!key || seen.has(key)) continue;
+      if (!key || isMemoryFactJunk(fact) || seen.has(key)) continue;
+      const prepared = prepareMemoryFact(fact);
+      // Guidance copies are not memory: AGENTS.md / ARCHITECTURE.md already
+      // carry them and the model reads those directly. A near-duplicate of a
+      // stored fact would only make retrieval return the same sentence twice.
+      if (references.some((reference) => preparedMemoryFactsRedundant(prepared, reference))) continue;
+      if (existingFacts.some((reference) => preparedMemoryFactsRedundant(prepared, reference))) continue;
       seen.add(key);
+      existingFacts.push(prepared);
       fresh.push(`- ${fact}`);
     }
     if (fresh.length === 0) return { added: 0, removed: [] };
@@ -1959,8 +2309,9 @@ export async function appendProjectMemoryFacts(
   context: MemoryWriteContext = {},
 ): Promise<MemoryWriteResult> {
   const dir = await projectAIDirectory(root);
-  if (!dir) return { added: 0, removed: [] };
-  return appendMemoryFacts(`${dir}/LONGTERM.md`, LONGTERM_HEADER, ".ai/LONGTERM.md", lines, sessionID, context);
+  if (!dir || !root) return { added: 0, removed: [] };
+  const guidance = await readProjectGuidanceUnits(root, dir);
+  return appendMemoryFacts(`${dir}/LONGTERM.md`, LONGTERM_HEADER, ".ai/LONGTERM.md", lines, sessionID, context, guidance);
 }
 
 // Appends user preferences to the cross-project USER_REFLEX.md. No project
