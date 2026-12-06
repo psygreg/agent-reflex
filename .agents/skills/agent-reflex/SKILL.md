@@ -159,12 +159,16 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   and returns CONTINUE or RESTART at a 75% confidence threshold. At most two
   actual checks run per user request and repeated thoughts reuse the cached
   verdict.
-- **Embedding-driven history compaction**: recent messages are kept verbatim
-  (a keep-window that widens with complexity), the older prose closest to the
-  current request is preserved (bounded), and the rest is folded into a compact
-  structured digest. Structural messages (tool calls/results, reasoning) past
-  the keep window are discarded instead of scored. Folding is incremental so
-  per-request cost stays roughly flat as the session grows.
+- **Embedding-driven history compaction**: every model call is checked, not
+  only the first call of a user request, because the V2 host rebuilds the
+  message list from the session store for each call. Recent messages are kept
+  verbatim (a keep-window that widens with complexity), the active user request
+  is pinned even when a long tool chain pushes it past that window, the older
+  prose closest to the current request is preserved (bounded), and the rest is
+  folded into a compact structured digest. Structural messages (tool
+  calls/results, reasoning) past the keep window are discarded instead of
+  scored. Folding is incremental so per-request cost stays roughly flat as the
+  session grows.
 - **Tiny local-model enhancer** (top-level `tinyEnhancer`, default `true`):
   active only when the main model is served from a loopback/LAN endpoint.
   It routes each prompt to code/terminal, document, web or tool work with the

@@ -498,9 +498,12 @@ export default Plugin.define({
         confidenceStateBySession.set(event.sessionID, { promptKey, count: 0, cache: new Map() });
       }
       let decisionCache = promptKey ? requestDecisionsBySession.get(event.sessionID) : undefined;
-      // True exactly for the first model call of a user request. Compaction and
-      // history scoring are request-level decisions, so they only run here; tool
-      // continuations keep the already-compacted request untouched.
+      // True exactly for the first model call of a user request. Request-level
+      // semantic decisions (complexity, tool selection, memory retrieval, skill
+      // matching) are computed once here. Compaction is deliberately NOT gated
+      // on this flag: OpenCode V2 rebuilds `event.messages` from the session
+      // store for every model call, so a compacted list produced on the first
+      // call is not carried into tool continuations.
       let isNewUserRequest = false;
       if (promptKey && (!decisionCache || decisionCache.promptKey !== promptKey)) {
         if (decisionCache) levelBySession.delete(event.sessionID);
@@ -610,16 +613,18 @@ export default Plugin.define({
       const memoryRoot = ctx.location?.directory;
 
       // History relevance: only prose that has never been scored in this
-      // session is embedded. A failed ranking stays uncached so the next user
-      // request retries it, and compaction treats an unscored message as
-      // relevant (fail-open, bounded by the preservation cap).
+      // session is embedded. A failed ranking stays uncached so the next model
+      // call retries it, and compaction treats an unscored message as relevant
+      // (fail-open, bounded by the preservation cap).
       //
-      // A tiny local model uses its own window-sized trigger and keep window,
-      // and re-checks on every model call rather than only on a new user
-      // request: tool rounds fill its context quickly. The shared score cache
-      // still prevents re-embedding an already-scored message.
+      // Every model call is checked, not only the first call of a user request:
+      // the V2 host rebuilds the message list from the session store for each
+      // call, so tool continuations would otherwise receive the full long
+      // history again. A tiny local model uses its own window-sized trigger and
+      // keep window. The shared score cache and incremental fold state still
+      // prevent re-embedding or re-folding an already-processed message.
       const compactMinMessages = tinyPlan?.minMessages ?? COMPACT_MIN_MESSAGES;
-      const compactionEligible = (isNewUserRequest || Boolean(tinyPlan)) && messages.length > compactMinMessages;
+      const compactionEligible = messages.length > compactMinMessages;
       const historyToScore = compactionEligible
         ? messages.slice(0, -(tinyPlan?.keepRecent.simple ?? COMPACT_KEEP_RECENT.simple))
         : [];
@@ -854,8 +859,14 @@ export default Plugin.define({
       // Capture runs after this request's retrieval work has been requested, so
       // its exemplar/candidate embeddings cannot queue ahead of the memory the
       // model is waiting for. It stays background-only and never blocks the call.
-      const compactionWillRun = compactionEligible;
-      if (!compactionWillRun && config.embeddings?.memory && embeddings) {
+      // Durable-memory capture previously shared the "first call of a user
+      // request / tiny session" boundary with compaction. Compaction now runs on
+      // every over-threshold call, but background capture keeps its original
+      // cadence (tool continuations of a regular session, where the fold is not
+      // re-planning the whole tail) and does not race the fold pass for the same
+      // new user request. Deduplication in the memory writer covers any overlap.
+      const capturePrimaryPass = (isNewUserRequest || Boolean(tinyPlan)) && messages.length > compactMinMessages;
+      if (!capturePrimaryPass && config.embeddings?.memory && embeddings) {
         scheduleProjectMemoryCapture(
           config,
           embeddings,
@@ -943,11 +954,12 @@ export default Plugin.define({
       // into the per-session long-term block so their detail is compressed
       // rather than discarded (incrementally: only the messages that aged out
       // since the last fold pass are summarized).
-      // The default path compacts only on the first model call of a user
-      // request: tool continuations receive the already-compacted list and must
-      // pass it through untouched, or each tool round would re-fold and
-      // re-digest it. A tiny local model instead uses `compactionEligible`,
-      // which is true on every model call and uses its window-sized plan.
+      // Compaction runs on every model call once the transcript is over the
+      // threshold. The V2 host reloads messages from the session store for each
+      // call, so skipping tool continuations would send the full long history
+      // again and defeat the whole keep window. Folding stays incremental: the
+      // per-session score cache and fold state mean each message is embedded
+      // once and summarized once, no matter how many tool rounds replay it.
       if (compactionEligible) {
         const keepRecent = tinyPlan ? tinyPlan.keepRecent[level] : COMPACT_KEEP_RECENT[level];
         const maxPreserved = tinyPlan?.maxPreserved ?? COMPACT_MAX_PRESERVED;
@@ -969,6 +981,22 @@ export default Plugin.define({
           score: decisionCache.historyScores.get(historyMessageKey(msg)) ?? null,
         }));
 
+        // The active user request is pinned regardless of rank. A long tool
+        // chain can add more messages in one turn than the keep window holds;
+        // without this, the prompt that started the work would age into the
+        // discarded tail and the model would keep only recent tool plumbing.
+        // It is normally already inside the keep window, in which case there is
+        // nothing to pin; once it crosses the boundary it stays verbatim and is
+        // never folded. Add it before the ranking so it does not consume a
+        // relevance slot.
+        let activeUserIdx = -1;
+        for (let i = prosePast.length - 1; i >= 0; i--) {
+          if (prosePast[i]?.role === "user") {
+            activeUserIdx = i;
+            break;
+          }
+        }
+
         // Keep the highest-relevance older prose messages verbatim, bounded so
         // a long session cannot preserve its whole tail. A null score
         // (embeddings unavailable) counts as relevant so we fail open, but the
@@ -977,8 +1005,10 @@ export default Plugin.define({
           .map((s, i) => ({ ...s, i, s: s.score ?? 1 }))
           .sort((a, b) => b.s - a.s);
         const preservedIdx = new Set<number>();
+        if (activeUserIdx >= 0) preservedIdx.add(activeUserIdx);
         for (const r of ranked) {
-          if (preservedIdx.size >= maxPreserved) break;
+          if (preservedIdx.size >= maxPreserved + (activeUserIdx >= 0 ? 1 : 0)) break;
+          if (preservedIdx.has(r.i)) continue;
           if (r.s > HISTORY_RELEVANCE_MIN_SCORE) preservedIdx.add(r.i);
         }
         // Preserved copies carry no tool parts and no reasoning, so no
@@ -1101,7 +1131,6 @@ export default Plugin.define({
         if (fold.lines.length > 0) {
           compacted.push({
             role: "system",
-            type: "text",
             content: [
               {
                 type: "text",
