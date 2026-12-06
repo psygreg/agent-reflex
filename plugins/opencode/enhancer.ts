@@ -97,6 +97,11 @@ export interface TinyModelTarget {
 const TINY_DEFAULT_CONTEXT_WINDOW = 8_192;
 const TINY_MIN_CONTEXT_WINDOW = 2_048;
 const TINY_MAX_CONTEXT_WINDOW = 131_072;
+// A local main model's advertised window is not its useful window. Long
+// histories are slow, and a quantized K/V cache degrades both latency and
+// answer stability well before a 64k+ server limit. The enhancer plans against
+// this smaller effective window even when the server reports more.
+export const TINY_EFFECTIVE_CONTEXT_MAX = 16_384;
 const TINY_MODEL_TARGET_TTL_MS = 30_000;
 const TINY_ENDPOINT_TTL_MS = 10 * 60_000;
 const TINY_ENDPOINT_MAX_ENTRIES = 128;
@@ -534,14 +539,31 @@ const TINY_TASK_GUIDANCE: Record<TinyTaskKind, string> = {
   general: "Answer the question directly; do not add unrelated advice.",
 };
 
+// The last instruction in the contract carries the most weight with a tiny
+// model. These rules target the measured cache-sensitive failures: format
+// drift, competing alternative answers, invented citations and malformed tool
+// arguments.
+const TINY_OUTPUT_RULE: Record<TinyTaskKind, string> = {
+  code:
+    "Final rule: give exactly one solution in one fenced block and one verification line; no alternatives or self-correction.",
+  docs:
+    "Final rule: output only the requested text; do not restate the task, add notes or comment on your answer.",
+  web:
+    "Final rule: cite only URLs that appeared in the input; never invent a URL or source.",
+  tools:
+    "Final rule: the user asked for arguments as text, so do not call a tool. Output one JSON object only, starting with { and ending with }, using the exact schema keys; no <tool_call>, XML, markdown or fences.",
+  general: "Final rule: give one direct answer; do not add unrelated advice.",
+};
+
 export function buildTinyEnhancerBlock(
   task: TinyTaskKind,
   options: { compact?: boolean } = {},
 ): string {
   const universal = options.compact ? TINY_UNIVERSAL_COMPACT : TINY_UNIVERSAL;
   const guidance = TINY_TASK_GUIDANCE[task] ?? "";
+  const rule = TINY_OUTPUT_RULE[task] ?? "";
   const label = options.compact ? "[Tiny model]" : "[Tiny model mode]";
-  return `${label}: ${universal}${guidance ? ` ${guidance}` : ""}`;
+  return `${label}: ${universal}${guidance ? ` ${guidance}` : ""}${rule ? ` ${rule}` : ""}`;
 }
 
 // Deterministic rescue for the facts a tiny model most often needs after
@@ -610,16 +632,19 @@ function clampInt(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
-// The plan scales with the model's real context window, not with a cloud
+// The plan scales with the model's useful context window, not with a cloud
 // model's nominal limit. Even a 64k local window gets a much smaller verbatim
 // window than the default 48-message trigger: a tiny model attends poorly to
-// long histories and pays for every token it re-reads on each tool round.
+// long histories and pays for every token it re-reads on each tool round. The
+// effective cap keeps a quantized K/V cache from accumulating a long, slow
+// transcript that the model cannot reliably use.
 export function tinyCompactionPlan(contextWindow: number): TinyCompactionPlan {
-  const context = clampInt(
+  const reported = clampInt(
     Number.isFinite(contextWindow) ? contextWindow : TINY_DEFAULT_CONTEXT_WINDOW,
     TINY_MIN_CONTEXT_WINDOW,
     TINY_MAX_CONTEXT_WINDOW,
   );
+  const context = Math.min(reported, TINY_EFFECTIVE_CONTEXT_MAX);
   let keepRecent: Record<EffortLevel, number>;
   let minMessages: number;
   let maxPreserved: number;
