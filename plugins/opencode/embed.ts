@@ -45,6 +45,13 @@ export const EMBEDDINGS_STABLE_CACHE_MAX = 8_000;
 // A failed endpoint is not hammered on every model call: after a failure the
 // client waits this long before trying again. Retrieval then fails open.
 export const EMBEDDINGS_RETRY_MS = 30_000;
+// llama.cpp's embedding path is slightly different for a one-text request than
+// for a multi-text batch: the same text moves by up to ~0.004 (cosine ~0.9993)
+// when it arrives alone. Appending a short dummy keeps every request in batch
+// mode, so a query and an identical document take the same path; residual
+// batch-shape differences are below ~1e-4. The sentinel is not cached and is
+// never returned to a caller.
+export const EMBEDDINGS_BATCH_SENTINEL = ".";
 
 // Long-term project memory (.ai/LONGTERM.md): chunking and rendering bounds.
 export const MEMORY_MAX_CHARS = 1_800;
@@ -892,10 +899,14 @@ export function createEmbeddingClient(
     const model = await discoverModel();
     if (!model) throw new Error("no embeddings model configured or discoverable at <baseURL>/models");
 
+    // Keep one-text requests on the same numeric path as a real batch. The
+    // extra sentinel is beyond the caller's array, so the map below still
+    // returns exactly one vector for a one-text request.
+    const input = texts.length === 1 ? [texts[0], EMBEDDINGS_BATCH_SENTINEL] : texts;
     const response = await fetch(`${config.baseURL}/embeddings`, {
       method: "POST",
       headers: await headers(),
-      body: JSON.stringify({ model, input: texts }),
+      body: JSON.stringify({ model, input }),
       signal: AbortSignal.timeout(config.timeoutMs ?? EMBEDDINGS_TIMEOUT_MS),
     });
     if (!response.ok) {
