@@ -755,19 +755,33 @@ export interface HistoryFoldState {
 // duplicates (even after truncation) are dropped, every line is trimmed to
 // COMPACT_BLOCK_LINE_CHARS, and the whole block is pruned oldest-first to
 // COMPACT_BLOCK_MAX_LINES / COMPACT_BLOCK_MAX_CHARS so the injected summary
-// stays a bounded single block instead of growing with the history.
-export function mergeHistoryBlock(oldLines: string[], newLines: string[]): string[] {
+// stays a bounded single block instead of growing with the history. The tiny
+// enhancer passes its own smaller limits for local models.
+export interface HistoryBlockLimits {
+  maxLines?: number;
+  maxChars?: number;
+  lineChars?: number;
+}
+
+export function mergeHistoryBlock(
+  oldLines: string[],
+  newLines: string[],
+  limits: HistoryBlockLimits = {},
+): string[] {
+  const maxLines = Math.max(1, Math.floor(limits.maxLines ?? COMPACT_BLOCK_MAX_LINES));
+  const maxChars = Math.max(1, Math.floor(limits.maxChars ?? COMPACT_BLOCK_MAX_CHARS));
+  const lineChars = Math.max(32, Math.floor(limits.lineChars ?? COMPACT_BLOCK_LINE_CHARS));
   const merged: string[] = [];
   const seen = new Set<string>();
   for (const raw of [...oldLines, ...newLines]) {
-    const line = raw.length > COMPACT_BLOCK_LINE_CHARS ? `${raw.slice(0, COMPACT_BLOCK_LINE_CHARS)}…` : raw;
+    const line = raw.length > lineChars ? `${raw.slice(0, lineChars)}…` : raw;
     const key = line.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     merged.push(line);
   }
-  const overChars = () => merged.reduce((n, l) => n + l.length + 1, 0) > COMPACT_BLOCK_MAX_CHARS;
-  while (merged.length > COMPACT_BLOCK_MAX_LINES || overChars()) {
+  const overChars = () => merged.reduce((n, l) => n + l.length + 1, 0) > maxChars;
+  while (merged.length > maxLines || overChars()) {
     // The last remaining fact is never pruned into an empty block.
     if (merged.length <= 1) break;
     merged.shift();

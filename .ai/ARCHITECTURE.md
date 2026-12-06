@@ -6,12 +6,13 @@
 
 agent-reflex is an **OpenCode V2 plugin** that puts an **embeddings model** in the agent loop and keeps a small **System One decision model** for safety-critical checks. The embeddings model drives orchestration: complexity, tool exposure, history compaction, skill suggestions, loop detection, memory, semantic search and answer caching. The decision model is asked typed `noul`/`choice` questions at `<baseURL>/systemone` for command danger and the confidence tool, and every classifier request is fitted to that model's context window before it is sent.
 
-The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider/embeddings configuration and effort dialects; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints, edit-check parsers and `reflex_run` helpers; `embed.ts` holds the embeddings client and every semantic feature. The repository also ships an annotated configuration reference and an agent skill that briefs other agents and explains the plugin options; installation is handled only by OpenCode's plugin manager.
+The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider/embeddings configuration and effort dialects; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints, edit-check parsers and `reflex_run` helpers; `embed.ts` holds the embeddings client and every semantic feature; `enhancer.ts` holds the tiny local-model layer (local gate, task router, contracts, compaction plan and extractive tool-output compression). The repository also ships an annotated configuration reference and an agent skill that briefs other agents and explains the plugin options; installation is handled only by OpenCode's plugin manager.
 
 | Capability | Trigger | Input | Effect |
 |---|---|---|---|
 | Complexity and effort | First model call of each user request | Embedding nearest exemplars | Selects `simple` / `medium` / `high`, sets `maxTokens` and the model's own effort fields, and recommends the confidence tool on medium/high |
 | History compaction | First model call of a request when history exceeds 48 messages | Embedding similarity per old prose message, embedding-selected digest facts | Keeps a recent window, preserves bounded high-relevance prose, folds the rest into a compact structured digest |
+| Tiny local-model enhancer | Every model call whose main model is served locally (`tinyEnhancer`, default on) | Provider/observed base URL, embeddings task routing, lexical rules, typed decision fallback, embeddings passage scoring | Injects a task contract (reminder on continuations), compacts every round with a window-sized plan, and extractively compresses long web/search/shell outputs; remote models are untouched |
 | Tool exposure | Each user request | Embedding top-k over tool name + description | Removes tool schemas the task cannot use while keeping the core toolset |
 | Skill suggestions | Initial prompt of a conversation | Embedding similarity per skill description | Injects the top matching skills for the model to load through the `skill` tool |
 | Project orientation note | Initial prompt of a conversation | Filesystem stat + configured features | Points the model at `AGENTS.md` / `.ai/` and advises `semantic_search`, once before work starts |
@@ -37,7 +38,8 @@ agent-reflex/
 │   ├── provider.ts           # Presets, options, credentials, model catalog, effort dialects
 │   ├── runtime.ts            # Shared inference gate across decision and embedding clients
 │   ├── decision.ts           # System One client, context budget and transcript/dispatch primitives
-│   └── embed.ts              # Embeddings client and every semantic feature
+│   ├── embed.ts              # Embeddings client and every semantic feature
+│   └── enhancer.ts           # Tiny local-model gate, task contracts, aggressive compaction and output compression
 ├── opencode.example.jsonc    # Annotated configuration reference for every provider preset
 ├── README.md                 # User-facing capabilities, requirements and install instructions
 ├── .agents/
@@ -67,41 +69,45 @@ OpenCode loads the package entry
         ├─> ensureProjectMemoryFile(...)                          # embed.ts; only when memory + .ai/ exist
         ├─> ensureUserMemoryFile(...)                             # embed.ts; only when user memory is enabled
         └─> register hooks and tools:
-              ctx.session.hook("context")        # per model call
+              ctx.session.hook("context")        # per model call; tiny gate/contract/compaction
               ctx.aisdk.hook("language")         # optional answer-cache wrapper
-              ctx.session.hook("http.request")   # effort rewrite (provider.ts) + optional debug log
+              ctx.session.hook("model.request")  # tiny-model endpoint tracking (when enabled)
+              ctx.session.hook("http.request")   # effort rewrite + endpoint tracking + optional debug log
               ctx.tool.transform(...)            # confidence, reveal, search, memory, reflex_run
               ctx.permission.hook("evaluate")    # shell guardrail
-              ctx.tool.hook("execute.after")     # loop guard + edit checks
+              ctx.tool.hook("execute.after")     # loop guard + edit checks + tiny output compression
 ```
 
 ### Per-request pipeline
 
 ```
 First model call of a user request (context hook):
-  1. Derive promptKey from the latest user message; create a new RequestDecisionCache
-  2. Inject any armed loop warning
-  3. Snapshot the unfiltered tool map
-  4. Prefetch the request's embedding texts in one shared batch, then start the
+  1. Resolve the tiny local-model gate (provider base URL, observed endpoint; unknown = remote)
+  2. Derive promptKey from the latest user message; create a new RequestDecisionCache
+  3. Inject any armed loop warning
+  4. Snapshot the unfiltered tool map
+  5. Prefetch the request's embedding texts in one shared batch, then start the
        feature work in parallel:
        complexity nearest-exemplar classification + semantic tool retrieval
        + history relevance + project memory + user-preference memory + skill matching
+       + tiny task routing (embeddings, lexical fallback, guarded decision fallback)
        (features join the prefetched in-flight entries or the cache)
-  5. Await the embedding work, write verdicts into the request cache
-  6. Compact history when it exceeds COMPACT_MIN_MESSAGES
-  7. Apply the level's maxTokens; add the confidence note on medium/high on the first model call only
-  8. Inject skill suggestions, retrieved project and user-preference memory, and the one-shot project orientation note
-  9. Apply tool exposure last, so it has the final word on event.tools
+  6. Await the embedding work, write verdicts into the request cache
+  7. Compact history when it exceeds the plan threshold (tiny: every call, window-sized)
+  8. Apply the level's maxTokens; add the confidence note on medium/high on the first model call only
+  9. Inject skill suggestions, retrieved memory, the project orientation note and the tiny contract
+ 10. Apply tool exposure last, so it has the final word on event.tools
 
 Tool continuations of the same request:
-  reuse the cached complexity/tool/skill/memory verdicts; no compaction, no new embedding batch
+  reuse the cached complexity/tool/skill/memory/tiny-task verdicts; a tiny session
+  still re-checks history and receives the short tiny reminder instead of the full contract
 ```
 
 Per-session decisions live in module-level maps for the lifetime of the plugin process (session orchestration state in `index.ts`; semantic caches in `embed.ts`). A restarted server or a resumed session in a new process starts with empty caches and re-derives them on the next request.
 
 ## 4. Module map — `plugins/opencode/`
 
-The runtime is split by responsibility. `index.ts` is the only entry point and the orchestration layer; capability dependencies flow one way: `index.ts` → `provider.ts` / `decision.ts` / `embed.ts` / `runtime.ts`, with `embed.ts` → `decision.ts` → `provider.ts`, and both `embed.ts` and `decision.ts` → `runtime.ts`. No capability module imports `index.ts`.
+The runtime is split by responsibility. `index.ts` is the only entry point and the orchestration layer; capability dependencies flow one way: `index.ts` → `enhancer.ts` / `provider.ts` / `decision.ts` / `embed.ts` / `runtime.ts`, with `enhancer.ts` → `decision.ts` / `embed.ts` / `provider.ts`, `embed.ts` → `decision.ts` → `provider.ts`, and both `embed.ts` and `decision.ts` → `runtime.ts`. No capability module imports `index.ts`.
 
 | File | Role |
 |---|---|
@@ -110,6 +116,7 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | `runtime.ts` | One cross-model inference gate: caps total in-flight requests, gives decision checks priority over embedding batches, and is configured at setup from the endpoint locality |
 | `decision.ts` | System One client (safety/confidence only), local shell command analysis, classifier context-window discovery and budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints, edit-check parser helpers and `reflex_run` dispatch helpers |
 | `embed.ts` | OpenAI-compatible embeddings client and every feature built on it: complexity classification, semantic tool retrieval, history relevance and digest extraction, skill matching, semantic answer cache, project and user memory, durable-fact classification, memory supersession, semantic search and loop-output similarity |
+| `enhancer.ts` | Tiny local-model gate (provider URL, observed request URL, context discovery), task router (embedding exemplars → lexical → typed decision fallback), compact task contracts/reminders, window-sized per-round compaction plan, and extractive web/search/shell output compression with a lexical fallback |
 
 | Area | Module | Key symbols | Role |
 |---|---|---|---|
@@ -136,6 +143,7 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | `reflex_run` dispatch | `decision.ts`, `index.ts` | `ToolCandidate`, `fitTools`, `inferPropsFromDescription`, `buildArgsFromSchema`, `renderToolOutput`, `truncateOutput`, `isDangerousCommandGuarded` | Schema-fit selection, embedding tie-break, guardrail, dispatch and output rendering; `index.ts` registers the tool |
 | Loop detection | `decision.ts`, `embed.ts` | `LOOP_*`, `LOOP_LEXICAL_*`, `LoopCall`, `LoopCandidate`, `canonicalJson`, `loopCallKey`, `findExactLoop`, `findLoopCandidate`, `loopOutputLexicalSimilarity`, `loopOutputSimilarity`, `buildLoopWarning` | Deterministic repeated-call detection, a local lexical prefilter, and output-embedding similarity only for the ambiguous middle band |
 | Edit checks | `decision.ts` | `EDIT_TOOLS`, `TS_EXTENSIONS`, `COMMAND_PARSERS`, `runParser`, `findSyntaxErrors` | Parser checks after edits (no semantic classifier check) |
+| Tiny enhancer | `enhancer.ts` | `TinyTaskKind`, `TINY_TASK_EXEMPLARS`, `classifyTinyTaskSemantically`, `classifyTinyTaskLexically`, `classifyTinyTaskWithDecision`, `resolveTinyTask`, `resolveTinyModelTarget`, `noteTinyModelEndpoint`, `buildTinyEnhancerBlock`, `buildTinyReminder`, `tinyCompactionPlan`, `compressTinyToolOutput`, `enhanceTinyToolResult`, `isTinyCompressionTarget`, `replaceTinyToolResultText` | Local-only gate, task-specific contracts, aggressive per-round compaction parameters, extractive tool-output compression and result replacement |
 | Plugin setup | `index.ts` | `Plugin.define`, `setup` | Wires configuration, embedding client, all hooks, all tools and per-session state |
 
 ## 5. Hook and tool surface
@@ -147,7 +155,7 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | `ctx.aisdk.hook("language")` | When OpenCode resolves a language model | Wraps the model with the semantic answer cache when enabled | `event.language` |
 | `ctx.tool.transform` | Plugin setup | Registers the plugin's tools (below) | Tool registry |
 | `ctx.permission.hook("evaluate")` | Before a permission action executes | Scores shell commands and denies dangerous ones | `event.effect`, `event.message` |
-| `ctx.tool.hook("execute.after")` | After every completed tool call | Feeds the loop guard; runs syntax parser checks after `edit`/`write` | Appends notes to `event.result.content`; arms loop warnings |
+| `ctx.tool.hook("execute.after")` | After every completed tool call | Feeds the loop guard; runs syntax parser checks after `edit`/`write`; for an active tiny session compresses long web/search/shell output | Appends notes to `event.result.content`; replaces only the text portion of a compressed tool result; arms loop warnings |
 
 The plugin registers up to eight tools:
 
@@ -251,6 +259,10 @@ Compaction runs only on the **first model call of a user request** and only when
 
 The digest buckets are: goal, architecture, requirements, constraints, interfaces, decisions, files, verification, state, environment, pending. Each bucket carries theme keywords; matching sentences become candidates, and the embedding closest to the bucket description is selected. A sentence is used at most once across buckets.
 
+**Tiny local models.** When the enhancer gate is active, compaction uses `tinyCompactionPlan(contextWindow)` instead of the default constants and runs on **every model call**, not only on a new user request. The plan scales with the model's real window: 10–28 messages trigger compaction, the keep window is 4–26 messages by level, at most 2–6 older prose messages are preserved, fold batches are 2–3 messages / 1,200–2,400 characters, and the digest block is capped at 12–16 lines / 1,000–1,200 characters. The shared history-score and fold-state caches make repeated rounds stable: a message is scored once and folded once per session, and the second round produces the same compacted transcript. `mergeHistoryBlock` accepts these smaller limits without changing the default path.
+
+
+
 ## 9. Tool exposure and `reflex_run`
 
 `TOOL_CORE` is always kept: `read`, `grep`, `glob`, `edit`, `write`, `bash`, `shell`, `task`, the Code Mode meta-tools (`execute`, `search`, `skill`, `question`), `reflex_run`, both System One tools, `semantic_search`, `reflex_remember`, `reflex_forget`, `reflex_remember_user` and `reflex_forget_user`. Any tool the model has already used in the request's current transcript is also kept, so a multi-step task never loses a tool mid-flight.
@@ -266,6 +278,8 @@ Automatic exposure is embedding-only. Each candidate is represented by its name 
 3. If exactly one tool fits, use it. If several fit, embeddings pick the closest by meaning (first fit when embeddings are unavailable).
 4. Run the shell guardrail before dispatching a shell-like tool.
 5. Run the real tool's `execute()`, render its result, and truncate the model-facing output at 24,000 characters.
+
+**Tiny tool-output compression.** In an active tiny session, `execute.after` targets web/fetch/search tools and long shell/test logs (never `read`, `edit`, file-dumping shell commands, or arbitrary structured data). The rendered text is split into passages, scored against the latest user prompt with the embeddings model (at most 28 lexical candidates plus head/tail/salient anchors are embedded), and reduced to a context-sized excerpt with head/tail anchors, error lines and URLs retained. A lexical scorer covers an embeddings outage. Only the text portion of `result.content` is replaced; file parts and metadata are preserved. Every failure returns the original result.
 
 ## 10. Safety, edit checks and loop guard
 
@@ -312,7 +326,7 @@ All semantic features share one client; the orchestration features are inert unl
 | OpenCode config (`opencode.json` / `opencode.jsonc`) | User or OpenCode plugin CLI | The CLI writes the package entry; the user adds the plugin's `options` object (provider, model, embeddings and feature switches). Comments and formatting are preserved by the user/agent edit |
 | `debugLog` option | Plugin | Optional append-only log of primary request bodies after effort rewrites, permission evaluations and guard scores |
 
-Everything else is process memory. The plugin keeps per-session maps in `index.ts` for the effort level, dynamic-effort flag, request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, project orientation note and loop-guard state; `embed.ts` holds the semantic answer cache, project and user memory capture state, the shared long-term chunk cache and search indexes; `provider.ts` holds the local-server probe cache.
+Everything else is process memory. The plugin keeps per-session maps in `index.ts` for the effort level, dynamic-effort flag, request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, project orientation note, loop-guard state and the tiny target/task/contract state; `embed.ts` holds the semantic answer cache, project and user memory capture state, the shared long-term chunk cache and search indexes; `enhancer.ts` holds the short-lived model-target, observed-endpoint and context-probe caches; `provider.ts` holds the local-server probe cache.
 
 ## 13. Installation and configuration
 
@@ -358,6 +372,7 @@ Top-level general options:
 | `inferenceConcurrency` | auto | Maximum in-flight inference requests across both models (1–8). Auto is 1 when the embeddings endpoint is local (or only the decision model is configured), 2 when only the decision endpoint is local, and 3 when both are remote |
 | `loopDetection` | `auto` | `auto` watches completed tool calls (deterministic, lexical prefilter, then output embeddings for the ambiguous band); `off` disables the guard |
 | `agentDocs` | `auto` | `auto` injects the one-shot `AGENTS.md` / `.ai/` pointer; `off` disables it |
+| `tinyEnhancer` | `true` | Activate the tiny local-model layer only when the main model is served from a loopback/LAN endpoint. Adds task contracts, per-round window-sized compaction and extractive tool-output compression; `false` disables the whole feature. Unknown/remote endpoints are never enhanced |
 
 `decision` block:
 
@@ -423,19 +438,22 @@ shape, and effort control is always detected per request.
 | OpenCode Go has no signed-in credential and no `apiKey` | Classifier and/or embeddings requests are unauthenticated and fail open; the warning is logged once |
 | The OpenCode Go catalog is unreachable | Automatic model selection falls back to the known cheapest defaults (`jev-1.14` for decisions, `qwen3-embedding-8b` for embeddings); an explicitly configured model is unaffected |
 | The plugin entry has no usable decision model | Without OpenCode Go's automatic selection (or on any other provider with an empty `decision.model`), `resolveConfig` returns null and the plugin warns that orchestration is disabled; no hooks or tools are registered |
+| Tiny enhancer endpoint/model metadata is unknown | The gate treats the model as remote and leaves the request untouched. A local provider base URL or an observed primary request URL activates it on the next call; a failed context probe falls back to 8,192 tokens |
+| Tiny task routing or output compression fails | The lexical router / lexical compressor still provides a deterministic answer; a fully failed task route falls back to the general contract, and a failed compression leaves the original tool result unchanged |
 
 The invariant is consistent: classifier and embeddings failures degrade features, never the session. The only hard stop is a confident shell-guardrail denial, and even that check fails open when the classifier cannot answer.
 
 ## 17. Compatibility and development
 
 - **Harness:** OpenCode V2 only. The package declares `@opencode/plugin >=2` as a peer dependency and uses `Plugin.define` plus the V2 context domains; there are no V1 hooks or other-agent shims.
-- **TypeScript:** ES2022 modules, `strict: true`, `noEmit`. The runtime is five ESM modules under `plugins/opencode/`; keep the dependency direction `index.ts` → `decision.ts` / `embed.ts` / `provider.ts`, with `embed.ts` → `decision.ts` → `provider.ts`. The runtime imports only the host API and Node/Bun globals; heavy optional parsers such as `typescript` are loaded with dynamic `import()` and their absence degrades the edit check.
+- **TypeScript:** ES2022 modules, `strict: true`, `noEmit`. The runtime is six ESM modules under `plugins/opencode/`; keep the dependency direction `index.ts` → `enhancer.ts` / `decision.ts` / `embed.ts` / `provider.ts`, with `enhancer.ts` → `decision.ts` / `embed.ts` / `provider.ts` and `embed.ts` → `decision.ts` → `provider.ts`. The runtime imports only the host API and Node/Bun globals; heavy optional parsers such as `typescript` are loaded with dynamic `import()` and their absence degrades the edit check.
 - **Checks:** `bun run check` runs `tsc --noEmit` over `plugins/**/*.ts`. There is no committed test suite; temporary harnesses are required by `AGENTS.md` for every change.
 - **No build:** OpenCode loads the TypeScript entry directly. `package.json` has no build script; the `files` list determines what the package CLI publishes.
 
 ## 18. Extension points
 
 | A new classifier safety check | Add a typed question to `commandDangerQuestions` / `scoreCommandDanger`, or call `askSystemOneQuestions` (typed) or `askSystemOne` (noul) from the hook in `index.ts`, and define the fail-open default when the answer is `null` |
+| A new tiny-model task or compression target | Add the kind/exemplars and contract to `enhancer.ts`, wire the routing threshold, and extend `isTinyCompressionTarget` only for tools whose payload is safe to summarize; keep source/edit payloads untouched |
 | A new effort dialect | Add a model parser and an in-place applier in `provider.ts`, wire it into `detectBackend`, add any per-level constants, and document the fields in this file and the example config |
 | A new embeddings feature | Add the field to `EmbeddingsConfig` and `resolveEmbeddingsConfig` (`provider.ts`), build it on the shared client in `embed.ts`, keep the failure path silent, and register a tool in `index.ts` only if the feature is user-invoked. Embedding-dependent general switches belong in the block, not at the top level |
 | A new decision-model option | Add it to `DecisionConfig` and `resolveDecisionConfig` (`provider.ts`); update `decision.ts`/`index.ts` consumers and the `decision` examples in the README, skill and example config |

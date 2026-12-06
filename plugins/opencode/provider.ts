@@ -1088,6 +1088,12 @@ export interface SystemOneConfig extends DecisionConfig {
   // note is never fed again on later prompts. "off" disables the whole
   // feature. Anything else is treated as "auto".
   agentDocs: "auto" | "off";
+  // Tiny local-model enhancer: active by default for models served from a
+  // loopback/LAN endpoint. It injects short task-specific contracts, compacts
+  // the transcript on every model call with a window-sized plan, and compresses
+  // long tool outputs extractively. Remote models are never touched. Set to
+  // false to disable the whole feature.
+  tinyEnhancer: boolean;
   // Optional embeddings endpoint. Absent means every orchestration feature is
   // disabled (complexity stays medium, tools stay unfiltered, no memory/search);
   // the decision model is still used for the shell guardrail and confidence.
@@ -1434,6 +1440,7 @@ export function resolveConfig(options: Record<string, unknown>): SystemOneConfig
         : Math.round(clampNumber(options.inferenceConcurrency, 1, 1, INFERENCE_CONCURRENCY_MAX)),
     loopDetection: loopOpt === "off" ? "off" : LOOP_DETECTION_DEFAULT,
     agentDocs: docsOpt === "off" ? "off" : "auto",
+    tinyEnhancer: options.tinyEnhancer !== false,
     embeddings,
     deprecations,
   };

@@ -15,6 +15,9 @@
     //   inferenceConcurrency  max in-flight requests across both models (1-8)
     //   loopDetection         "auto" (default) or "off"
     //   agentDocs             "auto" (default) or "off"
+    //   tinyEnhancer          true (default) enables the tiny local-model
+    //                         enhancer for loopback/LAN main models; false
+    //                         disables it. Remote models are never touched.
     //
     // Legacy top-level decision/embedding keys are still read with a
     // deprecation warning, but new configurations should use the blocks.
@@ -112,7 +115,11 @@
           "userMemory": true,
           "search": true,
           "cache": false
-        }
+        },
+        // Tiny enhancer for a locally served main model. Default true; set
+        // false to disable the task contract, per-round compaction and
+        // tool-output compression. Remote main models are never enhanced.
+        "tinyEnhancer": true
       }
     },
 
@@ -131,7 +138,8 @@
     //     "debugLog": "/tmp/agent-reflex.log",
     //     "inferenceConcurrency": 1,
     //     "loopDetection": "auto",
-    //     "agentDocs": "auto"
+    //     "agentDocs": "auto",
+    //     "tinyEnhancer": true
     //   }
     // },
 

@@ -126,6 +126,17 @@ import {
   wrapLanguageModelWithSemanticCache,
 } from "./embed";
 import type { EmbeddingRole, EmbeddingTask, MemoryForgetOutcome, MemoryWriteResult } from "./embed";
+import {
+  buildTinyEnhancerBlock,
+  buildTinyReminder,
+  enhanceTinyToolResult,
+  extractTinyHistoryFacts,
+  noteTinyModelEndpoint,
+  resolveTinyModelTarget,
+  resolveTinyTask,
+  tinyCompactionPlan,
+} from "./enhancer";
+import type { TinyCompactionPlan, TinyModelTarget, TinyTaskKind } from "./enhancer";
 
 // ============ PROJECT AGENT-DOCS NUDGE (AGENTS.md / .ai) ============
 // It has become a convention for repositories to carry agent guidance at
@@ -308,6 +319,10 @@ export default Plugin.define({
       console.warn("[System One Orchestrator]: The 'primaryBackend' option is deprecated and has no effect. Effort control is now automatic for every model that supports it.");
     }
 
+    const tinyEnhancerEnabled = config.tinyEnhancer;
+    if (tinyEnhancerEnabled) {
+      console.log("[Tiny Enhancer]: Enabled for locally served models (remote models are never touched).");
+    }
     // Optional semantic features. Creating the client does not contact the
     // endpoint; discovery happens on first use, so a configured-but-down server
     // only fails the feature that needed it.
@@ -406,6 +421,17 @@ export default Plugin.define({
     // later prompt.
     const projectNoteBySession = new Map<string, { promptKey: string; text: string }>();
 
+    // Tiny local-model enhancer state. `tinyModelBySession` is set on every
+    // model call once the gate has confirmed a loopback/LAN endpoint; it also
+    // gates tool-output compression. `tinyTaskBySession` stores the routed
+    // task for the current prompt so tool continuations do not re-classify it.
+    // `tinyContractPromptBySession` makes the full contract a once-per-prompt
+    // message: continuations receive a short reminder instead.
+    const tinyModelBySession = new Map<string, { target: TinyModelTarget; plan: TinyCompactionPlan }>();
+    const tinyTaskBySession = new Map<string, { promptKey: string; task: TinyTaskKind }>();
+    const tinyContractPromptBySession = new Map<string, string>();
+    const tinyAnnouncedModels = new Set<string>();
+
     // Consecutive failed checks per session and file. Reset when a check passes.
     const failuresByFile = new Map<string, number>();
 
@@ -435,6 +461,33 @@ export default Plugin.define({
 
       const messages = event.messages || [];
       if (messages.length < 1) return;
+
+      // Tiny local-model gate. The provider record is authoritative when it
+      // exposes a base URL; an endpoint observed on an earlier primary request
+      // covers providers that hide it. Unknown endpoints stay remote, so a
+      // cloud model can never receive the enhancer by accident.
+      const tinyTarget = tinyEnhancerEnabled
+        ? await resolveTinyModelTarget(ctx, event.model).catch(() => null)
+        : null;
+      const tinyActive = Boolean(tinyTarget?.local);
+      let tinyPlan: TinyCompactionPlan | null = null;
+      if (tinyActive && tinyTarget) {
+        tinyPlan = tinyCompactionPlan(tinyTarget.contextWindow);
+        tinyModelBySession.set(event.sessionID, { target: tinyTarget, plan: tinyPlan });
+        const announcement = `${event.model?.providerID ?? ""}/${event.model?.id ?? ""}/${tinyTarget.contextWindow}`;
+        if (!tinyAnnouncedModels.has(announcement)) {
+          tinyAnnouncedModels.add(announcement);
+          console.log(
+            `[Tiny Enhancer]: Active for local model ${event.model?.id ?? "(unknown)"} ` +
+              `(context ${tinyTarget.contextWindow}, keep ${tinyPlan.keepRecent.medium} recent, ` +
+              `compaction every ${tinyPlan.minMessages} messages).`,
+          );
+        }
+      } else {
+        tinyModelBySession.delete(event.sessionID);
+        tinyTaskBySession.delete(event.sessionID);
+        tinyContractPromptBySession.delete(event.sessionID);
+      }
 
       const promptKey = latestUserPromptKey(messages);
       const userMessage = latestUserMessage(messages);
@@ -560,10 +613,16 @@ export default Plugin.define({
       // session is embedded. A failed ranking stays uncached so the next user
       // request retries it, and compaction treats an unscored message as
       // relevant (fail-open, bounded by the preservation cap).
-      const historyToScore =
-        isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES
-          ? messages.slice(0, -COMPACT_KEEP_RECENT.simple)
-          : [];
+      //
+      // A tiny local model uses its own window-sized trigger and keep window,
+      // and re-checks on every model call rather than only on a new user
+      // request: tool rounds fill its context quickly. The shared score cache
+      // still prevents re-embedding an already-scored message.
+      const compactMinMessages = tinyPlan?.minMessages ?? COMPACT_MIN_MESSAGES;
+      const compactionEligible = (isNewUserRequest || Boolean(tinyPlan)) && messages.length > compactMinMessages;
+      const historyToScore = compactionEligible
+        ? messages.slice(0, -(tinyPlan?.keepRecent.simple ?? COMPACT_KEEP_RECENT.simple))
+        : [];
       const historyToRank: any[] = [];
       for (const message of historyToScore) {
         if (isStructuralMessage(message)) continue;
@@ -743,16 +802,45 @@ export default Plugin.define({
           ? selectSkillsSemantically(embeddings, requestQuery, skillCandidates).catch(() => null)
           : null;
 
+      // Tiny task routing runs once per user prompt. The contract, the
+      // compaction policy and the tool-output compressor all key off it, and
+      // tool continuations reuse the stored verdict instead of paying for a
+      // second classification.
+      const cachedTinyTask = tinyTaskBySession.get(event.sessionID);
+      const tinyTaskNeeded = Boolean(
+        tinyPlan && promptKey && (!cachedTinyTask || cachedTinyTask.promptKey !== promptKey),
+      );
+      const tinyTaskPromise =
+        tinyTaskNeeded ? resolveTinyTask(config, embeddings, requestQuery).catch(() => null) : null;
+
       // ---- AWAIT THE PARALLEL SEMANTIC WORK ----
-      const [complexity, selection, memoryBlockValue, userMemoryBlockValue, historyRanks, skillScores] =
-        await Promise.all([
-          complexityPromise ?? Promise.resolve(null),
-          semanticSelectionPromise ?? Promise.resolve(null),
-          memoryPromise ?? Promise.resolve(null),
-          userMemoryPromise ?? Promise.resolve(null),
-          historyRankingPromise ?? Promise.resolve(null),
-          skillScoresPromise ?? Promise.resolve(null),
-        ]);
+      const [
+        complexity,
+        selection,
+        memoryBlockValue,
+        userMemoryBlockValue,
+        historyRanks,
+        skillScores,
+        tinyTaskClassification,
+      ] = await Promise.all([
+        complexityPromise ?? Promise.resolve(null),
+        semanticSelectionPromise ?? Promise.resolve(null),
+        memoryPromise ?? Promise.resolve(null),
+        userMemoryPromise ?? Promise.resolve(null),
+        historyRankingPromise ?? Promise.resolve(null),
+        skillScoresPromise ?? Promise.resolve(null),
+        tinyTaskPromise ?? Promise.resolve(null),
+      ]);
+
+      const tinyTaskKind: TinyTaskKind =
+        tinyTaskClassification?.kind ??
+        (cachedTinyTask?.promptKey === promptKey ? cachedTinyTask.task : "general");
+      if (tinyPlan && promptKey && tinyTaskClassification) {
+        tinyTaskBySession.set(event.sessionID, {
+          promptKey,
+          task: tinyTaskClassification.kind,
+        });
+      }
 
       // Start warming the durable-memory exemplar vectors only after this
       // request's own semantic work has been requested, so the prefetch cannot
@@ -766,7 +854,7 @@ export default Plugin.define({
       // Capture runs after this request's retrieval work has been requested, so
       // its exemplar/candidate embeddings cannot queue ahead of the memory the
       // model is waiting for. It stays background-only and never blocks the call.
-      const compactionWillRun = isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES;
+      const compactionWillRun = compactionEligible;
       if (!compactionWillRun && config.embeddings?.memory && embeddings) {
         scheduleProjectMemoryCapture(
           config,
@@ -855,11 +943,14 @@ export default Plugin.define({
       // into the per-session long-term block so their detail is compressed
       // rather than discarded (incrementally: only the messages that aged out
       // since the last fold pass are summarized).
-      // Compaction may only happen on the first model call of a user request:
-      // tool continuations receive the already-compacted list and must pass it
-      // through untouched, or each tool round would re-fold and re-digest it.
-      if (isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES) {
-        const keepRecent = COMPACT_KEEP_RECENT[level];
+      // The default path compacts only on the first model call of a user
+      // request: tool continuations receive the already-compacted list and must
+      // pass it through untouched, or each tool round would re-fold and
+      // re-digest it. A tiny local model instead uses `compactionEligible`,
+      // which is true on every model call and uses its window-sized plan.
+      if (compactionEligible) {
+        const keepRecent = tinyPlan ? tinyPlan.keepRecent[level] : COMPACT_KEEP_RECENT[level];
+        const maxPreserved = tinyPlan?.maxPreserved ?? COMPACT_MAX_PRESERVED;
         const distantPast = messages.slice(0, -keepRecent);
         const recentPast = messages.slice(-keepRecent);
 
@@ -887,7 +978,7 @@ export default Plugin.define({
           .sort((a, b) => b.s - a.s);
         const preservedIdx = new Set<number>();
         for (const r of ranked) {
-          if (preservedIdx.size >= COMPACT_MAX_PRESERVED) break;
+          if (preservedIdx.size >= maxPreserved) break;
           if (r.s > HISTORY_RELEVANCE_MIN_SCORE) preservedIdx.add(r.i);
         }
         // Preserved copies carry no tool parts and no reasoning, so no
@@ -938,10 +1029,16 @@ export default Plugin.define({
         const pendingText = fold.pending
           .map(({ msg }) => `[${String(msg.role).toUpperCase()}]: ${proseOfMessage(msg) || contentToText(msg.content)}`)
           .join("\n")
-          .slice(0, 12_000);
+          .slice(0, tinyPlan?.foldTextMaxChars ?? 12_000);
+        const foldBatchMin = tinyPlan?.foldBatchMin ?? COMPACT_FOLD_BATCH_MIN;
+        const foldBatchChars = tinyPlan?.foldBatchChars ?? COMPACT_FOLD_BATCH_CHARS;
+        // A decision/requirement line is cheap to keep and expensive to lose.
+        // Extracted deterministically even when the embeddings digest is
+        // unavailable; the pending buffer stays for a later retry.
+        const keyFacts = tinyPlan ? extractTinyHistoryFacts(pendingText) : [];
         let foldAnswered = false;
         let newLines: string[] = [];
-        if (fold.pending.length > 0 && (fold.pending.length >= COMPACT_FOLD_BATCH_MIN || pendingText.length >= COMPACT_FOLD_BATCH_CHARS)) {
+        if (fold.pending.length > 0 && (fold.pending.length >= foldBatchMin || pendingText.length >= foldBatchChars)) {
           if (embeddings) {
             try {
               const digest = await buildHistoryDigest(embeddings, pendingText);
@@ -961,7 +1058,23 @@ export default Plugin.define({
           for (const p of fold.pending) fold.folded.add(p.key);
           fold.pending = [];
         }
-        fold.lines = mergeHistoryBlock(fold.lines, newLines);
+        // The digest may already carry a decision line; do not repeat it just
+        // because the deterministic extractor found the same sentence.
+        const extraKeyFacts = keyFacts.filter((fact) => {
+          const text = fact.replace(/^-\s*/, "");
+          return !newLines.some((line) => line.includes(text));
+        });
+        fold.lines = mergeHistoryBlock(
+          fold.lines,
+          tinyPlan ? [...newLines, ...extraKeyFacts] : newLines,
+          tinyPlan
+            ? {
+                maxLines: tinyPlan.blockMaxLines,
+                maxChars: tinyPlan.blockMaxChars,
+                lineChars: tinyPlan.blockLineChars,
+              }
+            : undefined,
+        );
 
         // Folded facts are the session's durable summary: with project memory
         // enabled, mirror the durable lines into .ai/LONGTERM.md so the next
@@ -1000,7 +1113,7 @@ export default Plugin.define({
 
         event.messages = dropOrphanToolParts([...compacted, ...preservedMessages, ...recentPast]);
         console.log(
-          `[System One]: History compacted to ${event.messages.length} turns ` +
+          `[${tinyPlan ? "Tiny Enhancer" : "System One"}]: History compacted to ${event.messages.length} turns ` +
             `(${recentPast.length} recent + ${preservedMessages.length} preserved + ${fold.lines.length} long-term facts` +
             `${foldAnswered ? `, ${newLines.length} newly folded` : ""}; ` +
             `${structuralCount} structural discarded without scoring; ${fold.pending.length} messages buffered for the next fold).`
@@ -1113,6 +1226,26 @@ export default Plugin.define({
         }
       }
 
+      // ---- SUB-ROUTINE B4: TINY LOCAL-MODEL CONTRACT ----
+      // A local tiny model gets one compact contract on the first call of each
+      // user prompt and a one-line reminder on every tool continuation. The
+      // full text is task-specific; the reminder protects the two behaviors
+      // that decay first in a small model: exact tool arguments and the "do
+      // not invent facts" rule. The contract lives in the system input only —
+      // it is never persisted into the transcript.
+      if (tinyActive && promptKey) {
+        const previousPrompt = tinyContractPromptBySession.get(event.sessionID);
+        const fullContract = previousPrompt !== promptKey;
+        const compact = (tinyTarget?.contextWindow ?? 0) <= 4_096;
+        event.system.push({
+          type: "text",
+          text: fullContract
+            ? buildTinyEnhancerBlock(tinyTaskKind, { compact })
+            : buildTinyReminder(tinyTaskKind),
+        });
+        if (fullContract) tinyContractPromptBySession.set(event.sessionID, promptKey);
+      }
+
       // ---- SUB-ROUTINE C: TOOL EXPOSURE (only the tools this task needs) ----
       // Drops long-tail tools the prompt is not semantically close to, so the
       // model's input carries fewer tool definitions. The always-keep core and
@@ -1157,6 +1290,19 @@ export default Plugin.define({
     }
 
     // ==========================================
+    // TINY ENHANCER ENDPOINT TRACKING
+    // Providers normally expose their base URL in provider metadata, but a
+    // provider that hides it is classified from the real request URL. This
+    // runs for every primary request, even when effort rewriting is skipped.
+    // ==========================================
+    if (tinyEnhancerEnabled) {
+      await ctx.session.hook("model.request", (event) => {
+        if (event.kind !== "primary") return;
+        noteTinyModelEndpoint(event.model, event.baseURL);
+      });
+    }
+
+    // ==========================================
     // HOOK 2: EFFORT ON EVERY PRIMARY REQUEST
     // Applies the session's level to each request body, including tool continuations,
     // unless the agent has an explicit non-default effort/variant setting.
@@ -1167,6 +1313,7 @@ export default Plugin.define({
     // ==========================================
     await ctx.session.hook("http.request", async (event) => {
       if (event.kind !== "primary") return;
+      if (tinyEnhancerEnabled) noteTinyModelEndpoint(event.model, event.request.url);
       if (dynamicEffortBySession.get(event.sessionID) !== true) return;
       const level = levelBySession.get(event.sessionID);
       if (!level) return;
@@ -1896,5 +2043,44 @@ export default Plugin.define({
         console.warn(`[Syntax Check Warning]: Skipped ${filePath}: ${error.message}`);
       }
     });
+
+    // ==========================================
+    // HOOK 6: TINY TOOL-OUTPUT COMPRESSION
+    // Long web pages, search results and test logs fill a small local context
+    // with mostly irrelevant text. For an active tiny session, the embeddings
+    // model scores the output's sentences against the user's request and the
+    // result keeps the most relevant passages; a lexical pass covers an
+    // embeddings outage. Registered after the loop hook so loop detection still
+    // fingerprints the original output, and never applied to read/edit inputs.
+    // ==========================================
+    if (tinyEnhancerEnabled) {
+      await ctx.tool.hook("execute.after", async (event: any) => {
+        if (event.status !== "completed") return;
+        const sessionID = String(event.sessionID ?? event.state?.sessionID ?? "");
+        const tinyState = sessionID ? tinyModelBySession.get(sessionID) : undefined;
+        if (!tinyState) return;
+        try {
+          const enhanced = await enhanceTinyToolResult({
+            tool: String(event.tool ?? ""),
+            input: event.input ?? event.args ?? {},
+            result: event.result,
+            query: latestUserPromptBySession.get(sessionID) ?? "",
+            maxChars: tinyState.plan.toolOutputMaxChars,
+            embeddings,
+          });
+          if (enhanced.changed) {
+            event.result = enhanced.result;
+            console.log(
+              `[Tiny Enhancer]: Compressed ${String(event.tool ?? "tool")} output ` +
+                `${enhanced.before} → ${enhanced.after} characters.`,
+            );
+          }
+        } catch (error: any) {
+          // Compression is additive help; a failure must leave the tool result
+          // exactly as the tool produced it.
+          console.warn(`[Tiny Enhancer]: Tool-output compression skipped (${error?.message ?? error}).`);
+        }
+      });
+    }
   }
 });

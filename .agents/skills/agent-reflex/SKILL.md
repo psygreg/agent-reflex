@@ -56,10 +56,11 @@ CLI may write a bare package string; the options belong in the object form:
 ```
 
 Only general features that do not depend on either endpoint stay at the top
-level: `debugLog`, `inferenceConcurrency`, `loopDetection`, and `agentDocs`.
-Everything model-specific belongs in the `decision` or `embeddings` block. Old
-top-level decision keys and the moved embeddings switches are still accepted
-with a deprecation warning; new configurations should use the blocks.
+level: `debugLog`, `inferenceConcurrency`, `loopDetection`, `agentDocs`, and
+`tinyEnhancer`. Everything model-specific belongs in the `decision` or
+`embeddings` block. Old top-level decision keys and the moved embeddings
+switches are still accepted with a deprecation warning; new configurations
+should use the blocks.
 
 Ask the user before changing their config, preserve unrelated entries and
 comments, and never put a literal secret in this file. Use an `{env:NAME}`
@@ -164,6 +165,16 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   structured digest. Structural messages (tool calls/results, reasoning) past
   the keep window are discarded instead of scored. Folding is incremental so
   per-request cost stays roughly flat as the session grows.
+- **Tiny local-model enhancer** (top-level `tinyEnhancer`, default `true`):
+  active only when the main model is served from a loopback/LAN endpoint.
+  It routes each prompt to code/terminal, document, web or tool work with the
+  embeddings model (lexical fallback, then a guarded typed decision fallback),
+  injects a compact task contract on the prompt's first call and a reminder on
+  tool continuations, compacts history on every model call with a keep window
+  scaled to the model's real context, and extractively compresses long
+  web/search/shell outputs against the user's request. `read`/`edit` payloads
+  are never compressed. Remote main models are never touched; failures leave
+  the session unchanged.
 - **Embedding-driven tool exposure**: tools are ranked by embedding their name
   and description against the prompt (top-k long-tail tools kept). The common
   core (read/search/edit/shell/task, plus `execute`/`search`/`skill`/`question`)
