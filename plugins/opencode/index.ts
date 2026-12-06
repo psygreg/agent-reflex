@@ -5,9 +5,12 @@ import {
   createOpenCodeGoTokenProvider,
   detectBackend,
   hasUserEffortOverride,
+  isAutoModelSelection,
   isLocalHost,
   LEVEL_REQUEST,
+  OPENCODE_GO_DEFAULT_DECISION_MODEL,
   resolveConfig,
+  resolveOpenCodeGoModel,
 } from "./provider";
 import type { EffortLevel, EmbeddingsConfig } from "./provider";
 import { configureInferenceGate } from "./runtime";
@@ -232,18 +235,38 @@ export default Plugin.define({
   async setup(ctx) {
     const config = resolveConfig((ctx.options ?? {}) as Record<string, unknown>);
     if (!config) {
-      console.warn("[System One Orchestrator]: Missing 'model' or 'baseURL' in plugin options. Orchestration disabled.");
+      console.warn("[System One Orchestrator]: Missing 'decision.model' or 'decision.baseURL' in plugin options. Orchestration disabled.");
       return;
+    }
+    for (const warning of config.deprecations ?? []) {
+      console.warn(`[System One Orchestrator]: ${warning}`);
     }
     // The local shell analysis resolves project-relative paths against the
     // workspace the plugin was loaded for.
     config.shellCwd = ctx.location?.directory;
-    // OpenCode Go's decision models are sold through the OpenCode account, not a
-    // separate API key. Resolve its bearer token from the signed-in integration
-    // only when that provider was explicitly selected; every other preset is
-    // untouched.
-    if (config.provider === "opencode-go" && !config.apiKey) {
-      config.resolveApiKey = createOpenCodeGoTokenProvider(ctx);
+    // OpenCode Go's decision and embedding models are sold through the OpenCode
+    // account, not a separate API key. Resolve its bearer token from the
+    // signed-in integration only when that provider was explicitly selected;
+    // every other preset is untouched.
+    if (config.provider === "opencode-go") {
+      if (!config.apiKey) {
+        config.resolveApiKey = createOpenCodeGoTokenProvider(ctx);
+      }
+      if (isAutoModelSelection(config.model)) {
+        const selected = await resolveOpenCodeGoModel("decision", {
+          apiKey: config.apiKey,
+          resolveApiKey: config.resolveApiKey,
+          baseURL: config.baseURL,
+        });
+        config.model = selected ?? OPENCODE_GO_DEFAULT_DECISION_MODEL;
+        console.log(
+          `[System One]: OpenCode Go decision model: ${config.model}` +
+            `${selected ? " (cheapest advertised)" : " (catalog unavailable; default)"}.`,
+        );
+      }
+    }
+    if (config.embeddings?.provider === "opencode-go" && !config.embeddings.apiKey) {
+      config.embeddings.resolveApiKey = createOpenCodeGoTokenProvider(ctx);
     }
 
     // One concurrency budget for both models. On a laptop both endpoints are
@@ -522,9 +545,14 @@ export default Plugin.define({
       // prose context so their meaning is not lost.
       const recentQuery = recentProseContext(messages) || userPrompt0;
       const requestQuery = userPrompt0.trim().length >= 24 ? userPrompt0 : recentQuery;
-      const exposurePlan = planToolExposure(config, event, forceAllTools, userPrompt0);
+      const exposurePlan = planToolExposure(
+        config.embeddings?.toolExposure ?? "all",
+        event,
+        forceAllTools,
+        userPrompt0,
+      );
       const semanticToolRetrieval = Boolean(
-        embeddings && config.embeddings?.toolRetrieval && config.toolExposure === "auto",
+        embeddings && config.embeddings?.toolRetrieval && config.embeddings?.toolExposure === "auto",
       );
       const memoryRoot = ctx.location?.directory;
 
@@ -553,7 +581,7 @@ export default Plugin.define({
       const skillSuggestionDescriptions = new Map<string, string | undefined>();
       const skillCheckEligible =
         isNewUserRequest &&
-        config.skillSuggestions === "auto" &&
+        config.embeddings?.skillSuggestions === "auto" &&
         event.tools?.[SKILL_TOOL] &&
         typeof (ctx.skill as any)?.list === "function" &&
         !skillCheckedOnceBySession.has(event.sessionID);

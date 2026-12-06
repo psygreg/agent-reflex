@@ -6,7 +6,7 @@
 
 agent-reflex is an **OpenCode V2 plugin** that puts an **embeddings model** in the agent loop and keeps a small **System One decision model** for safety-critical checks. The embeddings model drives orchestration: complexity, tool exposure, history compaction, skill suggestions, loop detection, memory, semantic search and answer caching. The decision model is asked typed `noul`/`choice` questions at `<baseURL>/systemone` for command danger and the confidence tool, and every classifier request is fitted to that model's context window before it is sent.
 
-The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider/embeddings configuration and effort dialects; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints, edit-check parsers and `reflex_run` helpers; `embed.ts` holds the embeddings client and every semantic feature. The repository also ships a Bash installer, an annotated configuration reference, and an agent skill that briefs other agents and drives the installer.
+The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider/embeddings configuration and effort dialects; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints, edit-check parsers and `reflex_run` helpers; `embed.ts` holds the embeddings client and every semantic feature. The repository also ships an annotated configuration reference and an agent skill that briefs other agents and explains the plugin options; installation is handled only by OpenCode's plugin manager.
 
 | Capability | Trigger | Input | Effect |
 |---|---|---|---|
@@ -34,16 +34,15 @@ agent-reflex/
 ├── tsconfig.json             # ES2022, strict, noEmit; includes plugins/**/*.ts
 ├── plugins/opencode/
 │   ├── index.ts              # Entry: Plugin.define, hook/tool wiring, agent-docs nudge
-│   ├── provider.ts           # Presets, options, credentials, effort dialects
+│   ├── provider.ts           # Presets, options, credentials, model catalog, effort dialects
 │   ├── runtime.ts            # Shared inference gate across decision and embedding clients
 │   ├── decision.ts           # System One client, context budget and transcript/dispatch primitives
 │   └── embed.ts              # Embeddings client and every semantic feature
-├── install.sh                # Interactive installer/updater and JSONC config merger
 ├── opencode.example.jsonc    # Annotated configuration reference for every provider preset
 ├── README.md                 # User-facing capabilities, requirements and install instructions
 ├── .agents/
 │   └── skills/agent-reflex/
-│       └── SKILL.md          # Agent skill: capability brief + installer driver
+│       └── SKILL.md          # Agent skill: capability brief + configuration guide (no installer)
 ├── .ai/                      # Agent guidance and auto-maintained project memory
 │   ├── AGENTS.md
 │   ├── ARCHITECTURE.md
@@ -62,6 +61,8 @@ OpenCode loads the package entry
   └─> Plugin.define({ id: "agent-reflex", setup(ctx) })          # index.ts
         ├─> resolveConfig(ctx.options)                            # provider.ts
         │     └─ missing model/baseURL → warn and disable orchestration
+        ├─> resolveOpenCodeGoModel(...)                           # only when Go auto-selects a decision model
+        ├─> attach Go account token resolver(s)                    # decision and/or embeddings
         ├─> createEmbeddingClient(...)                            # embed.ts; only when embeddings is configured
         ├─> ensureProjectMemoryFile(...)                          # embed.ts; only when memory + .ai/ exist
         ├─> ensureUserMemoryFile(...)                             # embed.ts; only when user memory is enabled
@@ -112,10 +113,11 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 
 | Area | Module | Key symbols | Role |
 |---|---|---|---|
-| Provider presets | `provider.ts` | `ProviderPreset`, `PRESET_BASE_URLS` | Maps the named presets (`llamacpp`, `ollama`, `lmstudio`, `typesafe`, `openrouter`, `vercel`, `opencode`, `opencode-go`) to default System One base URLs; `custom` requires an explicit `baseURL` |
-| Configuration | `provider.ts` | `SystemOneConfig`, `EmbeddingsConfig`, `resolveConfig`, `resolveEmbeddingsConfig`, `resolveEnv`, `clampNumber`, `isLocalHost` | Parses plugin options, resolves `{env:NAME}`, normalizes bounds, and derives feature defaults; includes the classifier `contextWindow`, the global `inferenceConcurrency`, the derived `shellCwd` workspace root, and local-safe embedding batch/input defaults |
+| Provider presets | `provider.ts` | `ProviderPreset`, `PRESET_BASE_URLS`, `EMBEDDINGS_PRESET_BASE_URLS` | Maps the named presets (`llamacpp`, `ollama`, `lmstudio`, `typesafe`, `openrouter`, `vercel`, `opencode`, `opencode-go`) to default System One base URLs and OpenCode Go to its embeddings surface; `custom` requires an explicit `baseURL` |
+| Configuration | `provider.ts` | `DecisionConfig`, `SystemOneConfig`, `EmbeddingsConfig`, `resolveDecisionConfig`, `resolveConfig`, `resolveEmbeddingsConfig`, `resolveEnv`, `clampNumber`, `isLocalHost`, `isAutoModelSelection` | Parses the `decision` and `embeddings` blocks, keeps only general features at the top level, resolves `{env:NAME}`, normalizes bounds, and derives feature defaults; legacy top-level model/feature keys are folded in per field with deprecation warnings |
+| OpenCode Go catalog | `provider.ts` | `OPENCODE_GO_*`, `OpenCodeGoModelKind`, `catalogInputPrice`, `cheapestCatalogModel`, `openCodeGoCatalogUrl`, `resolveOpenCodeGoModel` | Reads the live Go model list, filters decision/embedding models by `type`, compares `cost.text.input.price`, and returns the cheapest model; an omitted/`auto`/`cheapest` model uses it, with known cheapest fallbacks when the catalog is unavailable |
 | Inference gate | `runtime.ts` | `sharedInferenceGate`, `configureInferenceGate`, `InferenceKind` | One process-wide concurrency budget for both models; decision requests take priority over embedding batches |
-| Credentials | `provider.ts` | `systemOneApiKey`, `systemOneHeaders`, `createOpenCodeGoTokenProvider` | Configured key first, then the opt-in OpenCode account resolver; an unavailable credential leaves the request unauthenticated |
+| Credentials | `provider.ts` | `systemOneApiKey`, `systemOneHeaders`, `createOpenCodeGoTokenProvider`, `EmbeddingsConfig.resolveApiKey` | Configured key first, then the opt-in OpenCode account resolver for the decision and/or embeddings client; an unavailable credential leaves the request unauthenticated |
 | Complexity / levels | `provider.ts`, `embed.ts` | `LEVEL_REQUEST`, `EffortLevel`, `classifyComplexitySemantically`, `COMPLEXITY_EXEMPLARS`, `hasUserEffortOverride`, `hasExplicitEffortOptions` | Maps a request to `simple`/`medium`/`high` by embedding nearest exemplars and detects user-selected variants or effort settings that must win |
 | Effort dialects | `provider.ts` | `parseGlmModel`, `parseMimoModel`, `parseGeminiModel`, `parseQwenModel`, `parseKimiModel`, `parseGrokModel`, `parseMiniMaxModel`, `applyZaiLevel`, `applyOpenAiLevel`, `applyMimoLevel`, `applyGeminiLevel`, `applyQwenLevel`, `applyKimiLevel`, `applyGrokLevel`, `applyMiniMaxLevel`, `applyEffortToRequest`, `isAnthropicMessagesEndpoint`, `isOpenRouterUrl`, `OPENCODE_GO_URL`, `detectBackend`, `detectLocalServer`, `LOCAL_EFFORT` | Detects the requested model's dialect and rewrites each primary request in the fields that model actually accepts |
 | Message utilities | `decision.ts` | `contentToText`, `proseOfMessage`, `isStructuralMessage`, `latestUserMessage`, `latestUserPromptKey`, `historyMessageKey`, `isFoldBlock`, `recentProseContext` | Normalizes transcript shapes and separates prose from tool/reasoning plumbing |
@@ -128,7 +130,7 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | User memory | `provider.ts`, `decision.ts`, `embed.ts` | `USER_MEMORY_TOP_K`, `USER_MEMORY_MIN_SCORE`, `EmbeddingsConfig.userMemory*`, `USER_PREFERENCE_BUCKETS`, `buildUserPreferenceDigest`, `USER_REFLEX_HEADER`, `USER_REFLEX_FILENAME`, `USER_MEMORY_PRECEDENCE_NOTE`, `memoryFileOfPath`, `defaultUserMemoryFile`, `resolveUserMemoryFile`, `ensureUserMemoryFile`, `retrieveUserMemory`, `appendUserMemoryFacts`, `captureUserPreferences`, `scheduleUserMemoryCapture`, `forgetUserMemoryFact` | Cross-project `USER_REFLEX.md` preference memory: default Documents location, creation, preference-only digest from the user's own turns, retrieval without any project/.ai gate, and removal |
 | Memory maintenance | `embed.ts` | `MemoryUnit`, `parseMemoryUnits`, `removeMemoryUnits`, `closestMemoryUnits`, `forgetProjectMemoryFact`, `forgetUserMemoryFact`, `pruneSupersededMemoryFacts`, `MEMORY_SUPERSEDE_*`, `MemoryWriteContext`, `MemoryWriteResult`, `MemoryForgetOutcome` | Line-preserving fact removal, the `reflex_forget` / `reflex_forget_user` paths with semantic candidates, and embedding-plus-language supersession on explicit writes |
 | Semantic search | `embed.ts` | `SEARCH_*`, `SEARCH_CODE_SCORE_BOOST`, `SEARCH_INDEX_MAX_CHUNKS_PER_REFRESH`, `isSearchableFile`, `isCodeSearchPath`, `walkSearchableProject`, `chunkSearchText`, `refreshSearchIndex`, `semanticSearchProject` | Incremental in-memory index over project text with credential/vendor filtering, 1,800-character chunks and a code-file score prior; each refresh indexes a bounded number of new chunks and resumes on the next search |
-| Embeddings client | `embed.ts` | `hashText`, `normalizeVector`, `cosineSimilarity`, `embeddingInput`, `nomicTaskPrefix`, `EmbeddingTask`, `EmbeddingRole`, `createEmbeddingClient`, `prefetch`, `EMBEDDINGS_PREFETCH_MAX_TEXTS`, `EMBEDDINGS_STABLE_CACHE_MAX` | OpenAI-compatible `POST <baseURL>/embeddings` client with model discovery, task-aware Nomic prefixes, capped request-level prefetch, local-safe batching, adaptive oversized-input retry, in-flight text coalescing, the shared inference gate, stable/transient cache tiers and cooldown |
+| Embeddings client | `embed.ts` | `hashText`, `normalizeVector`, `cosineSimilarity`, `embeddingInput`, `nomicTaskPrefix`, `EmbeddingTask`, `EmbeddingRole`, `createEmbeddingClient`, `prefetch`, `EMBEDDINGS_PREFETCH_MAX_TEXTS`, `EMBEDDINGS_STABLE_CACHE_MAX` | OpenAI-compatible `POST <baseURL>/embeddings` client with model discovery (cheapest Go model on `opencode-go`, first `/models` entry elsewhere), task-aware Nomic prefixes, capped request-level prefetch, local-safe batching, adaptive oversized-input retry, in-flight text coalescing, the shared inference gate, async account-credential headers, stable/transient cache tiers and cooldown |
 | Semantic cache | `embed.ts` | `SEMANTIC_CACHE_*`, `SemanticCacheEntry`, `cachedRequestInfo`, `syntheticGenerateResult`, `syntheticTextStream`, `wrapLanguageModelWithSemanticCache` | Opening-turn near-duplicate answer reuse through the AISDK language-model wrapper |
 | Tool exposure | `decision.ts`, `embed.ts` | `TOOL_CORE`, `ToolExposurePlan`, `planToolExposure`, `restoreToolExposure`, `SemanticToolSelection`, `selectToolsSemantically`, `applySemanticToolExposure` | Keeps the core, judges long-tail tools by embedding top-k, and restores the captured snapshot on demand |
 | `reflex_run` dispatch | `decision.ts`, `index.ts` | `ToolCandidate`, `fitTools`, `inferPropsFromDescription`, `buildArgsFromSchema`, `renderToolOutput`, `truncateOutput`, `isDangerousCommandGuarded` | Schema-fit selection, embedding tie-break, guardrail, dispatch and output rendering; `index.ts` registers the tool |
@@ -183,14 +185,14 @@ All classifier traffic uses the same wire shape:
 - `noul` answers are read from `answers.<id>.noul`; `choice` answers carry `choice` and `probabilities`; `score` answers carry `score` and `probabilities`. Probabilities and `noul` values are clamped to `[0, 1]`.
 - `askSystemOneQuestions` is the typed core: it fits the serialized request to the context budget, splits sets by the 4-question cap and by the serialized request size, and returns parsed answers by id. `askSystemOne`, `askSystemOneMany` and `askSystemOneManyChunked` are noul-only wrappers over it.
 - A missing answer for an id is returned as absent, never as a false verdict; callers fail open.
-- `askSystemOne` and `askSystemOneMany` retry once with `fallbackModel` when the primary model gives no usable answer. A `null` or an omitted id is the fail-open signal; callers never treat silence as "no".
+- `askSystemOne` and `askSystemOneMany` retry once with `decision.fallbackModel` when the primary model gives no usable answer. A `null` or an omitted id is the fail-open signal; callers never treat silence as "no".
 - `withModelFallback` opens a 60-second per-model circuit after a primary failure. Further checks skip the failed model and go straight to the fallback; after the cooldown the primary is probed again. A successful call closes that model's circuit. Both models being open makes later checks return `null` immediately instead of repeating timeouts. A `400`/`422` answer means the endpoint is alive but the question shape is unsupported (for example a backend without `choice`), so it returns null without opening the circuit; an escalated guardrail check then keeps its block score.
 - `createSystemOneDecisionBatcher` coalesces independent typed checks that arrive within 12 ms (parallel permissions and confidence checks) into one request. Each item keeps its own state inside its question instructions so distinct decisions remain independent.
 - `createDangerScoreCache` caches the combined danger score of an exact command text, shares concurrent checks for the same command, and is used by both the permission guardrail and `reflex_run`; `null` (classifier unavailable) is never cached.
 - `scoreCommandDanger` first runs `classifyShellCommand`. A `safe` command returns 0 without any model request. A `dangerous` command asks the block question; when the block answer is already above 0.70 it is returned, otherwise the `choice` risk question is asked and a combined score at or above `SHELL_GUARD_CONFIRM_THRESHOLD` (0.30) is promoted above 0.70 so the permission hook denies the action. A `review` command is allowed without escalation unless `hasShellRiskMarker` finds a concrete risk marker; with a marker, a block answer above 0.70 blocks immediately, and an ambiguous block answer escalates to the risk question and blocks when the combined score clears 0.70. The local analyzer is the routing layer, not the blocking authority: a command it considers dangerous still needs the classifier to confirm, and an unavailable classifier returns `null` (fail-open). The model sees a short `Command: ...` state and a policy question that names what is allowed and what must be blocked; short literal state produced markedly better decisions with a tiny local model than the previous "Command proposed for execution in a terminal" wrapper. A backend that rejects the choice question keeps the block score.
 - The local analyzer in `decision.ts` splits a command on `&&`, `||`, `|`, `|&`, `;` and newlines outside quotes and substitutions; tokenizes quoted tokens and redirections (`>`, `>>`, `2>&1`, `<`, heredocs); extracts command substitutions and backticks and analyzes their inner commands; strips heredoc bodies except when the heredoc is fed to a shell (then the body is code); strips leading assignments and wrappers (`env`, `timeout`, `nice`, `nohup`, `command`, `builtin`, `exec`, `stdbuf`, `watch`, `xargs`); handles `bash`/`sh`/`zsh`/`fish` `-c` recursively; and classifies the resulting programs. Safe handlers cover reads/searches, build/test/package tools, project-relative file operations, `sed`/`awk`, archives, JSON/YAML tools, Docker/Compose, git subcommands, cloud read verbs and public GET fetches. Paths are resolved against `shellCwd` (set from `ctx.location.directory` at setup), while the current `cd` directory is tracked separately, so a path that moves outside the workspace cannot become a project-relative write. `/tmp` and a short public system-info read list are allowed; credential names, `.git` mutations, device writes and system/home paths are not.
 - `assessConfidence` asks whether the plan is circular or repetitive, with the latest user request prepended to the state. The tool reports `1 - P(circular)` and restarts below a 75% confidence threshold. `index.ts` caches the verdict per thought and stops after `CONFIDENCE_MAX_CHECKS_PER_REQUEST` actual checks for one user request.
-- `createOpenCodeGoTokenProvider` is attached only for `provider: "opencode-go"`; it reads the active `opencode` / `opencode-go` connection credential and caches it until just before expiry. An explicit `apiKey` still wins.
+- `createOpenCodeGoTokenProvider` is attached only for `provider: "opencode-go"` (decision) and `embeddings.provider: "opencode-go"` (embeddings); it reads the active `opencode` / `opencode-go` connection credential and caches it until just before expiry. An explicit `apiKey` still wins, and no other preset ever reads the account credential.
 - Every decision request goes through `sharedInferenceGate`, the same cross-model concurrency gate the embeddings client uses. On a laptop with both endpoints local the gate allows one request at a time; a queued decision check takes the next slot before queued embedding batches.
 - The local analyzer and the 2,048-token local budget reduce both the number and the size of decision prompts. On OpenVINO GPU builds the compiled-model cache keys on the input shape, so a tiny decision model can still keep a large compiled graph resident; the standard CPU `llama.cpp` image is the recommended backend for the decision model, and the compiled-model cache directory can be cleared after changing prompt sizes.
 - Request timeout is 20 seconds.
@@ -199,11 +201,11 @@ All classifier traffic uses the same wire shape:
 
 `classifierContextWindow` resolves the decision model's window in this order:
 
-1. the explicit `contextWindow` option (tokens, clamped to 512–2,000,000);
+1. the explicit `decision.contextWindow` option (tokens, clamped to 512–2,000,000);
 2. on a local/LAN endpoint, a one-time `GET <baseURL>/models` probe reading `n_ctx`, `n_ctx_train`, `context_length`, `max_model_len`, `max_context_length` or `context_window` from the selected model's metadata;
 3. a conservative fallback: 2,048 tokens locally, 8,192 remotely.
 
-On local/LAN hosts an automatically discovered window is capped at 2,048 tokens because the safety checks only need a command or a short plan; an explicit `contextWindow` raises it when a local model genuinely needs more. Remote endpoints keep their discovered/fallback window.
+On local/LAN hosts an automatically discovered window is capped at 2,048 tokens because the safety checks only need a command or a short plan; an explicit `decision.contextWindow` raises it when a local model genuinely needs more. Remote endpoints keep their discovered/fallback window.
 
 `systemOneBudget` keeps only a 2% protocol reserve (64–256 tokens) because a decision model emits typed answers, not generated completion text. It estimates 3 characters per token and gives the state the whole remaining character budget rather than a fixed 35% share. `fitSystemOneRequest` shrinks the shared state first, then the longest question instruction, then criteria descriptions last, so typed labels survive as long as possible; `truncateClassifierText` keeps both ends of an oversized text with a visible marker. A failed probe is cached with the fallback instead of retrying every call.
 
@@ -285,7 +287,7 @@ The model path uses the short literal `Command: ...` state and an explicit allow
 
 All semantic features share one client; the orchestration features are inert unless `embeddings` is configured.
 
-- **Client.** `POST <baseURL>/embeddings` with `{ model, input }`, OpenAI-compatible. If `model` is omitted, the first id from `GET <baseURL>/models` is used. Vectors are L2-normalized, batched 4 at a time on local endpoints and 16 on remote ones, and capped at 2,000 input characters locally and 8,000 remotely (`batchSize` / `maxInputChars` override). The local cap matches llama.cpp's default 512-token physical batch; if a server still rejects an oversized text, the client retries that text alone with a proportionally smaller slice, lowers the cap for later calls and keeps the rest of the batch instead of opening the 30-second cooldown. Concurrent calls for the same text share one in-flight request. Every batch goes through `sharedInferenceGate`, so the whole plugin keeps one request in flight when both models are local and decision checks take priority. Nomic Embed v1.5 models are detected from their id and receive their required task prefixes (`search_query:` / `search_document:` / `classification:` / `clustering:`); other embedders keep their exact previous input strings. The cache has two tiers: stable documents (tool/skill descriptions, complexity exemplars, memory chunks and digest bucket descriptions) live in an 8,000-entry cache, while prompts, history, loop outputs and search chunks use a separate 2,000-entry transient cache; a stable request promotes a transient hit. After a failure the client waits 30 seconds before retrying; retrieval then contributes nothing.
+- **Client.** `POST <baseURL>/embeddings` with `{ model, input }`, OpenAI-compatible. If `model` is omitted, an ordinary endpoint uses the first id from `GET <baseURL>/models`, while `embeddings.provider: "opencode-go"` queries the Go catalog and uses the cheapest advertised embeddings model (`OPENCODE_GO_DEFAULT_EMBEDDING_MODEL` when the catalog is unreachable). The OpenCode Go preset also attaches the signed-in account resolver, so request headers are built asynchronously and an explicit `apiKey` still wins. Vectors are L2-normalized, batched 4 at a time on local endpoints and 16 on remote ones, and capped at 2,000 input characters locally and 8,000 remotely (`batchSize` / `maxInputChars` override). The local cap matches llama.cpp's default 512-token physical batch; if a server still rejects an oversized text, the client retries that text alone with a proportionally smaller slice, lowers the cap for later calls and keeps the rest of the batch instead of opening the 30-second cooldown. Concurrent calls for the same text share one in-flight request. Every batch goes through `sharedInferenceGate`, so the whole plugin keeps one request in flight when both models are local and decision checks take priority. Nomic Embed v1.5 models are detected from their id and receive their required task prefixes (`search_query:` / `search_document:` / `classification:` / `clustering:`); other embedders keep their exact previous input strings. The cache has two tiers: stable documents (tool/skill descriptions, complexity exemplars, memory chunks and digest bucket descriptions) live in an 8,000-entry cache, while prompts, history, loop outputs and search chunks use a separate 2,000-entry transient cache; a stable request promotes a transient hit. After a failure the client waits 30 seconds before retrying; retrieval then contributes nothing.
 - **Request prefetch.** On a new user request, `index.ts` collects the query, complexity exemplars, candidate tool descriptions, memory chunks, skill descriptions and unscored history texts, then calls `EmbeddingClient.prefetch` once with a mixed stable predicate when the set is at most `EMBEDDINGS_PREFETCH_MAX_TEXTS` (24). A larger set skips prefetch and lets each feature request its own slice through the gate, so one prompt never queues the whole catalog ahead of a shell check. Feature functions start immediately after; each asks for its own slice, joins the prefetched in-flight entries or hits the cache.
 - **Complexity.** `classifyComplexitySemantically` embeds the request and the curated exemplar set, takes the mean of the two closest exemplars per tier, and requires a clear margin before choosing simple or high; otherwise the level is medium. The request text is the latest user prompt when it carries enough signal (24+ characters), so recent assistant prose no longer dilutes the classification; short follow-ups still use the recent conversation. The exemplar set covers common terse inspection/edit prompts as well as multi-module design work, and its vectors are cached by the client, so a repeat request costs one new embedding.
 - **History relevance and digest.** `rankHistoryMessages` embeds the request query and each old prose message; scores below 0.35 are folded. `buildHistoryDigest` splits folded prose into sentences, narrows each bucket by keyword, embeds the candidates and bucket descriptions, and picks the closest sentence per bucket. A partial embedding failure returns `cacheable: false`, so the fold buffer is retained.
@@ -297,7 +299,7 @@ All semantic features share one client; the orchestration features are inert unl
   - **Write policy.** `appendMemoryFacts` compares every fact lexically (normalized token containment; no embeddings dependency) against the guidance sentences in root/.ai `AGENTS.md` and `ARCHITECTURE.md` and against the stored units; guidance copies, near-duplicates and junk shapes are skipped. Background capture keeps the newest 20 messages out of the extraction window, batches older prose at 6 messages / 6,000 characters, and skips messages already folded by compaction.
   - **Removal.** `reflex_forget` parses bullets and paragraphs with their original line ranges; an exact normalized match or a unique substring is deleted, empty dated sections are dropped, and every other line stays intact. When no literal match exists, the query is embedded against the most recent 500 units and the closest facts are returned as candidates — semantic similarity never deletes on its own.
   - **Supersession.** Only an explicit `reflex_remember` (or `reflex_remember_user` for user memory) can delete older facts, and only while `memoryPrune` is on (default). Its new facts are embedded against the most recent 400 stored bullets; up to 3 related facts per new fact (12 pairs per write) above a 0.55 cosine floor are candidates. A pair is removed only when cosine is at least 0.6, the two facts share a content word, and the new fact carries update language ("now", "instead of", "changed to", "defaults to"...) or opposes the old fact's negation. Background capture and compaction never delete on their own, because their facts come from older turns and the newer stored fact is the safer one. Every failure path — embeddings down, malformed file — keeps the facts and never blocks the write.
-- **User-preference memory.** A second memory file, `USER_REFLEX.md`, is not tied to any repository or `.ai/` directory: its path is a plugin option (`userMemoryPath`, a directory or a `.md` file; a directory gets `/USER_REFLEX.md` appended) and defaults to `USER_REFLEX.md` in the system Documents directory (`$XDG_DOCUMENTS_DIR`, the XDG `user-dirs.dirs` entry, else `<home>/Documents`). The installer asks for the folder on a fresh install and records it as a top-level option, telling the user to keep it findable because the file can be moved, backed up or copied. The plugin creates the file and its folder at startup. Retrieval runs on every new user request — even with no project directory — using `userMemoryTopK` / `userMemoryMinScore`, and the injected block points at `reflex_forget_user`. The block always states `USER_MEMORY_PRECEDENCE_NOTE`: repository instructions and project documentation (`AGENTS.md`, anything under `.ai/`) take precedence over user preferences whenever they conflict, since project docs describe the codebase the work actually happens in while the preference file is shared advisory context. Automatic capture reads only the user's own prose (never tool plumbing or assistant paraphrases), keeps the current user turn out of the window (the next request captures it), and buffers completed user turns at 2 messages / 1,200 characters before running `buildUserPreferenceDigest`. The digest uses `USER_PREFERENCE_BUCKETS` (communication, workflow, tools, code style, environment, personal, boundaries): the user's matching sentences are embedded and the closest one per bucket is kept. Credential-shaped sentences (key/token/password assignments and private-key blocks) are rejected before they reach the embeddings endpoint, so a secret pasted in one conversation is never carried into the cross-project file. Explicit `reflex_remember_user` writes can prune superseded preferences under the same `memoryPrune` rules as project memory; background capture never deletes.
+- **User-preference memory.** A second memory file, `USER_REFLEX.md`, is not tied to any repository or `.ai/` directory: its path is an embeddings-block option (`embeddings.userMemoryPath`, a directory or a `.md` file; a directory gets `/USER_REFLEX.md` appended) and defaults to `USER_REFLEX.md` in the system Documents directory (`$XDG_DOCUMENTS_DIR`, the XDG `user-dirs.dirs` entry, else `<home>/Documents`). It is configured in the plugin entry's options; the plugin creates the file and its folder at startup. Retrieval runs on every new user request — even with no project directory — using `userMemoryTopK` / `userMemoryMinScore`, and the injected block points at `reflex_forget_user`. The block always states `USER_MEMORY_PRECEDENCE_NOTE`: repository instructions and project documentation (`AGENTS.md`, anything under `.ai/`) take precedence over user preferences whenever they conflict, since project docs describe the codebase the work actually happens in while the preference file is shared advisory context. Automatic capture reads only the user's own prose (never tool plumbing or assistant paraphrases), keeps the current user turn out of the window (the next request captures it), and buffers completed user turns at 2 messages / 1,200 characters before running `buildUserPreferenceDigest`. The digest uses `USER_PREFERENCE_BUCKETS` (communication, workflow, tools, code style, environment, personal, boundaries): the user's matching sentences are embedded and the closest one per bucket is kept. Credential-shaped sentences (key/token/password assignments and private-key blocks) are rejected before they reach the embeddings endpoint, so a secret pasted in one conversation is never carried into the cross-project file. Explicit `reflex_remember_user` writes can prune superseded preferences under the same `memoryPrune` rules as project memory; background capture never deletes.
 - **Semantic search.** Walks the project, skips vendor/build directories, lockfiles, binary extensions and credential material (`.env*`, `id_rsa*`, `*.pem`, `*.key`, `credentials*`, `.npmrc`, `.netrc`, `.pgpass`, and similar). Hidden directories are skipped except `.github`, `.ai`, `.agents`, `.claude` and `.cursor`; `LONGTERM.md` and `USER_REFLEX.md` are excluded because memory has its own retrieval path (a user-memory location may sit inside a project). Files are capped at 512 KB, the whole index at 6 MB of text, chunks at 1,800 characters with 8 lines of overlap. Chunks are kept below the local physical batch so indexing cannot fail on a long function. Code chunks receive a small score prior (`SEARCH_CODE_SCORE_BOOST`, 0.08) over docs, because long architecture/README chunks mention most concepts and otherwise outrank the implementation file a "where is X defined" query is looking for. The index is in memory, refreshes incrementally by mtime/size, and has a 60-second TTL. A refresh embeds at most 48 new chunks (`SEARCH_INDEX_MAX_CHUNKS_PER_REFRESH`); a partial index is marked incomplete and continues on the next search instead of queueing the whole repository at once.
 - **Answer cache.** Off unless `cache: true`. Only an opening turn with one plain-text user message (max 4,000 characters) and no assistant/tool history is cacheable; the scope includes project, provider, model, system prompt, sampling options and tool definitions. A lookup first checks whether any stored entry belongs to the current scope and skips the query embedding entirely when none does. A near-duplicate at or above `cacheThreshold` (0.95) returns the stored plain-text answer without a provider call. Answers containing tool calls or non-`stop` finishes are never stored. Entries are in memory, capped at 200, with a 24-hour TTL.
 
@@ -306,82 +308,91 @@ All semantic features share one client; the orchestration features are inert unl
 | Path | Written by | Contents |
 |---|---|---|
 | `.ai/LONGTERM.md` | Plugin (only when `.ai/` exists) | Human-readable Markdown memory: header plus dated `##` sections of bullet facts; edited by the compaction fold, background capture, `reflex_remember` and `reflex_forget` (superseded facts are removed when `memoryPrune` is on; guidance copies and near-duplicates are filtered on write and auto-healed at startup) |
-| `USER_REFLEX.md` | Plugin (at the configured user path, independent of any project) | Cross-project user-preference Markdown memory: header plus dated `##` sections of bullet preferences; edited by the preference capture pass, `reflex_remember_user` and `reflex_forget_user`. Created in the system Documents directory by default; the file is the user's to move, back up or copy, and `userMemoryPath` follows it |
-| OpenCode config (`opencode.json` / `opencode.jsonc`) | `install.sh` | Adds or merges the plugin entry; comments and formatting are preserved; a `<config>.agent-reflex.bak` backup is kept |
+| `USER_REFLEX.md` | Plugin (at the configured user path, independent of any project) | Cross-project user-preference Markdown memory: header plus dated `##` sections of bullet preferences; edited by the preference capture pass, `reflex_remember_user` and `reflex_forget_user`. Created in the system Documents directory by default; the file is the user's to move, back up or copy, and `embeddings.userMemoryPath` follows it |
+| OpenCode config (`opencode.json` / `opencode.jsonc`) | User or OpenCode plugin CLI | The CLI writes the package entry; the user adds the plugin's `options` object (provider, model, embeddings and feature switches). Comments and formatting are preserved by the user/agent edit |
 | `debugLog` option | Plugin | Optional append-only log of primary request bodies after effort rewrites, permission evaluations and guard scores |
-| Legacy `plugins/reflex/index.ts` | `install.sh` (fallback only) | Local copy of the plugin used only when the standard package install is unavailable |
 
 Everything else is process memory. The plugin keeps per-session maps in `index.ts` for the effort level, dynamic-effort flag, request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, project orientation note and loop-guard state; `embed.ts` holds the semantic answer cache, project and user memory capture state, the shared long-term chunk cache and search indexes; `provider.ts` holds the local-server probe cache.
 
-## 13. Installer (`install.sh`)
+## 13. Installation and configuration
 
-`install.sh` is a Bash 4.0+ script (`set -euo pipefail`, `#!/usr/bin/env bash`) that installs or updates the plugin, the OpenCode config entry and the agent skill.
+The plugin is installed only through OpenCode's plugin manager:
 
-**Discovery.** It looks for `opencode.json` or `opencode.jsonc` under `${XDG_CONFIG_HOME:-$HOME/.config}/opencode` and `~/.opencode`; the first existing file decides the config directory. The legacy plugin copy would live at `<config-dir>/plugins/reflex`. A JS runtime for the config merge and endpoint probe is selected in order: `bun`, `node`, `deno`.
+```sh
+opencode plugin add psygreg/agent-reflex
+opencode plugin update psygreg/agent-reflex   # existing installation
+```
 
-**Fresh install.**
-
-1. Stop before prompting when the `opencode` CLI is not on `PATH`.
-2. Ask for the provider (`llamacpp`, `ollama`, `lmstudio`, `typesafe`, `openrouter`, `vercel`, `opencode`, `opencode-go`, `custom`), the base URL for remote/custom servers, the model, an optional API key (`{env:NAME}` supported), an optional fallback model, an optional debug log, and the folder for the cross-project `USER_REFLEX.md`. The memory folder prompt defaults to the system Documents directory and tells the user to store the file somewhere easy to find and remember, since it can be moved, backed up or copied later. The answer is recorded as the top-level `userMemoryPath` option (a directory gets `/USER_REFLEX.md` appended; a `.md` answer is the file), so it never opts the installation into the embeddings group on its own.
-3. Run `verify_systemone` unless `AGENT_REFLEX_SKIP_VERIFY=1`: field-shuffle checks first, then a real `POST <baseURL>/systemone` probe with one `noul` question. The endpoint must answer `answers.probe.noul` as a finite number (the expected confidence range is `[0, 1]`); HTTP 404, 401/403, non-System-One JSON and connection failures each name the likely fix. The probe times out after 10 seconds.
-4. Install the agent skill through the skills CLI (`bunx skills` or `npx --yes skills`) when available.
-5. Install the plugin as a standard package with `opencode plugin add github:psygreg/agent-reflex` (v2 CLI) or `opencode plugin github:psygreg/agent-reflex -g` (v1 CLI), then merge the classifier options into the entry the CLI wrote.
-6. If the package CLI is unavailable or fails, fall back to the legacy local copy (`plugins/reflex` + a `./plugins/reflex` entry) and print a manual entry when no JS runtime can merge it.
-
-The installer does not ask for the embeddings endpoint; fresh installs end with a note that most workflow features need the `embeddings` option, which the user adds to the same entry afterward (the installer leaves existing options untouched on updates).
-
-**Update mode.** An existing standard entry or legacy copy is detected before any prompt. A standard install is left alone: unpinned package plugins refresh on server startup, and the configured options are never touched. A legacy local copy is migrated to the standard package when the OpenCode CLI can install it; the legacy options are carried into the new entry and the stale copy is removed. If migration fails, the local copy is updated in place. The skill is installed if missing, and the script exits without asking questions.
-
-**Config merge.** Both `merge_entry` (standard) and `make_entry` (legacy) are JSONC-aware: they scan strings and comments, insert only the plugin's own entry into the root `plugins` array, preserve formatting, write the file, validate a comment-stripped parse, and restore the backup on failure. Optional keys are omitted when empty. `PLUGIN_USER_MEMORY_PATH` is written as the top-level `userMemoryPath` option. The standard merge also supports `PLUGIN_MIGRATE=1` to lift options from a legacy entry and remove it.
-
-**Exit behavior.** A missing `plugins/opencode` source stops a fresh install. A missing OpenCode CLI stops a fresh install before prompts. A failed verification stops the install before anything is written. `AGENT_REFLEX_SKIP_VERIFY=1` is an explicit escape hatch for environments that cannot reach the endpoint: it skips the probe together with the field-shuffle checks, so only use it when the answers have already been checked by hand.
+The CLI owns the package cache and writes the entry to the global
+`opencode.json(c)`. There is no custom installer, local-copy fallback, stale-copy
+migration or automatic config merge. The plugin entry's `options` object is
+edited by the user (or by an agent the user asks); it carries the decision and
+embeddings configuration documented in §15. Secrets stay out of the file as
+literal strings: use `{env:NAME}`, or leave OpenCode Go on the signed-in account
+credential. The `opencode.service restart` reminder is the only post-install
+step the agent should give the user, not run itself.
 
 ## 14. Agent skill and packaging
 
-`.agents/skills/agent-reflex/SKILL.md` is the agent-facing brief. It documents the requirement, the capabilities, the embeddings configuration, the update command (`bash install.sh </dev/null`), the fresh-install question order, the endpoint-verification behavior, and the instruction to report the installer's messages and ask the user to restart OpenCode rather than restarting it from inside the session. When the skill is installed standalone, it clones the repository to `/tmp/agent-reflex` and uses the clone's installer.
+`.agents/skills/agent-reflex/SKILL.md` is the agent-facing brief. It documents
+the requirement, the capabilities, the install/update commands, the decision
+and embeddings options (including OpenCode Go model selection), and the
+credential rule. It never clones the repository, runs a third-party installer,
+or asks the user to paste a key into chat.
 
-`package.json` publishes `plugins/opencode`, the skill, `install.sh`, `opencode.example.jsonc`, `README.md` and `LICENSE`. The plugin entry is `exports["."]`, and `@opencode/plugin >=2` is a peer dependency. The installer prefers the CLI-managed standard package so there is only one installation path; the local-copy layout exists only as a fallback for older CLIs, offline machines or missing JS runtimes.
+`package.json` publishes `plugins/opencode`, the skill,
+`opencode.example.jsonc`, `README.md` and `LICENSE`. The plugin entry is
+`exports["."]`, and `@opencode/plugin >=2` is a peer dependency. OpenCode's
+plugin manager is the only installation path.
 
 ## 15. Configuration reference
 
-Plugin options (from the entry in `opencode.json(c)`):
+Plugin options (from the entry in `opencode.json(c)`) are split into two model
+blocks plus a small set of general top-level features.
+
+Top-level general options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `provider` | `custom` | Preset that supplies the default `baseURL`; `opencode-go` is opt-in and uses the signed-in OpenCode account unless `apiKey` is set |
-| `baseURL` | preset-dependent | System One endpoint root; required for `custom`; the safety/confidence classifier is called at `<baseURL>/systemone` |
-| `model` | required | Classifier model id (shell guardrail, `reflex_run` command checks and the confidence tool) |
-| `contextWindow` | auto | Classifier context window in tokens. Explicit value wins; otherwise a local/LAN endpoint is probed once at `<baseURL>/models` and capped at 2,048 tokens, while a remote endpoint uses 8,192 |
-| `inferenceConcurrency` | auto | Maximum in-flight inference requests across both models (1–8). Auto is 1 when the embeddings endpoint is local (or only the decision model is configured), 2 when only the decision endpoint is local, and 3 when both are remote |
-| `fallbackModel` | none | Second classifier model on the same endpoint and key, retried once when the primary gives no usable answer |
-| `apiKey` | none | Bearer token; `{env:NAME}` supported |
 | `debugLog` | none | File path for appended request/permission/guard diagnostics |
-| `tools` / `toolExposure` | `all`, or `auto` when embeddings tool retrieval is configured and the key is unset | `auto` narrows the exposed tool set with embeddings; `all` keeps every schema. Auto requires embeddings |
+| `inferenceConcurrency` | auto | Maximum in-flight inference requests across both models (1–8). Auto is 1 when the embeddings endpoint is local (or only the decision model is configured), 2 when only the decision endpoint is local, and 3 when both are remote |
 | `loopDetection` | `auto` | `auto` watches completed tool calls (deterministic, lexical prefilter, then output embeddings for the ambiguous band); `off` disables the guard |
-| `skillSuggestions` | `auto` | `auto` matches the skill catalog to the opening prompt with embeddings; `off` disables it (`skills` is an alias) |
 | `agentDocs` | `auto` | `auto` injects the one-shot `AGENTS.md` / `.ai/` pointer; `off` disables it |
-| `userMemoryPath` | Documents directory | Location of the cross-project `USER_REFLEX.md` (also accepted inside `embeddings`). A directory gets `/USER_REFLEX.md` appended; a path ending in `.md` is the file. Takes effect while embeddings are configured; the installer writes it here |
-| `embeddings` | absent | Enables the orchestration model; accepts an object, a base-URL string, or `true` for defaults |
 
-Embeddings object:
+`decision` block:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `baseURL` | `http://127.0.0.1:1118/v1` | OpenAI-compatible embeddings endpoint |
-| `model` | auto-discovered | Model id; when omitted, the first model from `<baseURL>/models` is used |
-| `apiKey` | none | Optional bearer token; `{env:NAME}` supported |
+| `provider` | `custom` | Preset that supplies the default `baseURL`; `opencode-go` is opt-in and uses the signed-in OpenCode account unless `apiKey` is set |
+| `baseURL` | preset-dependent | System One endpoint root; required for `custom`; the safety/confidence classifier is called at `<baseURL>/systemone` |
+| `model` | required except OpenCode Go | Classifier/decision model id (shell guardrail, `reflex_run` command checks and the confidence tool). On `provider: "opencode-go"` an omitted value (or `"auto"` / `"cheapest"`) selects the cheapest advertised decision model from the live Go catalog |
+| `decisionModel` | none | Alias for `model` inside the block |
+| `fallbackModel` | none | Second classifier model on the same endpoint and key, retried once when the primary gives no usable answer |
+| `apiKey` | none | Bearer token; `{env:NAME}` supported. OpenCode Go can omit it to use the signed-in account |
+| `contextWindow` | auto | Classifier context window in tokens. Explicit value wins; otherwise a local/LAN endpoint is probed once at `<baseURL>/models` and capped at 2,048 tokens, while a remote endpoint uses 8,192 |
+
+`embeddings` block:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `provider` | none | Set to `opencode-go` for Go's OpenAI-compatible embeddings endpoint, the signed-in OpenCode account credential, and cheapest-model selection |
+| `baseURL` | `http://127.0.0.1:1118/v1`; Go URL when `provider: "opencode-go"` | OpenAI-compatible embeddings endpoint |
+| `model` | auto-discovered | Model id; omitted/`"auto"`/`"cheapest"` selects the cheapest Go embeddings model on `opencode-go`, and the first model from `<baseURL>/models` elsewhere |
+| `apiKey` | none | Optional bearer token; `{env:NAME}` supported. On OpenCode Go it can be omitted to use the signed-in account |
 | `timeoutMs` | `20000` | Per-request timeout, clamped to 1,000–120,000 ms |
 | `batchSize` | `4` local / `16` remote | Texts per embeddings request, clamped to 1–64 |
 | `maxInputChars` | `2000` local / `8000` remote | Character cap per embedded text, clamped to 256–32,000. The client adapts downward when a local server reports an oversized input |
+| `tools` / `toolExposure` | `auto` when tool retrieval is on, otherwise `all` | `auto` narrows the exposed tool set with embeddings; `all` keeps every schema |
 | `toolRetrieval` | `true` | Semantic top-k tool exposure; replaces the removed classifier tool-group questions |
 | `toolTopK` | `8` | Long-tail tools kept per request (1–64) |
 | `toolMinScore` | `0.2` | Cosine floor for a tool match |
+| `skillSuggestions` / `skills` | `auto` | Match the opening task against skill descriptions with embeddings; `off` disables it |
 | `memory` | `true` | Enable `.ai/LONGTERM.md` memory (inert without `.ai/`) |
 | `memoryTopK` | `4` | Memory chunks injected per request (1–16) |
 | `memoryMinScore` | `0.3` | Cosine floor for a memory chunk |
 | `memoryPrune` | `true` | Remove a stored fact when an explicit `reflex_remember` (or `reflex_remember_user`) supersedes it; embeddings narrow candidates and update/negation language confirms. Background writes never delete |
 | `userMemory` | `true` | Enable the cross-project `USER_REFLEX.md` preference memory; active regardless of `.ai/` |
-| `userMemoryPath` | Documents directory | Accepted alias for the top-level option, for hand-written configs |
+| `userMemoryPath` | Documents directory | Location of the cross-project `USER_REFLEX.md`. A directory gets `/USER_REFLEX.md` appended; a path ending in `.md` is the file |
 | `userMemoryTopK` | `4` | User-preference chunks injected per request (1–16) |
 | `userMemoryMinScore` | `0.3` | Cosine floor for a user-preference chunk |
 | `search` | `true` | Register the `semantic_search` tool |
@@ -389,7 +400,13 @@ Embeddings object:
 | `cacheThreshold` | `0.95` | Similarity needed for a cache hit (0.5–1) |
 | `cacheMaxEntries` | `200` | In-memory cache bound (1–2,000) |
 
-`protocol` and `primaryBackend` are deprecated: they are accepted for compatibility, warn, and have no effect. The classifier always uses the System One shape, and effort control is always detected per request.
+Legacy top-level decision keys (`provider`, `baseURL`, `model`, `decisionModel`,
+`fallbackModel`, `apiKey`, `contextWindow`) and moved embeddings switches
+(`tools`, `toolExposure`, `skillSuggestions`, `skills`, `userMemoryPath`) are
+still accepted with a deprecation warning. The block wins per field; legacy
+values fill only fields the block does not set. `protocol` and `primaryBackend`
+remain deprecated with no effect. The classifier always uses the System One
+shape, and effort control is always detected per request.
 
 ## 16. Failure behavior and invariants
 
@@ -403,18 +420,16 @@ Embeddings object:
 | Repository has no `.ai/` directory | Project memory is disabled, `.ai/LONGTERM.md` is never created, and no project memory file is written. Cross-project `USER_REFLEX.md` memory is unaffected |
 | The user-memory file or folder cannot be created | The plugin warns and user memory reads/writes fail open to silence; the session and every other feature continue |
 | OpenCode has no AISDK hook | The semantic answer cache is not registered; every other feature is unaffected |
-| OpenCode Go has no signed-in credential and no `apiKey` | Classifier requests are unauthenticated and fail open; the warning is logged once |
-| A fresh install has no JS runtime | The endpoint probe and config merge are skipped with a warning; the plugin falls back to a local copy and a printed manual entry |
-| The installer has no OpenCode CLI | A fresh install stops before prompting; an update still installs the skill and refreshes an existing legacy copy |
-| Config merge fails validation | The original config is restored from `.agent-reflex.bak` and the install reports the failure |
+| OpenCode Go has no signed-in credential and no `apiKey` | Classifier and/or embeddings requests are unauthenticated and fail open; the warning is logged once |
+| The OpenCode Go catalog is unreachable | Automatic model selection falls back to the known cheapest defaults (`jev-1.14` for decisions, `qwen3-embedding-8b` for embeddings); an explicitly configured model is unaffected |
+| The plugin entry has no usable decision model | Without OpenCode Go's automatic selection (or on any other provider with an empty `decision.model`), `resolveConfig` returns null and the plugin warns that orchestration is disabled; no hooks or tools are registered |
 
 The invariant is consistent: classifier and embeddings failures degrade features, never the session. The only hard stop is a confident shell-guardrail denial, and even that check fails open when the classifier cannot answer.
 
 ## 17. Compatibility and development
 
 - **Harness:** OpenCode V2 only. The package declares `@opencode/plugin >=2` as a peer dependency and uses `Plugin.define` plus the V2 context domains; there are no V1 hooks or other-agent shims.
-- **TypeScript:** ES2022 modules, `strict: true`, `noEmit`. The runtime is four ESM modules under `plugins/opencode/`; keep the dependency direction `index.ts` → `decision.ts` / `embed.ts` / `provider.ts`, with `embed.ts` → `decision.ts` → `provider.ts`. The runtime imports only the host API and Node/Bun globals; heavy optional parsers such as `typescript` are loaded with dynamic `import()` and their absence degrades the edit check.
-- **Bash:** `install.sh` requires Bash 4.0+ for associative arrays (macOS's system Bash 3.2 is too old) and targets Unix-like environments with `read -r -p`; it disables color when stdout is not a TTY or `NO_COLOR` is set.
+- **TypeScript:** ES2022 modules, `strict: true`, `noEmit`. The runtime is five ESM modules under `plugins/opencode/`; keep the dependency direction `index.ts` → `decision.ts` / `embed.ts` / `provider.ts`, with `embed.ts` → `decision.ts` → `provider.ts`. The runtime imports only the host API and Node/Bun globals; heavy optional parsers such as `typescript` are loaded with dynamic `import()` and their absence degrades the edit check.
 - **Checks:** `bun run check` runs `tsc --noEmit` over `plugins/**/*.ts`. There is no committed test suite; temporary harnesses are required by `AGENTS.md` for every change.
 - **No build:** OpenCode loads the TypeScript entry directly. `package.json` has no build script; the `files` list determines what the package CLI publishes.
 
@@ -422,10 +437,11 @@ The invariant is consistent: classifier and embeddings failures degrade features
 
 | A new classifier safety check | Add a typed question to `commandDangerQuestions` / `scoreCommandDanger`, or call `askSystemOneQuestions` (typed) or `askSystemOne` (noul) from the hook in `index.ts`, and define the fail-open default when the answer is `null` |
 | A new effort dialect | Add a model parser and an in-place applier in `provider.ts`, wire it into `detectBackend`, add any per-level constants, and document the fields in this file and the example config |
-| A new embeddings feature | Add the config field in `resolveEmbeddingsConfig` (`provider.ts`), build it on the shared client in `embed.ts`, keep the failure path silent, and register a tool in `index.ts` only if the feature is user-invoked |
-| A new provider preset | Add to `PRESET_BASE_URLS` (`provider.ts`), then to `install.sh` `PRESET_URL` / `PRESET_MODEL` / `PRESET_HINT` and the provider prompt case; update the README and `opencode.example.jsonc` |
+| A new embeddings feature | Add the field to `EmbeddingsConfig` and `resolveEmbeddingsConfig` (`provider.ts`), build it on the shared client in `embed.ts`, keep the failure path silent, and register a tool in `index.ts` only if the feature is user-invoked. Embedding-dependent general switches belong in the block, not at the top level |
+| A new decision-model option | Add it to `DecisionConfig` and `resolveDecisionConfig` (`provider.ts`); update `decision.ts`/`index.ts` consumers and the `decision` examples in the README, skill and example config |
+| A new provider preset | Add to `PRESET_BASE_URLS` (and `EMBEDDINGS_PRESET_BASE_URLS` when it serves embeddings) in `provider.ts`; add any account credential resolver in `index.ts`, update the README, the skill and `opencode.example.jsonc` |
 | A new tool | Register it through `ctx.tool.transform` in `index.ts`; add it to `TOOL_CORE` in `decision.ts` if it must never be trimmed, and to the `reflex_run` meta-tool exclusion set if it must not be dispatched |
-| A new file written by the plugin | Keep it inside `.ai/` or at an explicitly configured user path (`debugLog`, `userMemoryPath`); document the path here and in the memory feature's opt-in rules |
+| A new file written by the plugin | Keep it inside `.ai/` or at an explicitly configured user path (`debugLog`, `embeddings.userMemoryPath`); document the path here and in the memory feature's opt-in rules |
 
 ## 19. Known limitations
 

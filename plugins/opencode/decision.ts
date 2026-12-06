@@ -3685,12 +3685,12 @@ export function isFoldBlock(message: any): boolean {
 }
 
 export function planToolExposure(
-  config: SystemOneConfig,
+  toolExposure: "auto" | "all",
   event: { tools: Record<string, unknown>; messages: any[] },
   forceAll: boolean,
   userPrompt: string,
 ): ToolExposurePlan | null {
-  if (config.toolExposure !== "auto" || forceAll || !event.tools || !userPrompt.trim()) return null;
+  if (toolExposure !== "auto" || forceAll || !event.tools || !userPrompt.trim()) return null;
   const allNames = Object.keys(event.tools);
   const used = usedToolNames(event.messages);
   const candidates = allNames.filter((name) => !TOOL_CORE.has(name) && !used.has(name));

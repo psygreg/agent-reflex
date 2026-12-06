@@ -11,8 +11,11 @@ import {
   EMBEDDINGS_MAX_BATCH,
   EMBEDDINGS_MAX_INPUT_CHARS,
   EMBEDDINGS_TIMEOUT_MS,
+  OPENCODE_GO_DEFAULT_EMBEDDING_MODEL,
   SEMANTIC_CACHE_TTL_MS,
+  isAutoModelSelection,
   isLocalHost,
+  resolveOpenCodeGoModel,
 } from "./provider";
 import type { EffortLevel, EmbeddingsConfig, SystemOneConfig } from "./provider";
 import { sharedInferenceGate } from "./runtime";
@@ -792,17 +795,27 @@ export function createEmbeddingClient(
   // same query (complexity, tool retrieval, memory, skills), so sharing the
   // in-flight promise prevents duplicate requests before the result is cached.
   const pending = new Map<string, Promise<number[] | null>>();
-  let resolvedModel: string | undefined = config.model;
+  let resolvedModel: string | undefined = isAutoModelSelection(config.model) ? undefined : config.model;
   let modelDiscovery: Promise<string | undefined> | null = null;
   let discoveryFailedUntil = 0;
   let unavailableUntil = 0;
   let warned = false;
   let announced = false;
 
-  const headers = (): Record<string, string> => ({
-    "Content-Type": "application/json",
-    ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-  });
+  const headers = async (): Promise<Record<string, string>> => {
+    let apiKey = config.apiKey;
+    if (!apiKey && config.resolveApiKey) {
+      try {
+        apiKey = await config.resolveApiKey();
+      } catch {
+        apiKey = undefined;
+      }
+    }
+    return {
+      "Content-Type": "application/json",
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    };
+  };
 
   const evict = (cache: Map<string, number[]>, limit: number): void => {
     while (cache.size > limit) {
@@ -838,9 +851,21 @@ export function createEmbeddingClient(
     if (Date.now() < discoveryFailedUntil) return undefined;
     if (!modelDiscovery) {
       modelDiscovery = (async () => {
+        if (config.provider === "opencode-go") {
+          const cheapest = await resolveOpenCodeGoModel("embedding", {
+            apiKey: config.apiKey,
+            resolveApiKey: config.resolveApiKey,
+            baseURL: config.baseURL,
+            timeoutMs: config.timeoutMs,
+          });
+          // A catalog outage must not disable embeddings. The known-cheapest Go
+          // model keeps the feature working and is replaced on the next probe
+          // once the catalog answers again.
+          return cheapest ?? OPENCODE_GO_DEFAULT_EMBEDDING_MODEL;
+        }
         try {
           const response = await fetch(`${config.baseURL}/models`, {
-            headers: headers(),
+            headers: await headers(),
             signal: AbortSignal.timeout(config.timeoutMs ?? EMBEDDINGS_TIMEOUT_MS),
           });
           if (!response.ok) return undefined;
@@ -869,7 +894,7 @@ export function createEmbeddingClient(
 
     const response = await fetch(`${config.baseURL}/embeddings`, {
       method: "POST",
-      headers: headers(),
+      headers: await headers(),
       body: JSON.stringify({ model, input: texts }),
       signal: AbortSignal.timeout(config.timeoutMs ?? EMBEDDINGS_TIMEOUT_MS),
     });
@@ -1676,8 +1701,8 @@ export async function ensureProjectMemoryFile(root: string | undefined): Promise
 
 // Normalizes a configured user-memory location into the USER_REFLEX.md file
 // path. A value ending in .md is the file itself; anything else is treated as
-// the directory that holds it, which is what the installer offers (a directory
-// is easier to find and move than a file in a long path).
+// the directory that holds it (a directory is easier to find and move than a
+// file in a long path).
 export function memoryFileOfPath(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return "";

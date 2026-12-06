@@ -23,7 +23,6 @@
   "files": [
     "plugins/opencode",
     ".agents/skills/agent-reflex",
-    "install.sh",
     "opencode.example.jsonc",
     "README.md",
     "LICENSE"

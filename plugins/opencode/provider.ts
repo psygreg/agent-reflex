@@ -36,6 +36,23 @@ export const PRESET_BASE_URLS: Record<string, string | undefined> = {
   "opencode-go": "https://opencode.ai/inference/go/systemone/v1",
 };
 
+// OpenCode Go exposes decision and embedding models through different protocol
+// surfaces under the same account. The catalog lists every Go model (with its
+// list price) in OpenAI's list shape, so an omitted model can be resolved to
+// the cheapest model of the requested kind at runtime.
+export const OPENCODE_GO_CATALOG_URL = "https://opencode.ai/inference/go/v1/models";
+export const OPENCODE_GO_EMBEDDINGS_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
+export const OPENCODE_GO_DEFAULT_DECISION_MODEL = "jev-1.14";
+export const OPENCODE_GO_DEFAULT_EMBEDDING_MODEL = "qwen3-embedding-8b";
+export const OPENCODE_GO_CATALOG_TIMEOUT_MS = 10_000;
+export type OpenCodeGoModelKind = "decision" | "embedding";
+
+// Embeddings presets that have a dedicated OpenAI-compatible endpoint. Other
+// providers keep using the generic local default or an explicit baseURL.
+export const EMBEDDINGS_PRESET_BASE_URLS: Partial<Record<ProviderPreset, string>> = {
+  "opencode-go": OPENCODE_GO_EMBEDDINGS_BASE_URL,
+};
+
 // ---- EMBEDDINGS (optional retrieval features) ----
 // A text embeddings endpoint enables the semantic features: tool retrieval,
 // long-term project memory, semantic code/docs search and the semantic answer
@@ -976,12 +993,21 @@ export type EffortDialect = "anthropic" | "openai" | "zai" | "mimo" | "gemini" |
 // because replaying a stored answer is a much stronger intervention than
 // narrowing retrieval.
 export interface EmbeddingsConfig {
+  // Preset that supplies the default endpoint. "opencode-go" points at Go's
+  // OpenAI-compatible embeddings surface and uses the signed-in OpenCode
+  // account when no apiKey is set.
+  provider?: ProviderPreset;
   baseURL: string;
   // Model ID served by the embeddings endpoint. Empty means auto-discovery
   // through GET <baseURL>/models on first use (llama.cpp reports the loaded
-  // GGUF path there).
+  // GGUF path there); on OpenCode Go it resolves to the cheapest advertised
+  // embeddings model from the Go catalog.
   model?: string;
   apiKey?: string;
+  // Resolves the bearer token at request time for OpenCode Go's embedding
+  // models. Attached only when `provider: "opencode-go"` is selected, so no
+  // other provider ever reads the OpenCode account credential.
+  resolveApiKey?: () => Promise<string | undefined>;
   timeoutMs?: number;
   // Request batching and per-text bounds. Local endpoints default smaller so a
   // laptop never receives several large embedding batches at once.
@@ -989,8 +1015,14 @@ export interface EmbeddingsConfig {
   maxInputChars?: number;
   // Replace the classifier-driven tool-group exposure with semantic top-k.
   toolRetrieval: boolean;
+  // Tool exposure policy. "auto" narrows the exposed set with embeddings;
+  // "all" keeps every schema. Without embeddings the resolved value is "all".
+  toolExposure: "auto" | "all";
   toolTopK: number;
   toolMinScore: number;
+  // Compare the opening task with available skill descriptions using
+  // embeddings and suggest the closest matches. Off when set to "off".
+  skillSuggestions: "auto" | "off";
   // Long-term project memory in .ai/LONGTERM.md (only active when .ai exists).
   memory: boolean;
   memoryTopK: number;
@@ -1012,7 +1044,7 @@ export interface EmbeddingsConfig {
   cacheMaxEntries: number;
 }
 
-export interface SystemOneConfig {
+export interface DecisionConfig {
   provider: ProviderPreset;
   baseURL: string;
   model: string;
@@ -1026,7 +1058,6 @@ export interface SystemOneConfig {
   // It is only attached when that provider is explicitly selected, so the
   // credential lookup is never reached by the default configuration.
   resolveApiKey?: () => Promise<string | undefined>;
-  debugLog?: string;
   // Context window of the classifier model, in tokens. When omitted the plugin
   // asks `<baseURL>/models` once for the model's reported context length and
   // otherwise falls back to a conservative default (smaller for local hosts).
@@ -1037,26 +1068,19 @@ export interface SystemOneConfig {
   // location at setup; relative command paths are resolved against it so a
   // project-relative write is not mistaken for an outside path.
   shellCwd?: string;
+}
+
+export interface SystemOneConfig extends DecisionConfig {
+  debugLog?: string;
   // Global cap on in-flight inference requests across the decision and
   // embeddings clients. When omitted the plugin picks 1 when both endpoints are
   // local, 2 when only one is, and 3 when both are remote.
   inferenceConcurrency?: number;
-  // Tool exposure: "auto" uses embeddings top-k to drop long-tail tool schemas
-  // the task cannot use; "all" keeps every tool. Automatic exposure requires an
-  // embeddings endpoint, because the decision model is no longer asked to judge
-  // tool groups. ResolveConfig implies "auto" when embeddings tool retrieval is
-  // configured and the key is unset.
-  toolExposure: "auto" | "all";
   // Loop detection: "auto" (default) watches tool executions across each turn and
   // tells the model to break out when it repeats the same calls with the same
   // results or keeps producing near-identical output; "off" disables the whole
   // feature. Anything else is treated as "auto".
   loopDetection: "auto" | "off";
-  // Skill suggestions: "auto" (default) compares the opening task with each
-  // available skill description using embeddings and nudges the model to load
-  // the closest ones (once per conversation; follow-up prompts are not
-  // re-checked); "off" disables the whole feature. Requires embeddings.
-  skillSuggestions: "auto" | "off";
   // Project agent-docs nudge: "auto" (default) checks the repository root once
   // per conversation, on its initial prompt, and when the project carries
   // agent guidance (an AGENTS.md file or a .ai/ directory) injects a one-line
@@ -1068,6 +1092,10 @@ export interface SystemOneConfig {
   // disabled (complexity stays medium, tools stay unfiltered, no memory/search);
   // the decision model is still used for the shell guardrail and confidence.
   embeddings?: EmbeddingsConfig;
+  // Warnings produced while resolving legacy top-level options. index.ts logs
+  // them once at setup; an empty or absent array means the config uses the
+  // current decision/embeddings blocks only.
+  deprecations?: string[];
 }
 
 // Resolves an {env:NAME} placeholder to the environment value. The config
@@ -1078,6 +1106,80 @@ export function resolveEnv(value: string | undefined): string | undefined {
     if (m) return process.env[m[1]] ?? "";
   }
   return value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasTopLevelOption(options: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(options, key) && options[key] !== undefined;
+}
+
+function deprecateTopLevelOptions(
+  options: Record<string, unknown>,
+  keys: string[],
+  target: "decision" | "embeddings",
+  deprecations: string[],
+): void {
+  for (const key of keys) {
+    if (!hasTopLevelOption(options, key)) continue;
+    const message = `The top-level "${key}" option is deprecated; move it into "${target}" instead.`;
+    if (!deprecations.includes(message)) deprecations.push(message);
+  }
+}
+
+// Resolves the decision-model block. `decision` is the current shape; the
+// historical top-level provider/baseURL/model/fallback/apiKey/contextWindow
+// keys are read per-field as deprecated fallbacks and produce warnings.
+export function resolveDecisionConfig(
+  value: unknown,
+  legacy: Record<string, unknown> = {},
+  deprecations: string[] = [],
+): DecisionConfig | null {
+  const block = isRecord(value) ? value : undefined;
+  deprecateTopLevelOptions(
+    legacy,
+    ["provider", "baseURL", "model", "decisionModel", "fallbackModel", "apiKey", "contextWindow"],
+    "decision",
+    deprecations,
+  );
+
+  const pick = (key: string): unknown => block?.[key] ?? legacy[key];
+  const provider = (pick("provider") as ProviderPreset | undefined) ?? "custom";
+  const baseURL = (pick("baseURL") as string | undefined) ?? PRESET_BASE_URLS[provider];
+  const blockModel =
+    typeof block?.model === "string"
+      ? block.model
+      : typeof block?.decisionModel === "string"
+        ? block.decisionModel
+        : undefined;
+  const legacyModel =
+    typeof legacy.decisionModel === "string"
+      ? legacy.decisionModel
+      : typeof legacy.model === "string"
+        ? legacy.model
+        : undefined;
+  const configuredModel = blockModel ?? legacyModel;
+  const model = typeof configuredModel === "string" ? configuredModel.trim() : "";
+  const autoModel = provider === "opencode-go" && isAutoModelSelection(model);
+  if (!baseURL || (!model && !autoModel)) return null;
+
+  const fallbackModel = pick("fallbackModel");
+  const apiKey = pick("apiKey");
+  const contextWindow = pick("contextWindow");
+  return {
+    provider,
+    baseURL: baseURL.replace(/\/+$/, ""),
+    model: autoModel ? "" : model,
+    fallbackModel: typeof fallbackModel === "string" ? fallbackModel : undefined,
+    apiKey: resolveEnv(typeof apiKey === "string" ? apiKey : undefined) || undefined,
+    contextWindow:
+      contextWindow === undefined
+        ? undefined
+        : Math.round(clampNumber(contextWindow, 0, 512, 2_000_000)) || undefined,
+    resolveApiKey: undefined,
+  };
 }
 
 // Parses the optional `embeddings` option. Accepted shapes:
@@ -1091,33 +1193,167 @@ export function clampNumber(value: unknown, fallback: number, min: number, max: 
   return Math.min(max, Math.max(min, n));
 }
 
+// An omitted model (or the explicit aliases "auto"/"cheapest") asks the plugin
+// to pick the cheapest model the provider advertises. Only OpenCode Go exposes
+// per-model pricing today; every other provider keeps its previous behavior.
+export function isAutoModelSelection(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== "string") return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "" || normalized === "auto" || normalized === "cheapest";
+}
+
+function catalogEntries(data: any): any[] {
+  return Array.isArray(data?.data)
+    ? data.data
+    : Array.isArray(data?.models)
+      ? data.models
+      : Array.isArray(data)
+        ? data
+        : [];
+}
+
+function catalogModelKind(entry: any): OpenCodeGoModelKind | undefined {
+  const type = String(entry?.type ?? "").trim().toLowerCase();
+  if (type === "decision" || type === "embedding") return type;
+  if (entry?.api?.systemone || String(entry?.recommended_api ?? "").toLowerCase() === "systemone") {
+    return "decision";
+  }
+  if (entry?.api?.embeddings || String(entry?.recommended_api ?? "").toLowerCase() === "embeddings") {
+    return "embedding";
+  }
+  return undefined;
+}
+
+// List price per 1M input tokens. Decision and embedding models have no billed
+// output, so the input price is the whole comparison key. Entries without a
+// usable price are not eligible for automatic selection.
+export function catalogInputPrice(entry: any): number | undefined {
+  const text = entry?.cost?.text;
+  const raw =
+    text?.input?.price ??
+    (typeof text?.input === "number" ? text.input : undefined) ??
+    entry?.cost?.input?.price ??
+    entry?.input_price;
+  const price = Number(raw);
+  return Number.isFinite(price) && price >= 0 ? price : undefined;
+}
+
+export function cheapestCatalogModel(data: any, kind: OpenCodeGoModelKind): string | undefined {
+  let best: { id: string; price: number } | undefined;
+  for (const entry of catalogEntries(data)) {
+    if (catalogModelKind(entry) !== kind) continue;
+    const price = catalogInputPrice(entry);
+    if (price === undefined) continue;
+    const id = String(entry?.id ?? entry?.model ?? entry?.name ?? "").trim();
+    if (!id) continue;
+    // Strictly cheaper wins; equal prices are ordered by id so the selection
+    // does not depend on catalog response order.
+    if (!best || price < best.price || (price === best.price && id < best.id)) {
+      best = { id, price };
+    }
+  }
+  return best?.id;
+}
+
+export function openCodeGoCatalogUrl(baseURL?: string): string {
+  if (typeof baseURL === "string" && /opencode\.ai\/inference\/go\//i.test(baseURL)) {
+    return baseURL.replace(/\/inference\/go\/.*$/i, "/inference/go/v1/models");
+  }
+  return OPENCODE_GO_CATALOG_URL;
+}
+
+// Resolves the cheapest advertised model of a kind from the OpenCode Go
+// catalog. Returns undefined on any catalog failure so the caller can fall back
+// to a known default without disabling the feature.
+export async function resolveOpenCodeGoModel(
+  kind: OpenCodeGoModelKind,
+  options: {
+    apiKey?: string;
+    resolveApiKey?: () => Promise<string | undefined>;
+    baseURL?: string;
+    timeoutMs?: number;
+  } = {},
+): Promise<string | undefined> {
+  let apiKey = options.apiKey;
+  if (!apiKey && options.resolveApiKey) {
+    try {
+      apiKey = await options.resolveApiKey();
+    } catch {
+      apiKey = undefined;
+    }
+  }
+  try {
+    const response = await fetch(openCodeGoCatalogUrl(options.baseURL), {
+      headers: {
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      },
+      signal: AbortSignal.timeout(options.timeoutMs ?? OPENCODE_GO_CATALOG_TIMEOUT_MS),
+    });
+    if (!response.ok) return undefined;
+    const data = (await response.json()) as any;
+    return cheapestCatalogModel(data, kind);
+  } catch {
+    return undefined;
+  }
+}
+
+export interface EmbeddingsOptionAliases {
+  tools?: string;
+  toolExposure?: string;
+  skillSuggestions?: string;
+  skills?: string;
+}
+
 export function resolveEmbeddingsConfig(
   value: unknown,
-  // The installer records the user-memory location as a top-level option so
-  // answering its prompt never opts an installation into the embeddings group;
-  // the value is folded into the embeddings config here. A hand-written
-  // `embeddings.userMemoryPath` is accepted as well.
+  // Legacy top-level user-memory location. The current shape puts the path in
+  // the embeddings block, but old configurations are still accepted so a move
+  // does not silently forget the file.
   fallbackUserMemoryPath?: string,
+  // Deprecated top-level feature switches. They are folded into the block when
+  // the block does not set them, so old configs keep their behavior.
+  aliases: EmbeddingsOptionAliases = {},
 ): EmbeddingsConfig | undefined {
   if (value === undefined || value === null || value === false) return undefined;
 
   const object = typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+  const provider =
+    typeof object?.provider === "string" && object.provider.trim()
+      ? (object.provider.trim() as ProviderPreset)
+      : undefined;
   const baseURL =
     typeof value === "string"
       ? resolveEnv(value)
-      : resolveEnv((object?.baseURL as string | undefined) ?? (object?.url as string | undefined));
-  const model =
+      : resolveEnv(
+          (object?.baseURL as string | undefined) ??
+            (object?.url as string | undefined) ??
+            (provider ? EMBEDDINGS_PRESET_BASE_URLS[provider] : undefined),
+        );
+  const rawModel =
     typeof value === "string"
       ? undefined
       : resolveEnv((object?.model as string | undefined) ?? (object?.modelId as string | undefined));
+  const model = isAutoModelSelection(rawModel) ? undefined : rawModel;
   const apiKey = object ? resolveEnv(object.apiKey as string | undefined) : undefined;
   const userMemoryPath = resolveEnv(
     (object?.userMemoryPath as string | undefined) ?? fallbackUserMemoryPath,
   );
+  const toolsOpt =
+    (object?.tools as string | undefined) ??
+    (object?.toolExposure as string | undefined) ??
+    aliases.tools ??
+    aliases.toolExposure;
+  const skillsOpt =
+    (object?.skillSuggestions as string | undefined) ??
+    (object?.skills as string | undefined) ??
+    aliases.skillSuggestions ??
+    aliases.skills;
   const resolvedBaseURL = (baseURL || EMBEDDINGS_DEFAULT_BASE_URL).replace(/\/+$/, "");
   const local = isLocalHost(resolvedBaseURL);
 
   return {
+    provider,
     baseURL: resolvedBaseURL,
     model: model || undefined,
     apiKey: apiKey || undefined,
@@ -1139,8 +1375,16 @@ export function resolveEmbeddingsConfig(
       ),
     ),
     toolRetrieval: object?.toolRetrieval !== false,
+    // Configuring embeddings with tool retrieval opts into automatic exposure
+    // unless the block explicitly says "all"; a setup without embeddings keeps
+    // the historical fail-open default in index.ts.
+    toolExposure:
+      toolsOpt === "auto" || (toolsOpt === undefined && object?.toolRetrieval !== false)
+        ? "auto"
+        : "all",
     toolTopK: Math.round(clampNumber(object?.toolTopK, TOOL_RETRIEVAL_TOP_K, 1, 64)),
     toolMinScore: clampNumber(object?.toolMinScore, TOOL_RETRIEVAL_MIN_SCORE, 0, 1),
+    skillSuggestions: skillsOpt === "off" ? "off" : "auto",
     memory: object?.memory !== false,
     memoryTopK: Math.round(clampNumber(object?.memoryTopK, MEMORY_TOP_K, 1, 16)),
     memoryMinScore: clampNumber(object?.memoryMinScore, MEMORY_MIN_SCORE, 0, 1),
@@ -1157,43 +1401,41 @@ export function resolveEmbeddingsConfig(
 }
 
 export function resolveConfig(options: Record<string, unknown>): SystemOneConfig | null {
-  const provider = (options.provider as ProviderPreset | undefined) ?? "custom";
-  const baseURL = (options.baseURL as string | undefined) ?? PRESET_BASE_URLS[provider];
-  const model = options.model as string | undefined;
-  if (!baseURL || !model) return null;
+  const deprecations: string[] = [];
+  const decision = resolveDecisionConfig(options.decision, options, deprecations);
+  if (!decision) return null;
 
-  const toolsOpt = (options.tools as string | undefined) ?? (options.toolExposure as string | undefined);
-  const loopOpt = options.loopDetection as string | undefined;
-  const skillsOpt = (options.skillSuggestions as string | undefined) ?? (options.skills as string | undefined);
-  const docsOpt = options.agentDocs as string | undefined;
   const embeddings = resolveEmbeddingsConfig(
     options.embeddings,
     typeof options.userMemoryPath === "string" ? resolveEnv(options.userMemoryPath) : undefined,
+    {
+      tools: typeof options.tools === "string" ? options.tools : undefined,
+      toolExposure: typeof options.toolExposure === "string" ? options.toolExposure : undefined,
+      skillSuggestions:
+        typeof options.skillSuggestions === "string" ? options.skillSuggestions : undefined,
+      skills: typeof options.skills === "string" ? options.skills : undefined,
+    },
   );
+  deprecateTopLevelOptions(
+    options,
+    ["tools", "toolExposure", "skillSuggestions", "skills", "userMemoryPath"],
+    "embeddings",
+    deprecations,
+  );
+
+  const loopOpt = options.loopDetection as string | undefined;
+  const docsOpt = options.agentDocs as string | undefined;
   return {
-    provider,
-    baseURL: baseURL.replace(/\/+$/, ""),
-    model,
-    fallbackModel: typeof options.fallbackModel === "string" ? options.fallbackModel : undefined,
-    apiKey: resolveEnv(options.apiKey as string | undefined) || undefined,
+    ...decision,
     debugLog: typeof options.debugLog === "string" ? options.debugLog : undefined,
-    contextWindow:
-      options.contextWindow === undefined
-        ? undefined
-        : Math.round(clampNumber(options.contextWindow, 0, 512, 2_000_000)) || undefined,
     inferenceConcurrency:
       options.inferenceConcurrency === undefined
         ? undefined
         : Math.round(clampNumber(options.inferenceConcurrency, 1, 1, INFERENCE_CONCURRENCY_MAX)),
-    // Configuring embeddings with tool retrieval opts into automatic exposure:
-    // the semantic path is what makes that mode cheap. An explicit "all" still
-    // wins, and a setup without embeddings keeps the historical fail-open default.
-    toolExposure:
-      toolsOpt === "auto" || (toolsOpt === undefined && embeddings?.toolRetrieval) ? "auto" : "all",
     loopDetection: loopOpt === "off" ? "off" : LOOP_DETECTION_DEFAULT,
-    skillSuggestions: skillsOpt === "off" ? "off" : "auto",
     agentDocs: docsOpt === "off" ? "off" : "auto",
     embeddings,
+    deprecations,
   };
 }
 

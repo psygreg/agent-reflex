@@ -1,310 +1,277 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    // Standard install (the entry the `opencode plugin add` flow writes; the
-    // installer merges the classifier options into it). Every entry below can
-    // also carry these options when the plugin was registered manually.
-    // Options:
-    //   provider       llamacpp | ollama | lmstudio | typesafe | openrouter | vercel |
-    //                  opencode | opencode-go | custom. Sets the default baseURL.
-    //                  Every preset serves the classifier at <baseURL>/systemone:
-    //                    llamacpp   http://127.0.0.1:8080/v1 (llama.cpp server with
-    //                               decision-model support, model like "kev" or
-    //                               any decision GGUF served)
-    //                    ollama    http://127.0.0.1:11434/v1 (Ollama 0.35 onwards,
+    // Plugin entry (object form). `opencode plugin add psygreg/agent-reflex`
+    // normally writes a bare package string; replace it with the object form
+    // below when the plugin needs options.
+    //
+    // Options are grouped into two model blocks:
+    //   decision    System One decision/safety model
+    //   embeddings  OpenAI-compatible embeddings model and semantic features
+    //
+    // Only general features that do not depend on either endpoint stay at the
+    // top level:
+    //   debugLog              optional file path for request/permission logs
+    //   inferenceConcurrency  max in-flight requests across both models (1-8)
+    //   loopDetection         "auto" (default) or "off"
+    //   agentDocs             "auto" (default) or "off"
+    //
+    // Legacy top-level decision/embedding keys are still read with a
+    // deprecation warning, but new configurations should use the blocks.
+    //
+    // decision block:
+    //   provider       llamacpp | ollama | lmstudio | typesafe | openrouter |
+    //                  vercel | opencode | opencode-go | custom. Sets the
+    //                  default baseURL; custom requires baseURL.
+    //                  Every preset serves the decision model at
+    //                  <baseURL>/systemone:
+    //                    llamacpp   http://127.0.0.1:8080/v1 (llama.cpp server
+    //                               with decision-model support, model like
+    //                               "kev" or any decision GGUF served)
+    //                    ollama    http://127.0.0.1:11434/v1 (Ollama 0.35+,
     //                               decision model like "nimble" or "d1")
-    //                    lmstudio  http://127.0.0.1:1234/v1 (LM Studio 0.4.26
-    //                               onwards, decision model from the catalog)
-    //                    typesafe   https://api.typesafe.ai/v1 (TypeSafe API, Jev,
-    //                               model like "jev-latest")
+    //                    lmstudio  http://127.0.0.1:1234/v1 (LM Studio 0.4.26+,
+    //                               decision model from the catalog)
+    //                    typesafe   https://api.typesafe.ai/v1 (Jev, model like
+    //                               "jev-latest")
     //                    openrouter https://openrouter.ai/api/v1 (model like
     //                               "typesafe/jev-1.14" or "~typesafe/jev-latest")
     //                    vercel    https://ai-gateway.vercel.sh/typesafe/v1
-    //                               (Vercel AI Gateway, model like "typesafe-ai/jev")
-    //                    opencode  https://opencode.ai/zen/v1 (OpenCode Zen, model
-    //                               like "jev-1.13" or "jev-1.13-free")
+    //                               (model like "typesafe-ai/jev")
+    //                    opencode  https://opencode.ai/zen/v1 (OpenCode Zen,
+    //                               model like "jev-1.13" or "jev-1.13-free")
     //                    opencode-go  https://opencode.ai/inference/go/systemone/v1
-    //                               (OpenCode Go, Jev; uses the account signed in
-    //                               through the OpenCode integration, no separate
-    //                               API key, billed to the Go subscription)
-    //   baseURL        Base URL of a System One endpoint. Overrides the provider
-    //                  default. The classifier is always asked through the System
-    //                  One shape (model, state, questions) at <baseURL>/systemone:
-    //                  System One models return typed decisions, never text.
-    //   model          Classifier model ID. Required. Used only for the shell
-    //                  guardrail (local analyzer first; noul block plus choice
-    //                  risk confirmation for a concrete dangerous shape, or for
-    //                  an unknown command carrying a risk marker), command checks
-    //                  before reflex_run dispatches a shell-like tool, and the
-    //                  systemone_check_confidence tool.
-    //   contextWindow  Optional classifier context window in tokens. When omitted,
-    //                  a local/LAN endpoint is probed once at <baseURL>/models for
-    //                  its reported context length and capped at 2048; a remote
-    //                  endpoint defaults to 8192. Every System One request is
-    //                  fitted to this window before it is sent, so small local
-    //                  decision models never overflow.
-    //   inferenceConcurrency
-    //                  Maximum in-flight inference requests across both models
-    //                  (1-8). When omitted: 1 if both endpoints are local, 2 if
-    //                  one is, 3 if both are remote. Set 1 on a laptop that runs
-    //                  both models locally.
-    //   fallbackModel  Optional second classifier model on the same endpoint and
-    //                  key, retried once when the primary model rejects the
-    //                  request — e.g. when a limited-time free model window
-    //                  closes ("jev-1.13-free" falling back to "jev-1.13").
-    //   apiKey         Optional Bearer token. Use "{env:NAME}" instead of a literal key.
-    //                  Not required for "opencode-go", which resolves the token from
-    //                  the OpenCode account signed in through the OpenCode integration.
-    //   debugLog       Optional file path. Appends each primary request body after rewrites.
-    //   userMemoryPath Location of the cross-project USER_REFLEX.md user-preference
-    //                  memory (default: USER_REFLEX.md in the system Documents
-    //                  directory). A directory gets /USER_REFLEX.md appended; a path
-    //                  ending in .md is used as the file. Unlike .ai/LONGTERM.md it
-    //                  is active whenever embeddings are configured, with or
-    //                  without a .ai/ directory, and it is never tied to a project.
-    //                  The installer asks for this folder on a fresh install and
-    //                  stores the answer here; move the file freely and update the
-    //                  path to match. Requires the embeddings group.
-    //                  Repository instructions (AGENTS.md, .ai/) take precedence
-    //                  over user preferences whenever they conflict.
-    //   tools          Tool exposure: "auto" narrows the tool set to what each
-    //                  prompt needs using embeddings top-k (saving input tokens);
-    //                  "all" (the default when embeddings are not configured)
-    //                  keeps every tool. With embeddings configured and this key
-    //                  omitted, "auto" is implied. The common core (read/search/
-    //                  edit/shell/task) plus reflex_run is always kept, so the
-    //                  model keeps its direct tools and only the long tail is
-    //                  trimmed to what the task needs or the model already used.
-    //                  Auto exposure requires embeddings; without an endpoint
-    //                  every tool stays exposed.
-    //   loopDetection  Stuck-loop guard: "auto" (default) watches completed tool
-    //                  calls and nudges the model when it repeats the same call.
-    //                  Identical arguments with identical output are flagged
-    //                  deterministically; repeats whose output varies are judged
-    //                  by output-embedding similarity. "off" disables the guard.
-    //   skillSuggestions  Skill suggestions: "auto" (default) compares the opening
-    //                  task with each available skill description using embeddings
-    //                  once per conversation, on its initial prompt, and nudges the
-    //                  model toward the top matches. Follow-up prompts are not
-    //                  re-checked; the nudge drops a skill once the model loads it.
-    //                  "off" disables it. Requires embeddings.
-    //   agentDocs      Project guidance nudge: "auto" (default) checks the
-    //                  repository root once per conversation, on its initial
-    //                  prompt, and when the project carries agent guidance
-    //                  (an AGENTS.md file or a .ai/ directory) injects a
-    //                  one-line note asking the model to read it before
-    //                  starting the task. The note is not repeated on later
-    //                  prompts. "off" disables it.
-    //   embeddings     OpenAI-compatible text embeddings endpoint. This is the
-    //                  main orchestration model: complexity, tool retrieval,
-    //                  history compaction, skill suggestions, loop detection,
-    //                  long-term project memory (.ai/LONGTERM.md), cross-project
-    //                  user-preference memory (USER_REFLEX.md), semantic search
-    //                  and the opt-in answer cache. Object fields:
-    //                    baseURL   default http://127.0.0.1:1118/v1
-    //                    model     embeddings model id; omitted = first model
-    //                              from <baseURL>/models (llama.cpp reports
-    //                              the loaded GGUF path)
-    //                    apiKey    optional, {env:NAME} supported
-    //                    toolRetrieval (true), memory (true), search (true),
-    //                    memoryPrune (true; remove facts an explicit
-    //                    reflex_remember supersedes, confirmed by update or
-    //                    negation language), userMemory (true),
-    //                    userMemoryTopK (4), userMemoryMinScore (0.3),
-    //                    cache (false; opt-in), cacheThreshold (0.95),
-    //                    cacheMaxEntries (200), toolTopK (8),
-    //                    toolMinScore (0.2), memoryTopK (4),
-    //                    memoryMinScore (0.3), timeoutMs (20000),
-    //                    batchSize (4 local, 16 remote; 1-64 texts per
-    //                    request), maxInputChars (2000 local, 8000 remote;
-    //                    oversized local inputs adapt downward automatically)
-    //                  userMemoryPath is normally set at the options level (the
-    //                  installer writes it there); embeddings.userMemoryPath is
-    //                  accepted as an alias.
-    //                  Configuring embeddings also opts into automatic tool
-    //                  exposure when "tools" is unset; an explicit
-    //                  "tools": "all" still keeps every schema.
+    //                               (Go decision models; uses the signed-in
+    //                               OpenCode account, no separate API key,
+    //                               billed to the Go subscription)
+    //   baseURL        Overrides the preset endpoint.
+    //   model          Decision model ID. Required except on OpenCode Go, where
+    //                  omitting it (or "auto" / "cheapest") selects the cheapest
+    //                  decision model advertised by the live Go catalog.
+    //   fallbackModel  Optional second decision model on the same endpoint/key,
+    //                  retried once when the primary rejects requests.
+    //   apiKey         Optional Bearer token. Use "{env:NAME}" instead of a
+    //                  literal key. Not required for opencode-go.
+    //   contextWindow  Optional decision context window in tokens. When omitted,
+    //                  a local/LAN endpoint is probed once at <baseURL>/models
+    //                  and capped at 2048; a remote endpoint defaults to 8192.
+    //
+    // embeddings block:
+    //   provider       set to "opencode-go" for Go's embeddings endpoint
+    //                  (default baseURL
+    //                  https://opencode.ai/inference/go/openai/v1) and the
+    //                  signed-in OpenCode account credential
+    //   baseURL        default http://127.0.0.1:1118/v1
+    //   model          embeddings model id; omitted (or "auto" / "cheapest")
+    //                  selects the cheapest Go model on OpenCode Go, and the
+    //                  first model from <baseURL>/models on other endpoints
+    //   apiKey         optional, {env:NAME} supported
+    //   timeoutMs      per-request timeout (20000)
+    //   batchSize      texts per request (4 local, 16 remote)
+    //   maxInputChars  per-text character cap (2000 local, 8000 remote)
+    //   tools / toolExposure
+    //                  "auto" (default when toolRetrieval is on) narrows the
+    //                  tool set with embeddings; "all" keeps every schema
+    //   toolRetrieval (true), toolTopK (8), toolMinScore (0.2)
+    //   skillSuggestions / skills
+    //                  "auto" (default) suggests matching skills from the
+    //                  opening prompt; "off" disables it
+    //   memory (true), memoryTopK (4), memoryMinScore (0.3),
+    //   memoryPrune (true; remove facts an explicit reflex_remember
+    //   supersedes, confirmed by update or negation language)
+    //   userMemory (true), userMemoryPath (default: USER_REFLEX.md in the
+    //   system Documents directory; a directory gets /USER_REFLEX.md
+    //   appended), userMemoryTopK (4), userMemoryMinScore (0.3)
+    //   search (true), cache (false; opt-in), cacheThreshold (0.95),
+    //   cacheMaxEntries (200)
+    //   Configuring embeddings also opts into automatic tool exposure when
+    //   tools is unset; an explicit "tools": "all" still keeps every schema.
 
-    // Standard install (register once through `opencode plugin add
-    // github:psygreg/agent-reflex`; the installer merges these options into
-    // that entry). Classifier on a local llama.cpp server with the System One
-    // API (/systemone), custom port. Effort control is automatic: every model
-    // that supports it gets effort written in its own dialect (see the
-    // "primaryBackend" note above), so no backend option is needed for the
-    // examples below.
+    // Local decision model plus the local embeddings endpoint that drives
+    // orchestration: complexity, tool retrieval, history compaction, skill
+    // suggestions, loop detection, .ai/LONGTERM.md project memory, cross-project
+    // USER_REFLEX.md user-preference memory, the semantic_search tool and (when
+    // "cache": true) the semantic answer cache.
     {
-      "package": "github:psygreg/agent-reflex",
+      "package": "psygreg/agent-reflex",
       "options": {
-        "provider": "llamacpp",
-        "baseURL": "http://127.0.0.1:1123/v1",
-        "model": "liquid-d1"
+        "decision": {
+          "provider": "llamacpp",
+          "baseURL": "http://127.0.0.1:1123/v1",
+          "model": "liquid-d1"
+        },
+        "embeddings": {
+          "baseURL": "http://127.0.0.1:1118/v1",
+          "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
+          "userMemoryPath": "~/Documents/USER_REFLEX.md",
+          "batchSize": 4,
+          "maxInputChars": 2000,
+          "toolRetrieval": true,
+          "memory": true,
+          "memoryPrune": true,
+          "userMemory": true,
+          "search": true,
+          "cache": false
+        }
       }
     },
 
-    // Same decision model plus the embeddings endpoint that drives orchestration:
-    // complexity, tool retrieval, history compaction, skill suggestions, loop
-    // detection, .ai/LONGTERM.md project memory, cross-project USER_REFLEX.md
-    // user-preference memory, the semantic_search tool and (when "cache": true)
-    // the semantic answer cache. Point baseURL at any OpenAI-compatible
-    // embeddings server; 1118 is this project's test default. The model may be
-    // omitted to auto-discover the first one served. userMemoryPath is a
-    // top-level option: a directory (USER_REFLEX.md is appended) or a full
-    // file path, stored somewhere the user can easily find and move it.
+    // General feature options are top-level because they do not configure a
+    // model endpoint. Add them to the entry above as needed.
     // {
-    //   "package": "github:psygreg/agent-reflex",
+    //   "package": "psygreg/agent-reflex",
     //   "options": {
-    //     "provider": "llamacpp",
-    //     "baseURL": "http://127.0.0.1:1123/v1",
-    //     "model": "liquid-d1",
-    //     "contextWindow": 2048,
-    //     "inferenceConcurrency": 1,
-    //     "userMemoryPath": "~/Documents/USER_REFLEX.md",
+    //     "decision": {
+    //       "provider": "llamacpp",
+    //       "model": "liquid-d1"
+    //     },
     //     "embeddings": {
-    //       "baseURL": "http://127.0.0.1:1118/v1",
-    //       "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
-    //       "batchSize": 4,
-    //       "maxInputChars": 2000,
-    //       "toolRetrieval": true,
-    //       "memory": true,
-    //       "memoryPrune": true,
-    //       "userMemory": true,
-    //       "search": true,
-    //       "cache": false
+    //       "baseURL": "http://127.0.0.1:1118/v1"
+    //     },
+    //     "debugLog": "/tmp/agent-reflex.log",
+    //     "inferenceConcurrency": 1,
+    //     "loopDetection": "auto",
+    //     "agentDocs": "auto"
+    //   }
+    // },
+
+    // Decision and embeddings models on OpenCode Go, billed to the Go
+    // subscription. This preset is opt-in and disabled by default: no other
+    // provider reads the OpenCode account. It uses the account signed in through
+    // the OpenCode integration (`/connect` or `opencode auth login`), so no
+    // separate API key is needed. An explicit apiKey, if set, takes precedence.
+    // Omit model (or use "auto" / "cheapest") to let the live Go catalog pick
+    // the cheapest advertised decision/embedding model; an explicit ID wins.
+    // Current examples: jev-1.14 for decisions, qwen3-embedding-8b for
+    // embeddings (both normally the cheapest).
+    // {
+    //   "package": "psygreg/agent-reflex",
+    //   "options": {
+    //     "decision": {
+    //       "provider": "opencode-go"
+    //     },
+    //     "embeddings": {
+    //       "provider": "opencode-go"
+    //     }
+    //   }
+    // },
+    //
+    // Explicit model selection on the same Go endpoints:
+    // {
+    //   "package": "psygreg/agent-reflex",
+    //   "options": {
+    //     "decision": {
+    //       "provider": "opencode-go",
+    //       "model": "jev-1.14"
+    //     },
+    //     "embeddings": {
+    //       "provider": "opencode-go",
+    //       "model": "qwen3-embedding-8b"
     //     }
     //   }
     // },
 
-    // Legacy local-copy layout (plugins/reflex next to this config), same
-    // options. The installer migrates this form to the standard package on
-    // the next update run. Never register BOTH entries: the plugin would
-    // load twice.
-    {
-      "package": "./plugins/reflex",
-      "options": {
-        "provider": "llamacpp",
-        "baseURL": "http://127.0.0.1:1123/v1",
-        "model": "liquid-d1"
-      }
-    },
-
-    // Main agent on a local llama.cpp or Ollama server (identified once per
-    // origin via /v1/models): top-level reasoning_effort, "low" keeping
-    // thinking at its lowest level and "medium"/"high" scaling it
-    // (model-defined names and compatibility aliases on Ollama); llama.cpp
-    // additionally gets chat_template_kwargs.enable_thinking for Qwen-style
-    // on/off templates.
-    // Main agent on LM Studio: no reasoning field is documented on its
-    // OpenAI-compatible endpoint yet, so those requests stay untouched.
-    // Main agent on a Z.ai GLM model (GLM-5.2 onwards): thinking.type +
-    // reasoning_effort on the Z.ai API, reasoning_effort alone through the
-    // OpenCode Go gateway, detected per request.
-    // Main agent on an OpenAI GPT reasoning model: reasoning.effort on the
-    // Responses API or reasoning_effort on Chat Completions.
-    // Multimodel setups work without extra options: each model gets its own
-    // fields, so switching models mid-session never sends a foreign field.
-    // {
-    //   "package": "./plugins/reflex",
-    //   "options": {
-    //     "provider": "llamacpp",
-    //     "model": "liquid-d1",
-    //   }
-    // },
-
-    // Classifier on Jev, TypeSafe AI's System One decision model, through the
+    // Decision model on Jev, TypeSafe AI's System One model, through the
     // TypeSafe API directly. Model IDs like "jev-latest" or a pinned release.
     // {
-    //   "package": "./plugins/reflex",
+    //   "package": "psygreg/agent-reflex",
     //   "options": {
-    //     "provider": "typesafe",
-    //     "model": "jev-latest",
-    //     "apiKey": "{env:TYPESAFE_API_KEY}"
+    //     "decision": {
+    //       "provider": "typesafe",
+    //       "model": "jev-latest",
+    //       "apiKey": "{env:TYPESAFE_API_KEY}"
+    //     }
     //   }
     // },
 
-    // Classifier on Jev through OpenRouter (same OpenRouter API key as the
-    // Decisions API). Model IDs like "typesafe/jev-1.14" or "~typesafe/jev-latest".
+    // Decision model through OpenRouter (same OpenRouter API key as the
+    // Decisions API). Model IDs like "typesafe/jev-1.14" or
+    // "~typesafe/jev-latest".
     // {
-    //   "package": "./plugins/reflex",
+    //   "package": "psygreg/agent-reflex",
     //   "options": {
-    //     "provider": "openrouter",
-    //     "model": "~typesafe/jev-latest",
-    //     "apiKey": "{env:OPENROUTER_API_KEY}"
+    //     "decision": {
+    //       "provider": "openrouter",
+    //       "model": "~typesafe/jev-latest",
+    //       "apiKey": "{env:OPENROUTER_API_KEY}"
+    //     }
     //   }
     // },
 
-    // Classifier on Jev through the Vercel AI Gateway (TypeSafe-compatible
+    // Decision model through the Vercel AI Gateway (TypeSafe-compatible
     // surface). Model IDs like "typesafe-ai/jev".
     // {
-    //   "package": "./plugins/reflex",
+    //   "package": "psygreg/agent-reflex",
     //   "options": {
-    //     "provider": "vercel",
-    //     "model": "typesafe-ai/jev",
-    //     "apiKey": "{env:AI_GATEWAY_API_KEY}"
+    //     "decision": {
+    //       "provider": "vercel",
+    //       "model": "typesafe-ai/jev",
+    //       "apiKey": "{env:AI_GATEWAY_API_KEY}"
+    //     }
     //   }
     // },
 
-    // Classifier on the limited-time free Jev on OpenCode Zen, falling back to
-    // the paid twin automatically when the free window closes. Model IDs like
+    // Decision model on the limited-time free Jev on OpenCode Zen, falling back
+    // to the paid twin automatically when the free window closes. Model IDs like
     // "jev-1.13" (paid), "jev-1.13-free" (limited-time free).
     // {
-    //   "package": "./plugins/reflex",
+    //   "package": "psygreg/agent-reflex",
     //   "options": {
-    //     "provider": "opencode",
-    //     "model": "jev-1.13-free",
-    //     "fallbackModel": "jev-1.13",
-    //     "apiKey": "{env:OPENCODE_ZEN_API_KEY}"
+    //     "decision": {
+    //       "provider": "opencode",
+    //       "model": "jev-1.13-free",
+    //       "fallbackModel": "jev-1.13",
+    //       "apiKey": "{env:OPENCODE_ZEN_API_KEY}"
+    //     }
     //   }
     // },
 
-    // Classifier on OpenCode Go's Jev, billed to the OpenCode Go subscription.
-    // This preset is opt-in and disabled by default: no other provider reads the
-    // OpenCode account. It uses the account signed in through the OpenCode
-    // integration (`/connect` or `opencode auth login`), so no separate API key
-    // is needed. An explicit apiKey, if set, takes precedence.
-    // {
-    //   "package": "./plugins/reflex",
-    //   "options": {
-    //     "provider": "opencode-go",
-    //     "model": "jev-1.14"
-    //   }
-    // },
-
-    // Classifier on Ollama (0.35 onwards) with a decision model like "nimble"
+    // Decision model on Ollama (0.35 onwards) with a model like "nimble"
     // (bundled with 0.35) or "d1" (Liquid AI), asked through Ollama's
-    // /v1/systemone endpoint. Older Ollama versions don't serve the endpoint
-    // and every classifier question fails soft (the plugin keeps working
-    // without classification).
+    // /v1/systemone endpoint.
     // {
-    //   "package": "./plugins/reflex",
+    //   "package": "psygreg/agent-reflex",
     //   "options": {
-    //     "provider": "ollama",
-    //     "model": "nimble"
+    //     "decision": {
+    //       "provider": "ollama",
+    //       "model": "nimble"
+    //     }
     //   }
     // },
 
-    // Classifier on LM Studio (0.4.26 onwards) with a decision model from the
-    // catalog, asked through LM Studio's /v1/systemone endpoint. Older LM
-    // Studio versions don't serve the endpoint and every classifier question
-    // fails soft (the plugin keeps working without classification).
+    // Decision model on LM Studio (0.4.26 onwards) from the catalog, asked
+    // through LM Studio's /v1/systemone endpoint.
     // {
-    //   "package": "./plugins/reflex",
+    //   "package": "psygreg/agent-reflex",
     //   "options": {
-    //     "provider": "lmstudio",
-    //     "model": "YOUR-DECISION-MODEL-ID"
+    //     "decision": {
+    //       "provider": "lmstudio",
+    //       "model": "YOUR-DECISION-MODEL-ID"
+    //     }
     //   }
     // },
 
     // Custom remote System One endpoint (any server serving the System One shape
-    // at <baseURL>/systemone, e.g. a TypeSafe-compatible re-host) with an API
-    // key from the environment.
+    // at <baseURL>/systemone) with an API key from the environment.
     // {
-    //   "package": "./plugins/reflex",
+    //   "package": "psygreg/agent-reflex",
     //   "options": {
-    //     "provider": "custom",
-    //     "baseURL": "https://YOUR-PROVIDER-HOST/v1",
-    //     "model": "YOUR-MODEL-ID",
-    //     "apiKey": "{env:SYSTEMONE_API_KEY}"
+    //     "decision": {
+    //       "provider": "custom",
+    //       "baseURL": "https://YOUR-PROVIDER-HOST/v1",
+    //       "model": "YOUR-MODEL-ID",
+    //       "apiKey": "{env:SYSTEMONE_API_KEY}"
+    //     }
     //   }
     // }
+
+    // Effort control is automatic for the main agent model: every model that
+    // supports it gets effort written in its own dialect. Local llama.cpp or
+    // Ollama gets top-level reasoning_effort (llama.cpp additionally
+    // chat_template_kwargs.enable_thinking); LM Studio stays untouched; Z.ai GLM
+    // uses thinking.type + reasoning_effort (OpenCode Go uses reasoning_effort
+    // alone); OpenAI GPT uses reasoning.effort / reasoning_effort; Gemini, Qwen,
+    // Kimi, Grok and MiniMax each use their own fields. Multimodel setups work
+    // without extra options because the dialect is detected per request.
   ]
 }

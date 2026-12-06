@@ -1,4 +1,4 @@
-# Node / Bun (install.sh JS merge, skills CLI)
+# Node / Bun (local checks, skills CLI)
 node_modules/
 bun.lock
 bun.lockb
