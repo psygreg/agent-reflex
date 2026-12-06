@@ -264,6 +264,372 @@ export const USER_PREFERENCE_BUCKETS: Record<string, DigestBucket> = {
 export const MEMORY_SECRET_CANDIDATE_RE =
   /(?:api[_-]?key|secret|password|passwd|access[_-]?token|client[_-]?secret|credential)\s*[:=]\s*\S{8,}|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|\b(?:sk|pk|ghp|gho|ghu|ghs|github_pat|xox[baprs]|AKIA)[-_]?[A-Za-z0-9_-]{12,}/i;
 
+// ---- DURABLE PROJECT MEMORY ----
+// The compaction digest is allowed to summarize transient task state: the
+// current goal, files touched, verification results and pending steps are
+// useful for the rest of the session. `.ai/LONGTERM.md` is different: it is
+// carried into future sessions, so only durable project knowledge belongs
+// there — architecture, conventions, gotchas, environment/contract details and
+// standing project preferences.
+//
+// Automatic capture therefore runs candidates through two gates:
+//  1. a deterministic session-bound filter (first-person intent, progress
+//     reports, commands/logs/code, questions and requests are not facts);
+//  2. a nearest-category classifier over the embeddings model. A candidate is
+//     stored only when its best durable category beats every transient category
+//     by a clear margin. Concrete exemplars are used instead of abstract
+//     descriptions: embeddings compare sentences by meaning, and a sentence is
+//     much closer to "The cache must be invalidated after install" than to the
+//     label "durable fact".
+// Both gates fail closed: when embeddings are unavailable the capture pass
+// keeps its buffer and retries later instead of writing unvetted facts.
+export const MEMORY_DURABLE_MIN_SCORE = 0.6;
+export const MEMORY_DURABLE_MIN_MARGIN = 0.02;
+// Candidate sentences are embedded before classification. The cap keeps one
+// background pass from sending the whole session transcript to a local model;
+// candidates are ordered by a cheap durable-cue score so the best candidates
+// survive the cap.
+export const MEMORY_DURABLE_MAX_CANDIDATES = 48;
+export const MEMORY_DURABLE_MAX_FACTS_PER_PASS = 6;
+
+export interface MemoryDurabilityCategory {
+  keep: boolean;
+  examples: string[];
+}
+
+export const MEMORY_DURABILITY_CATEGORIES: Record<string, MemoryDurabilityCategory> = {
+  architecture: {
+    keep: true,
+    examples: [
+      "The plugin owns a single shared embeddings client used by every semantic feature.",
+      "The dependency direction runs from the entry point through the semantic module to the provider module.",
+      "The parser module owns transcript normalization and the cache module owns retrieval.",
+      "The command layer delegates to the service layer, which is the only writer to the database.",
+      "The frontend talks to the backend through a typed RPC boundary instead of importing server code.",
+      "The worker process owns retries while the API process only enqueues jobs.",
+      "State lives in per-session maps for the lifetime of the plugin process.",
+      "The build pipeline compiles the plugin directly with no bundling step.",
+      "The internal dialog system replaces the external helper across the application.",
+      "The catalog module reads the package metadata once and filters it in memory.",
+      "The search index is refreshed incrementally and keeps unchanged file vectors.",
+      "The executable cache is invalidated in every bootstrap flow that can install a tool.",
+      "The desktop shortcut writer rewrites remote icon URLs to absolute local paths.",
+      "The package overlay hides scripts that depend on functions absent from the installed version.",
+      "The service layer is the only code path that writes to the database.",
+      "Background jobs are queued through the worker process, never executed in the API process.",
+      "The memory file lives under the project's .ai directory and is read on demand.",
+      "The command dispatcher resolves the real tool before executing it.",
+      "The test fixture recreates the temporary database before every run.",
+      "Production builds strip unused classes from the CSS.",
+      "Client stubs are generated from the service schema.",
+      "The launcher starts the application from the install prefix.",
+    ],
+  },
+  convention: {
+    keep: true,
+    examples: [
+      "Every change must pass the test suite before it is complete.",
+      "Never commit or push code; leave the changes staged for human review.",
+      "Use polkit for privilege escalation instead of sudo.",
+      "Keep the installer idempotent and validate inputs before writing anything.",
+      "Configuration merges must preserve comments and formatting.",
+      "Do not add runtime dependencies to the plugin.",
+      "All user-facing strings are translated through the i18n catalog.",
+      "Destructive actions must ask for confirmation first.",
+      "The project uses tabs for Makefiles and two spaces for TypeScript.",
+      "Release tags follow the YYYY.MMDD format.",
+      "System updates must not install optional features.",
+      "Shell scripts must fail on download or installer errors instead of reporting success.",
+      "AUR builds run non-interactively and never prompt for input.",
+      "The fingerprint scanner must be fprintd-compatible or enrollment auto-reverts.",
+      "New privileged flows must prefer polkit, with sudo only as a fallback.",
+      "The release job must run after the artifacts it references already exist.",
+      "Do not claim success from a textual match alone; verify the behavior.",
+      "Database migrations run before the service starts.",
+      "Commits follow the conventional commit format and stay focused.",
+      "Firmware updates require the device to be connected to power.",
+      "Release artifacts are signed with the maintainer key.",
+      "The project supports the last two LTS releases.",
+    ],
+  },
+  gotcha: {
+    keep: true,
+    examples: [
+      "GTK3 computes a GtkEntry natural width from max-width-chars whenever that property is set.",
+      "The local embedding server rejects inputs larger than its physical batch, so the client lowers the cap.",
+      "A missing answer from the classifier is treated as unavailable, never as a negative verdict.",
+      "The cache key includes the translations object identity, so a fresh dictionary defeats memoization.",
+      "Classic Home Manager -f configurations are unsupported; only flakes are supported.",
+      "The shell guardrail blocks scripts that shadow package helpers with stub functions.",
+      "The updater refuses downgrades and wrong-package clones.",
+      "The version file is read at startup, so editing it does not affect a running process.",
+      "Nix rebuilds fail early when no nixpkgs channel is available instead of printing a traceback.",
+      "The architecture preflight validates every planned install package and ignores removal lines.",
+      "The cache must be invalidated after post-install checks or a fresh install is missed.",
+      "The natural width follows max-width-chars, so the layout also needs an explicit resize request.",
+      "The local installer downloads into the cache filesystem that the disk-space check validates.",
+      "The old helper never removed the cached clone and could touch an unrelated directory.",
+      "The dialog bridge must route every legacy call into the internal engine.",
+      "The version is mirrored in two files, so both must be updated together.",
+      "The build fails when a vendored dependency checksum does not match.",
+      "The daemon listens on a Unix socket rather than a TCP port.",
+      "The cache is shared between requests, so one stale entry can affect every caller.",
+      "A missing configuration file falls back to defaults instead of failing.",
+      "The test fixture tears down the temporary database after the run.",
+    ],
+  },
+  environment: {
+    keep: true,
+    examples: [
+      "The project targets Python 3.11 and Bash 4.0 or newer.",
+      "The local model listens on port 8080 and the embeddings model on port 1118.",
+      "jq is a declared runtime dependency bundled in the AppImage and the Nix package.",
+      "The production database runs PostgreSQL 16 with row-level security enabled.",
+      "The CLI reads its configuration from .config/app.toml.",
+      "The application is packaged as a Flatpak and distributed through Flathub.",
+      "The build requires Node 22 and pnpm 9.",
+      "The service account credentials are mounted at /run/secrets/api-key.",
+      "The repository keeps agent guidance in .ai/AGENTS.md and .ai/ARCHITECTURE.md.",
+      "The updater version is stored in src/ver and mirrored in the updater package.",
+      "The project supports Fedora, Ubuntu, Debian, Arch, and their derivatives.",
+      "The local development endpoint is http://127.0.0.1:8080/v1.",
+      "The legacy classic Home Manager path is not supported; flakes are required.",
+      "User configuration is read from the XDG config directory.",
+      "The production service runs behind a reverse proxy on port 443.",
+      "The build uses a vendored toolchain and does not download dependencies.",
+      "The test suite requires a local PostgreSQL instance.",
+      "The daemon writes its logs to the system journal.",
+      "The backup rotation keeps daily and weekly snapshots.",
+    ],
+  },
+  contract: {
+    keep: true,
+    examples: [
+      "The public API returns a paginated object with items, total, and nextCursor fields.",
+      "The event payload carries id, type, timestamp, and data.",
+      "The plugin option memoryTopK defaults to 4.",
+      "The settings schema accepts a baseURL and an optional apiKey.",
+      "The upload endpoint accepts multipart form data with a single file field.",
+      "The internal protocol uses typed noul and choice questions.",
+      "The cache stores entries keyed by project, provider, model, system prompt, and tools.",
+      "The manifest file lists name, version, entry, and permissions.",
+      "The version format is YYYY.MMDD plus a per-day build counter.",
+      "The catalog API exposes an available_sources method that reflects the current sources.",
+      "The review row displays the aggregate rating next to the rating control.",
+      "The configuration file is JSONC and preserves comments during merges.",
+      "The command accepts a --dry-run flag and an environment override for local testing.",
+      "The release artifact is named after the target architecture and packaged as a tar archive.",
+      "Requests missing a valid token are rejected before the handler runs.",
+      "The default request timeout is 20 seconds.",
+      "Responses use the items, total, and nextCursor pagination envelope.",
+      "The configuration accepts a timeout and a retry count.",
+    ],
+  },
+  preference: {
+    keep: true,
+    examples: [
+      "The maintainer prefers concise answers and no emojis.",
+      "The user wants changes left uncommitted for review.",
+      "The project prefers composition over inheritance.",
+      "The team writes tests before implementing a fix.",
+      "The maintainer wants release notes written in Portuguese.",
+      "The project avoids ORMs and uses plain SQL.",
+      "The user prefers Bun over npm for local tooling.",
+      "The project prefers small focused modules over large files.",
+      "The maintainer wants the installer to use polkit rather than sudo.",
+      "The project favors plain shell over a build framework.",
+      "The maintainer prefers the internal dialog system over zenity.",
+      "Documentation is written in Markdown under the docs directory.",
+      "The maintainer prefers squash merges over merge commits.",
+      "The project keeps documentation close to the code it describes.",
+      "The maintainer wants commits kept small and focused.",
+      "The project prefers explicit configuration over hidden defaults.",
+    ],
+  },
+  intent: {
+    keep: false,
+    examples: [
+      "I'll remove that dependency and parse the version fields with existing tools.",
+      "Let me verify the install route before patching.",
+      "Now let me find any remaining zenity usage.",
+      "I'm going to update the workflow and then review the diff.",
+      "Let me build a small temporary harness to prove the redirect works.",
+      "I'll pass an empty passphrase so it fails immediately.",
+      "I will add backward-compatibility checks for the old secret format.",
+      "Next I will run the full test suite to confirm nothing regressed.",
+      "Let me check for any script that still invokes the compatibility subcommand.",
+      "I'll fix both and add a web-release fallback that does not need the API.",
+      "Let me update the architecture doc to reflect the new key handling.",
+      "I'm going to inspect the library dialog helpers next.",
+      "I'll look at the cache code and then patch the invalidation.",
+      "Let me check the current behavior before making changes.",
+      "I plan to add a compatibility fallback for the old option.",
+      "First I will reproduce the failure with a small harness.",
+    ],
+  },
+  progress: {
+    keep: false,
+    examples: [
+      "Implemented and staged, not committed, per the repo policy.",
+      "Both files are staged but not committed.",
+      "The change is staged but not committed.",
+      "Fixed both the warning spam and the remaining sizing behavior.",
+      "Implemented the remaining fixes.",
+      "The bug was only in the local installer.",
+      "Confirmed no call to the package helper remains in the function.",
+      "Pending operations were kept.",
+      "The bar was still effectively waiting because the minimum width was six characters.",
+      "Now the only thing left to do is the dynamic search bar size.",
+      "The exact workflow block now passes end-to-end with a real key.",
+      "cargo check and git diff --check also pass.",
+      "Verified with the reset harness and the regression test.",
+      "The harness confirms the command no longer runs.",
+      "The patch is applied and the tests are running.",
+      "The feature is complete and waiting for review.",
+      "The fix is in place and the build passes.",
+      "The remaining issue is a flaky test in the parser.",
+    ],
+  },
+  output: {
+    keep: false,
+    examples: [
+      "Scripts executed: 1/1, OS: linuxmint, CPU Intel Core i5, RAM 11.5 GiB.",
+      "Architecture preflight refused: apt cannot plan the install of the driver.",
+      "Curl error (56): Failure when receiving data from the peer.",
+      "MESA-LOADER: failed to open dri: /run/opengl-driver/lib/gbm/dri_gbm.so",
+      "Unpacking gcc-14-base:i386 (14.2.0-4ubuntu2~24.04.1) ...",
+      "Processing triggers for man-db (2.12.0-4build2) ...",
+      "Errors were encountered while processing:",
+      "def next_build_number(version): return int(match.group('build')) + 1",
+      "export PKG_CONFIG_PATH",
+      "bash -n p3/scripts/sysup.sh passes; shellcheck reports only pre-existing warnings.",
+      "querying https://repo.radeon.com/amdgpu-install/ for available release versions...",
+      "The final link step failed because the PyO3 symbols are unresolved.",
+      "Building dependency tree...",
+      "move_ /opt/resolve/libs/libgmodule* /opt/resolve/libs/disabled/",
+      "return Gio.Application.run(self, *args, **kwargs)",
+      "if new_content == content: print('version already at requested value') return True",
+      "npm ERR! Failed at the install script.",
+      "Traceback (most recent call last): File main.py, line 12.",
+      "warning: unused variable in the build output.",
+      "The command printed a checksum mismatch and exited with status 1.",
+    ],
+  },
+  request: {
+    keep: false,
+    examples: [
+      "Please investigate and patch the cause of this problem.",
+      "Can you check if there are still any dialogs using zenity?",
+      "Do not commit, stage, or edit any tracked file.",
+      "Verify uncommitted changes without modifying repository files.",
+      "We should add a 300ms debounce to search to prevent this.",
+      "We need to bypass this user input request.",
+      "We need to rework the catalog to fetch apps from all repositories.",
+      "It should switch to fuzzy search if there are no partial matches.",
+      "It should resize regardless if the search was triggered.",
+      "Please create a temporary harness that proves the behavior.",
+      "Make it available for such cases.",
+      "It should also prefer polkit for privilege escalation.",
+      "The search bar should follow the typed text.",
+      "Please investigate what caused the preflight failure and patch it.",
+      "The view should show the source icon next to the package name.",
+      "The command should accept a --verbose flag.",
+      "Please make the installer idempotent.",
+      "It should prefer the internal dialog system over zenity.",
+    ],
+  },
+  observation: {
+    keep: false,
+    examples: [
+      "A bug was reported with the nix subsystem.",
+      "Another bug, this time with Nvidia driver installation.",
+      "There seems to be a potential issue installing the package from the AUR.",
+      "A user bug report has a problem, the system context is incomplete.",
+      "The culprit is line 108: the release upgrade calls the package helper to parse releases.json.",
+      "I found one remaining self-invalidation in the cache generation.",
+      "The profile pinpoints repeated filesystem probes as the cause.",
+      "It all proceeded as expected, but it attempted to install jq during a system update.",
+      "The old command never removed the cached clone and could have deleted an unrelated directory.",
+      "check_disk_space missed it because it checks the home and var paths, not the tmpfs directory.",
+      "This report is from an older version and predates the fix.",
+      "The remaining 100 ms comes from rebuilding the merge-identity index.",
+      "The parser memoization key includes the translations object identity, so the harness passed a fresh dictionary.",
+      "The bar was still waiting because the minimum width was six characters.",
+      "A customer reported the crash on startup.",
+      "The logs show repeated timeout errors during refresh.",
+      "The issue appears only on the older distribution.",
+      "I reproduced the failure with the sample project.",
+    ],
+  },
+};
+
+// Sentence-shape guards for the session-bound filter. The same durable sentence
+// can be phrased with a verb missing from the list, so a complete sentence with
+// enough words also passes; the semantic gate still decides whether it belongs
+// in long-term memory.
+const MEMORY_SESSION_INTENT_RE =
+  /^(?:i\b|i'm\b|i'll\b|i've\b|i'd\b|we\b|we're\b|we'll\b|we've\b|we'd\b|let me\b|let's\b|let us\b|my\b|our\b)/i;
+const MEMORY_SESSION_NARRATION_RE =
+  /\b(?:i'll|i will|i'd like|i'm going to|i am going to|let me|let's|we'll|we will|we should|we need|next i|then i|now let|i (?:restored|added|removed|updated|fixed|changed|patched|implemented|verified|confirmed|checked|found|decided|noticed|saw|ran|inspected))\b/i;
+const MEMORY_SESSION_REQUEST_RE =
+  /\b(?:please|can you|could you|would you|you should|you need to|it should|should only allow)\b|^(?:verify|check|investigate|confirm|run|test)\b|^install (?:all |the )?(?:dependencies|packages|requirements)\b|^do not (?:commit|stage|edit|modify)\b/i;
+const MEMORY_SESSION_OBSERVATION_RE =
+  /\b(?:a bug was reported|another bug|bug report|a user reported|a customer reported|the culprit is|investigated the cause|this may mean that you have requested|one heads-up|it all proceeded|the bug (?:was|is) only)\b/i;
+const MEMORY_SESSION_GOAL_RE =
+  /^(?:the current task|the task is|this task|the goal is|the objective is|acceptance criteria)\b/i;
+const MEMORY_SESSION_PROGRESS_START_RE =
+  /^(?:done\b|fixed\b|implemented\b|updated\b|added\b|removed\b|renamed\b|patched\b|confirmed\b|verified\b|restored\b|staged\b|completed\b|finished\b|preserved\b|investigated\b|almost there\b|just one\b|updates? (?:happened|occurred|were|are)\b|also\s+(?:verify|check|ensure|run|test|confirm|add|update|remove|restore|fix|implement|added|updated|removed|restored|fixed|implemented|changed|renamed|patched|confirmed|verified))\b/i;
+const MEMORY_SESSION_PROGRESS_RE =
+  /\b(?:staged|uncommitted|not committed|implemented|fixed|patched|confirmed|verified|passes|passing|failing|failed|succeeded|completed|finished|pending|remaining|still (?:need|left|to do)|left to do|next step|was (?:updated|added|removed|changed|fixed|renamed)|git status|modified files|available locally for testing|for testing|if you need|were unaffected|was unaffected|was never used|was still|now (?:uses?|lives?|displays?|sits?)|py_compile|git diff|shellcheck|cargo check|npm test|pytest|compileall|(?:docs|documentation|readme|changelog)[^.]{0,40}(?:updated|added|removed|changed))\b|^the problem (?:was|is) that\b|^(?:now|almost there|just one)\b/i;
+const MEMORY_SESSION_OUTPUT_RE =
+  /(?:>>>|Traceback|Exception|panic:|Segmentation fault|MESA-LOADER|^(?:Warning|Error|ERROR):|^error:|^Building dependency tree|^Unpacking |^Processing triggers|^Errors were encountered|^Querying |^Scripts executed:|^Architecture preflight refused|^This may mean that you have requested|^\[|^(?:Requirements|Docs|References|Notes?):|^\||(?:temporary|behavioral) harness|\/tmp\/opencode\/)/i;
+const MEMORY_SESSION_HARDWARE_RE = /\b(?:CPU|RAM|GPU|Compositor|Desktop|Interface|Init):\s/i;
+const MEMORY_SESSION_CODE_RE =
+  /(?:\$\(|\$\{|\w+=|:=|==|!=|=>|\bdef \w+\(|\bclass \w+\(|\bimport \w+|\breturn\s+[\w.]+\s*\(|\bprint\(|#include|\.py:\d+|\.sh:\d+|:\d+:\d+|^\w+\s+\/)/;
+const MEMORY_SESSION_PATH_START_RE = /^(?:\/|~\/|\.\.?\/)/;
+const MEMORY_SESSION_SHELL_RE =
+  /(?:\$HOME|\$USER|\$ENV|\$PATH|\|\||&&|2>&1|>\s*\/dev|<\/dev)/;
+const MEMORY_SESSION_IMPERATIVE_RE =
+  /^(?:use|keep|never|always|do not|don't|avoid|prefer|ensure|install|run|write|read|set|add|remove|update|check|verify|leave|make|store|follow|apply|route|invalidate|require|support|commit|push|parse|fetch|display|replace|restore)\b/i;
+const MEMORY_SESSION_VERB_RE =
+  /\b(?:is|are|was|were|be|been|has|have|had|do|does|did|can|could|may|might|must|shall|should|will|would|uses?|used|run|runs|keep|keeps|add|adds|remove|removes|prefer|prefers|avoid|avoids|ensure|ensures|check|checks|verify|verifies|update|updates|change|changes|set|sets|write|writes|read|reads|create|creates|move|moves|live|lives|store|stores|contain|contains|need|needs|require|requires|support|supports|allow|allows|provide|provides|make|makes|work|works|belong|belongs|apply|applies|follow|follows|call|calls|return|returns|handle|handles|own|owns|target|targets|cover|covers|default|defaults|install|installs|commit|commits|push|pushes|parse|parses|fetch|fetches|display|displays|replace|replaces|route|routes|invalidate|invalidates|propagate|propagates|refuse|refuses|fail|fails|stop|stops|deny|denies|enable|enables|disable|disables|skip|skips|validate|validates|hide|hides|show|shows|accept|accepts|render|renders|load|loads|link|links|resolve|resolves|detect|detects|convert|converts|copy|copies|reset|resets|trigger|triggers|launch|launches|open|opens|close|closes|start|starts|end|ends|expect|expects|preserve|preserves|merge|merges|split|splits|match|matches|score|scores|rank|ranks|select|selects|filter|filters|import|imports|export|exports|emit|emits|listen|listens|connect|connects|bundle|bundles|ship|ships|embed|embeds|download|downloads|upload|uploads|sign|signs|trust|trusts|decode|decodes|encode|encodes|belong|belongs)\b/i;
+
+// The reason a sentence is tied to the current session instead of the project.
+// Returns null for a plausible self-contained fact. This is deliberately
+// deterministic: it keeps working when embeddings are unavailable and catches
+// the highest-volume noise shapes (intent, progress, commands, questions).
+export function sessionBoundMemoryReason(value: string): string | null {
+  const text = stripMemoryMarkup(value)
+    .replace(/^(?:(?:[-*+]|\d+[.)])\s+)+/, "")
+    .trim();
+  if (!text) return "empty";
+  if (MEMORY_SESSION_INTENT_RE.test(text)) return "first-person narration";
+  if (MEMORY_SESSION_NARRATION_RE.test(text)) return "future intent";
+  if (MEMORY_SESSION_REQUEST_RE.test(text)) return "request to the agent";
+  if (MEMORY_SESSION_OBSERVATION_RE.test(text)) return "bug investigation";
+  if (MEMORY_SESSION_GOAL_RE.test(text)) return "task goal";
+  if (/\?\s*$/.test(text)) return "question";
+  if (MEMORY_SESSION_PROGRESS_START_RE.test(text)) return "status update";
+  // An imperative convention ("Never commit...", "Do not store...") can contain
+  // progress-shaped words; let the semantic gate separate it from a task
+  // request instead of dropping it here.
+  if (!MEMORY_SESSION_IMPERATIVE_RE.test(text) && MEMORY_SESSION_PROGRESS_RE.test(text)) {
+    return "progress or verification";
+  }
+  if (MEMORY_SESSION_OUTPUT_RE.test(text)) return "command or log output";
+  if (MEMORY_SESSION_HARDWARE_RE.test(text)) return "environment dump";
+  if (MEMORY_SESSION_PATH_START_RE.test(text)) return "path fragment";
+  if (/^\w[\w.-]*\s*(?:=|\+=|:=)/.test(text)) return "code assignment";
+  if (MEMORY_SESSION_CODE_RE.test(text)) return "code fragment";
+  if (MEMORY_SESSION_SHELL_RE.test(text)) return "shell fragment";
+  if (/[,;:]\s*$/.test(text)) return "sentence fragment";
+  if (!MEMORY_SESSION_VERB_RE.test(text) && !MEMORY_SESSION_IMPERATIVE_RE.test(text)) {
+    if (!/[.!?]\s*$/.test(text) || text.split(/\s+/).length < 6) return "not a sentence";
+  }
+  if (text.length < 30) return "too short";
+  return null;
+}
+
 // Loop detection: repeated calls whose outputs are near-identical are not
 // producing new information. Cosine output similarity replaces the old
 // classifier judgement; exact repeats are still caught deterministically.
@@ -1746,6 +2112,189 @@ export function isMemoryFactJunk(value: string): boolean {
   return false;
 }
 
+// Cheap ordering for the background capture pass. The semantic classifier is
+// the real judge; this only decides which plausible sentences survive the
+// per-pass embedding cap when a long batch produced more candidates than one
+// local request should carry.
+const MEMORY_DURABLE_CUE_RE =
+  /\b(?:must|never|always|requires?|defaults?|convention|architecture|module|depend(?:s|encies)?|supports?|because|instead of|only|prefers?|gotcha|root cause|ensure|avoid|do not|don't|environment|port|version|format|path|cache|config)\b/i;
+const MEMORY_SESSION_CUE_RE = /\b(?:today|currently|still|remaining|next|todo|session|this task|the change|the fix)\b/i;
+
+function memoryCandidatePriority(text: string): number {
+  let score = 0;
+  if (MEMORY_DURABLE_CUE_RE.test(text)) score += 2;
+  if (text.length >= 50 && text.length <= 320) score += 1;
+  if (MEMORY_SESSION_CUE_RE.test(text)) score -= 2;
+  return score;
+}
+
+// Extracts plausible fact sentences from captured prose. Headings, code fences,
+// list markers and hard-wrapped fragments are handled by splitMemorySentences;
+// session-bound narration is dropped before any embedding request.
+export function projectMemoryCandidates(text: string): string[] {
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const sentence of splitMemorySentences(text)) {
+    const fact = memoryFactText(sentence);
+    if (!fact || fact.length > MEMORY_FACT_MAX_CHARS) continue;
+    if (isMemoryFactJunk(fact) || sessionBoundMemoryReason(fact)) continue;
+    const key = normalizeMemoryLine(fact);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(fact);
+  }
+  return candidates
+    .map((fact) => ({ fact, priority: memoryCandidatePriority(fact) }))
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, MEMORY_DURABLE_MAX_CANDIDATES)
+    .map((entry) => entry.fact);
+}
+
+export interface MemoryDurabilityVerdict {
+  text: string;
+  keep: boolean;
+  reason: string;
+  category?: string;
+  keepScore: number;
+  dropScore: number;
+  margin: number;
+}
+
+export interface MemoryDurabilityResult {
+  facts: string[];
+  verdicts: MemoryDurabilityVerdict[];
+  // False means the embeddings endpoint could not score the candidate set; the
+  // caller must not treat the empty result as "nothing worth storing".
+  cacheable: boolean;
+}
+
+interface MemoryDurabilityExemplar {
+  category: string;
+  text: string;
+}
+
+const MEMORY_DURABILITY_EXEMPLARS: MemoryDurabilityExemplar[] = Object.entries(
+  MEMORY_DURABILITY_CATEGORIES,
+).flatMap(([category, definition]) =>
+  definition.examples.map((text) => ({ category, text })),
+);
+
+// Stable texts for the request-level prefetch. Warming them after the first
+// request's own semantic work keeps the first background capture or compaction
+// mirror from paying the full exemplar round-trip in the foreground.
+export function memoryDurabilityEmbeddingTexts(): string[] {
+  return MEMORY_DURABILITY_EXEMPLARS.map((entry) => entry.text);
+}
+
+// Applies the durable-memory policy to candidate facts. Lexical session-bound
+// shapes are rejected without spending an embedding; the rest are compared
+// with concrete durable/transient exemplars, and a fact is kept only when its
+// best durable category beats every transient category by the configured
+// margin. The result is fail-closed: an unavailable endpoint returns no facts
+// and `cacheable: false` so background capture can retry the same buffer.
+export async function filterDurableProjectFacts(
+  client: EmbeddingClient,
+  facts: string[],
+  options: { maxCandidates?: number } = {},
+): Promise<MemoryDurabilityResult> {
+  const verdicts: MemoryDurabilityVerdict[] = [];
+  const seen = new Set<string>();
+  const plausible: string[] = [];
+  for (const raw of facts) {
+    const text = memoryFactText(raw);
+    if (!text) continue;
+    const key = normalizeMemoryLine(text);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (isMemoryFactJunk(text)) {
+      verdicts.push({ text, keep: false, reason: "junk", keepScore: 0, dropScore: 0, margin: 0 });
+      continue;
+    }
+    const sessionBound = sessionBoundMemoryReason(text);
+    if (sessionBound) {
+      verdicts.push({ text, keep: false, reason: sessionBound, keepScore: 0, dropScore: 0, margin: 0 });
+      continue;
+    }
+    plausible.push(text);
+  }
+  if (plausible.length === 0) return { facts: [], verdicts, cacheable: true };
+
+  const maxCandidates = Math.max(1, Math.floor(options.maxCandidates ?? MEMORY_DURABLE_MAX_CANDIDATES));
+  const candidates = plausible
+    .map((text) => ({ text, priority: memoryCandidatePriority(text) }))
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, maxCandidates)
+    .map((entry) => entry.text);
+  const candidateSet = new Set(candidates);
+  for (const text of plausible) {
+    if (!candidateSet.has(text)) {
+      verdicts.push({ text, keep: false, reason: "candidate cap", keepScore: 0, dropScore: 0, margin: 0 });
+    }
+  }
+
+  const vectors = await client.embed(
+    [...memoryDurabilityEmbeddingTexts(), ...candidates],
+    { stable: (_text, index) => index < MEMORY_DURABILITY_EXEMPLARS.length, task: "classification" },
+  );
+  const exemplarVectors = vectors.slice(0, MEMORY_DURABILITY_EXEMPLARS.length);
+  const candidateVectors = vectors.slice(MEMORY_DURABILITY_EXEMPLARS.length);
+  if (exemplarVectors.some((vector) => !vector) || candidateVectors.some((vector) => !vector)) {
+    for (const text of candidates) {
+      verdicts.push({ text, keep: false, reason: "embeddings unavailable", keepScore: 0, dropScore: 0, margin: 0 });
+    }
+    return { facts: [], verdicts, cacheable: false };
+  }
+
+  const perCategory = new Map<string, number[]>();
+  MEMORY_DURABILITY_EXEMPLARS.forEach((entry, index) => {
+    const indexes = perCategory.get(entry.category) ?? [];
+    indexes.push(index);
+    perCategory.set(entry.category, indexes);
+  });
+
+  const kept: Array<{ text: string; score: number }> = [];
+  candidates.forEach((text, candidateIndex) => {
+    const vector = candidateVectors[candidateIndex] as number[];
+    const ranked = [...perCategory.entries()].map(([category, indexes]) => {
+      const similarities = indexes
+        .map((index) => {
+          const exemplar = exemplarVectors[index];
+          return exemplar ? cosineSimilarity(vector, exemplar) : -1;
+        })
+        .sort((a, b) => b - a);
+      const top = similarities.slice(0, 2);
+      return {
+        category,
+        keep: MEMORY_DURABILITY_CATEGORIES[category].keep,
+        score: top.reduce((sum, value) => sum + value, 0) / Math.max(1, top.length),
+      };
+    }).sort((a, b) => b.score - a.score);
+    const bestKeep = ranked.find((entry) => entry.keep);
+    const bestDrop = ranked.find((entry) => !entry.keep);
+    const keepScore = bestKeep?.score ?? 0;
+    const dropScore = bestDrop?.score ?? 0;
+    const margin = keepScore - dropScore;
+    const keep =
+      Boolean(bestKeep) &&
+      Boolean(bestDrop) &&
+      keepScore >= MEMORY_DURABLE_MIN_SCORE &&
+      margin >= MEMORY_DURABLE_MIN_MARGIN;
+    verdicts.push({
+      text,
+      keep,
+      reason: keep ? `keep:${bestKeep?.category}` : `drop:${bestDrop?.category}`,
+      category: keep ? bestKeep?.category : bestDrop?.category,
+      keepScore,
+      dropScore,
+      margin,
+    });
+    if (keep) kept.push({ text, score: keepScore });
+  });
+
+  kept.sort((a, b) => b.score - a.score);
+  return { facts: kept.map((entry) => entry.text), verdicts, cacheable: true };
+}
+
 // Reads the repository's guidance files from the root and the .ai/ directory.
 // The files are an optional layer: a missing or unreadable document simply
 // contributes no references and never blocks a memory write.
@@ -1778,9 +2327,10 @@ async function readProjectGuidanceUnits(root: string, dir: string): Promise<stri
   return [...units];
 }
 
-// Chooses the units an auto-heal should remove. Guidance copies and junk always
-// go; within the file, the most informative copy of a duplicate group is kept
-// (longest text, newer section on a tie), so healing never leaves the group
+// Chooses the units an auto-heal should remove. Guidance copies, junk shapes and
+// session-bound prose (first-person intent, progress reports, command output)
+// always go; within the file, the most informative copy of a duplicate group is
+// kept (longest text, newer section on a tie), so healing never leaves the group
 // without a fact or prefers a truncated copy.
 export function findRedundantMemoryUnits(units: MemoryUnit[], guidance: string[] = []): MemoryUnit[] {
   const scan = units.slice(-MEMORY_HEAL_MAX_UNITS);
@@ -1792,6 +2342,13 @@ export function findRedundantMemoryUnits(units: MemoryUnit[], guidance: string[]
   for (const unit of scan) {
     const text = unit.text.trim();
     if (isMemoryFactJunk(text)) {
+      removed.push(unit);
+      continue;
+    }
+    // Older versions captured session-bound prose (intent, progress reports,
+    // command output) as if it were durable project knowledge. The healer drops
+    // those deterministic shapes on the same pass that removes duplicates.
+    if (sessionBoundMemoryReason(text)) {
       removed.push(unit);
       continue;
     }
@@ -1851,10 +2408,11 @@ async function memoryHealSignature(file: string, root: string, dir: string): Pro
   return parts.join("|");
 }
 
-// Removes duplicates and non-fact noise from an existing .ai/LONGTERM.md. Runs
-// once per file/docs change (a stat-only check otherwise), so repositories that
-// used an older plugin heal automatically at startup without paying a scan on
-// every prompt. Failure is silent and leaves the file untouched.
+// Removes duplicates, session-bound noise and non-fact shapes from an existing
+// .ai/LONGTERM.md. Runs once per file/docs change (a stat-only check otherwise),
+// so repositories that used an older plugin heal automatically at startup
+// without paying a scan on every prompt. Failure is silent and leaves the file
+// untouched.
 export async function healProjectMemoryFile(root: string | undefined): Promise<number> {
   const dir = await projectAIDirectory(root);
   if (!dir || !root) return 0;
@@ -1874,7 +2432,7 @@ export async function healProjectMemoryFile(root: string | undefined): Promise<n
     if (next === existing) return 0;
     await writeFile(file, next);
     longTermCache.delete(file);
-    console.log(`[System One Memory]: Auto-healed ${duplicates.length} duplicate fact(s) in .ai/LONGTERM.md.`);
+    console.log(`[System One Memory]: Auto-healed ${duplicates.length} non-durable or duplicate fact(s) in .ai/LONGTERM.md.`);
     return duplicates.length;
   }).catch((error: any) => {
     console.warn(`[System One Memory]: Could not auto-heal .ai/LONGTERM.md (${error?.message ?? error}).`);
@@ -2450,30 +3008,46 @@ export async function captureProjectMemory(
 
   const pendingText = state.pending
     .map(({ msg }) => `[${String(msg.role).toUpperCase()}]: ${proseOfMessage(msg) || contentToText(msg.content)}`)
-    .join("\n")
+    .join("\n\n")
     .slice(0, 12_000);
   if (state.pending.length < MEMORY_CAPTURE_BATCH_MIN && pendingText.length < MEMORY_CAPTURE_BATCH_CHARS) {
     return 0;
   }
 
-  let digest: { lines: string[]; cacheable: boolean };
+  // Only durable project knowledge belongs in long-term memory. The compaction
+  // digest is deliberately broader (goal, files, pending work); that digest is
+  // still used for the session block, but it is no longer the memory extractor.
+  const candidates = projectMemoryCandidates(pendingText);
+  if (candidates.length === 0) {
+    const emptyKeys = state.pending.map((item) => item.key);
+    state.pending = [];
+    state.pendingKeys.clear();
+    for (const key of emptyKeys) state.captured.add(key);
+    return 0;
+  }
+
+  let evaluated: MemoryDurabilityResult;
   try {
-    digest = await buildHistoryDigest(client, pendingText);
+    evaluated = await filterDurableProjectFacts(client, candidates);
   } catch {
     return 0; // keep the buffer and retry on a later call
   }
-  if (!digest.cacheable) return 0; // embeddings unavailable: retry later
+  if (!evaluated.cacheable) return 0; // embeddings unavailable: retry later
 
   const keys = state.pending.map((item) => item.key);
   state.pending = [];
   state.pendingKeys.clear();
   for (const key of keys) state.captured.add(key);
 
-  if (digest.lines.length === 0) return 0;
-  const result = await appendProjectMemoryFacts(root, digest.lines, sessionID);
+  const durable = evaluated.facts.slice(0, MEMORY_DURABLE_MAX_FACTS_PER_PASS);
+  if (durable.length === 0) return 0;
+  const result = await appendProjectMemoryFacts(root, durable, sessionID);
   const written = result.added;
   if (written > 0) {
-    console.log(`[System One Memory]: Captured ${written} fact(s) from ${keys.length} session message(s).`);
+    console.log(
+      `[System One Memory]: Captured ${written} durable fact(s) from ${candidates.length} candidate(s) ` +
+        `across ${keys.length} session message(s).`,
+    );
   }
   return written;
 }
@@ -2559,7 +3133,7 @@ export async function captureUserPreferences(
 
   const pendingText = state.pending
     .map(({ msg }) => `[USER]: ${proseOfMessage(msg) || contentToText(msg.content)}`)
-    .join("\n")
+    .join("\n\n")
     .slice(0, 12_000);
   if (
     state.pending.length < USER_MEMORY_CAPTURE_BATCH_MIN &&

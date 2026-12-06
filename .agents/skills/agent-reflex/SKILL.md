@@ -92,9 +92,12 @@ no other provider reads the account credential.
   Follow-up prompts are not re-checked; a skill drops out once loaded.
 - **Long-term project memory** (with embeddings): in a repository with a
   `.ai/` directory, `.ai/LONGTERM.md` is created automatically and durable
-  facts are stored there as embedded Markdown chunks. Compaction folds old
-  turns into it, a background pass also summarizes long single-turn tool loops,
-  and `reflex_remember` appends an explicit fact. A stored fact that an explicit
+  facts are stored there as embedded Markdown chunks. A background pass extracts
+  durable facts from older turns through a lexical plus embedding durability
+  gate (session-bound narration, progress reports, command output, questions and
+  task state are rejected), the compaction mirror keeps only the durable digest
+  lines, and `reflex_remember` appends an explicit fact. Existing duplicates and
+  session-bound prose are auto-healed at startup. A stored fact that an explicit
   remember contradicts is removed when `memoryPrune` is on (embeddings narrow
   the candidates, update/negation language confirms), and `reflex_forget`
   removes any fact that is no longer applicable (by stored text, or by listing
@@ -187,8 +190,9 @@ the file. It defaults to `USER_REFLEX.md` in the system Documents directory.
 The endpoint must be OpenAI-compatible (`POST <baseURL>/embeddings` with
 `{ model, input }`). All semantic features fail open when it is unavailable.
 Repositories with a `.ai/` directory get `.ai/LONGTERM.md` created
-automatically; the user-preference file is created at its configured location,
-outside the project, and no other project files are written.
+automatically; only durable facts are captured automatically, and the
+user-preference file is created at its configured location, outside the project,
+and no other project files are written.
 
 If the decision model runs locally and reports a small context window, the
 plugin discovers it from `<baseURL>/models`; set the top-level `contextWindow`

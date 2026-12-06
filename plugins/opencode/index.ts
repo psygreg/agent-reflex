@@ -100,11 +100,13 @@ import {
   createEmbeddingClient,
   ensureProjectMemoryFile,
   ensureUserMemoryFile,
+  filterDurableProjectFacts,
   forgetProjectMemoryFact,
   forgetUserMemoryFact,
   healProjectMemoryFile,
   historyEmbeddingText,
   loopOutputSimilarity,
+  memoryDurabilityEmbeddingTexts,
   projectAIDirectory,
   projectMemoryEmbeddingTexts,
   rankHistoryMessages,
@@ -287,6 +289,10 @@ export default Plugin.define({
     // endpoint; discovery happens on first use, so a configured-but-down server
     // only fails the feature that needed it.
     const embeddings = config.embeddings ? createEmbeddingClient(config.embeddings) : null;
+    // The durable-memory exemplars are stable metadata used by background
+    // capture and the compaction mirror. Warm them once, after the first
+    // request's own semantic work, instead of paying the round-trip later.
+    let durabilityExemplarsWarmed = false;
     if (config.embeddings) {
       const features = [
         config.embeddings.toolRetrieval ? "tool retrieval" : null,
@@ -450,17 +456,6 @@ export default Plugin.define({
       }
       if (isNewUserRequest && config.embeddings?.userMemory) {
         await ensureUserMemoryFile(config.embeddings);
-      }
-      const compactionWillRun = isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES;
-      if (!compactionWillRun && config.embeddings?.memory && embeddings) {
-        scheduleProjectMemoryCapture(
-          config,
-          embeddings,
-          projectDirectory,
-          event.sessionID,
-          messages,
-          historyFoldBySession.get(event.sessionID)?.folded,
-        );
       }
       // User preferences are independent of compaction and of the project:
       // the pass reads only the user's own turns and writes to the fixed
@@ -731,6 +726,30 @@ export default Plugin.define({
           skillScoresPromise ?? Promise.resolve(null),
         ]);
 
+      // Start warming the durable-memory exemplar vectors only after this
+      // request's own semantic work has been requested, so the prefetch cannot
+      // queue ahead of the retrieval the model is waiting for. Best-effort:
+      // failures are already swallowed by the client's cooldown.
+      if (config.embeddings?.memory && wantsProjectMemory && embeddings && !durabilityExemplarsWarmed) {
+        durabilityExemplarsWarmed = true;
+        embeddings.prefetch(memoryDurabilityEmbeddingTexts(), { stable: true, task: "classification" });
+      }
+
+      // Capture runs after this request's retrieval work has been requested, so
+      // its exemplar/candidate embeddings cannot queue ahead of the memory the
+      // model is waiting for. It stays background-only and never blocks the call.
+      const compactionWillRun = isNewUserRequest && messages.length > COMPACT_MIN_MESSAGES;
+      if (!compactionWillRun && config.embeddings?.memory && embeddings) {
+        scheduleProjectMemoryCapture(
+          config,
+          embeddings,
+          projectDirectory,
+          event.sessionID,
+          messages,
+          historyFoldBySession.get(event.sessionID)?.folded,
+        );
+      }
+
       if (complexity) {
         decisionCache.complexityResolved = true;
         decisionCache.complexityLevel = complexity.level;
@@ -917,15 +936,24 @@ export default Plugin.define({
         fold.lines = mergeHistoryBlock(fold.lines, newLines);
 
         // Folded facts are the session's durable summary: with project memory
-        // enabled, mirror the newly extracted lines into .ai/LONGTERM.md so the
-        // next sessions can retrieve them. Only a pass that actually answered
-        // writes; a failed fold keeps the buffer for a later retry.
-        if (foldAnswered && newLines.length > 0 && config.embeddings?.memory) {
-          try {
-            await appendProjectMemoryFacts(ctx.location?.directory, newLines, event.sessionID);
-          } catch (error: any) {
-            console.warn(`[System One Memory]: Could not update .ai/LONGTERM.md (${error?.message ?? error}).`);
-          }
+        // enabled, mirror the durable lines into .ai/LONGTERM.md so the next
+        // sessions can retrieve them. The session digest intentionally keeps
+        // transient task state (goal, files, pending work); long-term memory
+        // does not, so the mirror runs through the durable-fact gate first. It
+        // is best-effort and does not delay the model call: a cold exemplar set
+        // can take a few seconds on a local endpoint.
+        if (foldAnswered && newLines.length > 0 && config.embeddings?.memory && embeddings) {
+          const memoryRoot = ctx.location?.directory;
+          const sessionID = event.sessionID;
+          void filterDurableProjectFacts(embeddings, newLines)
+            .then(async (durable) => {
+              if (durable.cacheable && durable.facts.length > 0) {
+                await appendProjectMemoryFacts(memoryRoot, durable.facts, sessionID);
+              }
+            })
+            .catch((error: any) => {
+              console.warn(`[System One Memory]: Could not update .ai/LONGTERM.md (${error?.message ?? error}).`);
+            });
         }
 
         const compacted: any[] = [];
