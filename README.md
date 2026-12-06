@@ -184,8 +184,11 @@ memory and is cleared when OpenCode restarts.
 ### Decision context window
 
 The decision model no longer receives history excerpts or skill catalogs, so
-its prompts are small: a command, a thought, or a batch of independent safety
-checks. They are still fitted to the model's window before every request:
+its prompts are small: a command, a thought, or one independent safety check.
+Each check keeps its own top-level `state` in a dedicated request (packing
+independent states into question instructions changes the model's input and can
+flip a verdict), and they are still fitted to the model's window before every
+request:
 
 - `decision.contextWindow` (tokens) sets the window explicitly.
 - When omitted, a local/LAN endpoint is probed once at `<baseURL>/models` for
@@ -197,6 +200,13 @@ checks. They are still fitted to the model's window before every request:
   estimated at 3 characters per token, sets are split by the 4-question cap and
   by serialized request size, and any single oversized state or question is
   truncated while keeping both ends of the text.
+
+Current decision GGUFs (Julia-1/Laya and d1) are non-causal decision heads.
+llama.cpp scores them from one full-attention pass, so there is no
+autoregressive K/V cache in the answer path and `-ctk`/`-ctv` cache quantization
+does not change `/systemone` answers. The plugin still isolates each decision in
+its own request, so a future causal decision backend cannot leak cached state
+between independent checks.
 
 ### OpenCode support
 

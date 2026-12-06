@@ -9,11 +9,12 @@ import type { EffortLevel, SystemOneConfig } from "./provider";
 import { sharedInferenceGate } from "./runtime";
 
 export const REQUEST_TIMEOUT_MS = 20_000;
-// A decision request carries one question per independent check. Four keeps a
-// merged batch small enough that a laptop decision server never has to hold a
-// large multi-question pass in memory; larger sets are split into more requests.
+// A single HTTP request may carry a small set of typed questions for a caller
+// that genuinely shares one state. Independent safety/confidence checks are
+// never packed together (see createSystemOneDecisionClient): four keeps a
+// shared-state request small enough for a laptop decision server, and larger
+// sets are split.
 export const SYSTEMONE_MAX_BATCH_QUESTIONS = 4;
-export const SYSTEMONE_DECISION_BATCH_WINDOW_MS = 12;
 export const COMPACT_SCORE_MAX_CHARS = 4_000;
 
 // ---- CLASSIFIER CONTEXT-WINDOW BUDGET ----
@@ -665,78 +666,27 @@ export async function askSystemOneManyChunked(
   return askSystemOneMany(config, state, questionsById);
 }
 
-// Coalesce independent typed checks that arrive together from parallel tool
-// executions (permissions and confidence). Each item keeps its own state in its
-// question instructions while the request is shared, so distinct decisions are
-// still answered independently. Sequential checks run one request each.
-export function createSystemOneDecisionBatcher(config: SystemOneConfig): SystemOneAsk {
-  const pending: Array<{
-    state: string;
-    questions: Record<string, SystemOneQuestion>;
-    resolve: (answers: Record<string, SystemOneAnswer> | null) => void;
-  }> = [];
-  let flushTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const scheduleFlush = () => {
-    if (flushTimer) return;
-    flushTimer = setTimeout(() => {
-      flushTimer = undefined;
-      void flush();
-    }, SYSTEMONE_DECISION_BATCH_WINDOW_MS);
-  };
-
-  const flush = async () => {
-    const batch = pending.splice(0, pending.length);
-    if (batch.length === 0) return;
-
-    if (batch.length === 1) {
-      const item = batch[0];
-      if (!item) return;
-      try {
-        const answers = await askSystemOneQuestions(config, item.state, item.questions);
-        item.resolve(Object.keys(answers).length > 0 ? answers : null);
-      } catch {
-        item.resolve(null);
-      }
-    } else {
-      const merged: Record<string, SystemOneQuestion> = {};
-      const owners: Array<{ item: (typeof batch)[number]; prefix: string }> = [];
-      batch.forEach((item, index) => {
-        const prefix = `parallel_${index}_`;
-        owners.push({ item, prefix });
-        for (const [id, question] of Object.entries(item.questions)) {
-          merged[`${prefix}${id}`] = {
-            ...question,
-            instructions: `Decision-specific context:\n${item.state}\n\nQuestion:\n${question.instructions}`,
-          };
-        }
-      });
-      try {
-        const answers = await askSystemOneQuestions(
-          config,
-          "Evaluate each independent item using only the context embedded in that item's question. Answer each one separately.",
-          merged,
-        );
-        for (const { item, prefix } of owners) {
-          const subset: Record<string, SystemOneAnswer> = {};
-          for (const id of Object.keys(item.questions)) {
-            const answer = answers[`${prefix}${id}`];
-            if (answer) subset[id] = answer;
-          }
-          item.resolve(Object.keys(subset).length > 0 ? subset : null);
-        }
-      } catch {
-        batch.forEach((item) => item.resolve(null));
-      }
+// Cache-faithful decision client for the safety and confidence checks.
+//
+// Independent checks must never share a request. A decision model reads the
+// command/plan from the request's top-level `state`; packing several items into
+// one prompt moves each state into the question instructions, which changes the
+// input the model was trained on. Measured on the bundled Julia-1 decision
+// model, that rewriting drove a benign `nohup ssh ...` command from a 0.28
+// danger score (allow) to a confirmed block. Separate requests also keep each
+// answer independent of the server's slot/KV-cache state, so a quantized cache
+// cannot leak one decision's context into another. The shared inference gate
+// still serializes local checks, so this costs latency only when checks truly
+// arrive in parallel.
+export function createSystemOneDecisionClient(config: SystemOneConfig): SystemOneAsk {
+  return async (state, questions) => {
+    try {
+      const answers = await askSystemOneQuestions(config, state, questions);
+      return Object.keys(answers).length > 0 ? answers : null;
+    } catch {
+      return null;
     }
-
-    if (pending.length > 0) scheduleFlush();
   };
-
-  return (state, questions) => new Promise((resolve) => {
-    pending.push({ state, questions, resolve });
-    scheduleFlush();
-  });
 }
 
 // Incremental long-term fold state per session (see COMPACT_FOLD_BATCH_MIN).

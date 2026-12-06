@@ -48,7 +48,7 @@ import {
   contentToText,
   createDangerScoreCache,
   createRequestDecisionCache,
-  createSystemOneDecisionBatcher,
+  createSystemOneDecisionClient,
   dropOrphanToolParts,
   findExactLoop,
   findLoopCandidate,
@@ -359,7 +359,7 @@ export default Plugin.define({
     }
 
     console.log(`[System One Orchestrator]: Initialized (${config.model} @ ${config.baseURL}), monitoring context...`);
-    const askSystemOneQueued = createSystemOneDecisionBatcher(config);
+    const askSystemOneQueued = createSystemOneDecisionClient(config);
     // Exact shell-command verdicts are shared between the permission guardrail
     // and reflex_run. Repeated commands in a test/build loop skip the classifier.
     const commandDangerScore = createDangerScoreCache((command) =>
