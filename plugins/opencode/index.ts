@@ -1,18 +1,14 @@
 import { Plugin } from "@opencode/plugin";
 
 import {
-  applyEffortToRequest,
   createOpenCodeGoTokenProvider,
-  detectBackend,
-  hasUserEffortOverride,
   isAutoModelSelection,
   isLocalHost,
-  LEVEL_REQUEST,
   OPENCODE_GO_DEFAULT_DECISION_MODEL,
   resolveConfig,
   resolveOpenCodeGoModel,
 } from "./provider";
-import type { EffortLevel, EmbeddingsConfig } from "./provider";
+import type { EmbeddingsConfig } from "./provider";
 import { configureInferenceGate } from "./runtime";
 import {
   COMPACT_FOLD_BATCH_CHARS,
@@ -97,8 +93,6 @@ import {
   appendUserMemoryFacts,
   applySemanticToolExposure,
   buildHistoryDigest,
-  classifyComplexitySemantically,
-  complexityEmbeddingTexts,
   cosineSimilarity,
   createEmbeddingClient,
   ensureProjectMemoryFile,
@@ -306,19 +300,13 @@ export default Plugin.define({
       );
     }
 
-    // DEPRECATED options, accepted for compatibility and ignored:
+    // DEPRECATED option, accepted for compatibility and ignored:
     // - "protocol": the classifier is always asked through the System One shape
     //   (model, state, questions) at <baseURL>/systemone, since System One
     //   models return typed decisions, never text.
-    // - "primaryBackend": the effort dialect is detected per request from the
-    //   model actually being requested, so every model gets its own effort
-    //   fields automatically.
     const deprecated = ctx.options ?? {};
     if ("protocol" in deprecated) {
       console.warn("[System One Orchestrator]: The 'protocol' option is deprecated and has no effect. The classifier is always asked through the System One endpoint (<baseURL>/systemone).");
-    }
-    if ("primaryBackend" in deprecated) {
-      console.warn("[System One Orchestrator]: The 'primaryBackend' option is deprecated and has no effect. Effort control is now automatic for every model that supports it.");
     }
 
     const tinyEnhancerEnabled = config.tinyEnhancer;
@@ -371,9 +359,6 @@ export default Plugin.define({
       scoreCommandDanger(config, command, askSystemOneQueued),
     );
 
-    // Estado por sessão: complexidade da tarefa atual
-    const levelBySession = new Map<string, EffortLevel>();
-    const dynamicEffortBySession = new Map<string, boolean>();
     const requestDecisionsBySession = new Map<string, RequestDecisionCache>();
     // Latest user request text per session. The confidence tool grounds its
     // judgement in this task instead of evaluating a plan in isolation.
@@ -461,9 +446,6 @@ export default Plugin.define({
     // Runs before every model call of the agent loop.
     // ==========================================
     await ctx.session.hook("context", async (event) => {
-      const userEffortOverride = hasUserEffortOverride(event.model, event.options);
-      dynamicEffortBySession.set(event.sessionID, !userEffortOverride);
-
       const messages = event.messages || [];
       if (messages.length < 1) return;
 
@@ -484,7 +466,7 @@ export default Plugin.define({
           tinyAnnouncedModels.add(announcement);
           console.log(
             `[Tiny Enhancer]: Active for local model ${event.model?.id ?? "(unknown)"} ` +
-              `(context ${tinyTarget.contextWindow}, keep ${tinyPlan.keepRecent.medium} recent, ` +
+              `(context ${tinyTarget.contextWindow}, keep ${tinyPlan.keepRecent} recent, ` +
               `compaction every ${tinyPlan.minMessages} messages).`,
           );
         }
@@ -504,14 +486,13 @@ export default Plugin.define({
       }
       let decisionCache = promptKey ? requestDecisionsBySession.get(event.sessionID) : undefined;
       // True exactly for the first model call of a user request. Request-level
-      // semantic decisions (complexity, tool selection, memory retrieval, skill
-      // matching) are computed once here. Compaction is deliberately NOT gated
-      // on this flag: OpenCode V2 rebuilds `event.messages` from the session
-      // store for every model call, so a compacted list produced on the first
-      // call is not carried into tool continuations.
+      // semantic decisions (tool selection, memory retrieval, skill matching)
+      // are computed once here. Compaction is deliberately NOT gated on this
+      // flag: OpenCode V2 rebuilds `event.messages` from the session store for
+      // every model call, so a compacted list produced on the first call is
+      // not carried into tool continuations.
       let isNewUserRequest = false;
       if (promptKey && (!decisionCache || decisionCache.promptKey !== promptKey)) {
-        if (decisionCache) levelBySession.delete(event.sessionID);
         decisionCache = createRequestDecisionCache(promptKey);
         requestDecisionsBySession.set(event.sessionID, decisionCache);
         isNewUserRequest = true;
@@ -595,16 +576,15 @@ export default Plugin.define({
       }
       const availableTools = availableToolsBySession.get(event.sessionID);
 
-      // Every request-level decision is now an embedding operation: complexity,
-      // tool retrieval, history relevance and skill matching all compare the
-      // same semantic query against their own candidate sets. The work starts
-      // here and is awaited below; each feature fails open on its own when the
+      // Every request-level decision is now an embedding operation: tool
+      // retrieval, history relevance and skill matching all compare the same
+      // semantic query against their own candidate sets. The work starts here
+      // and is awaited below; each feature fails open on its own when the
       // embeddings endpoint is unavailable.
       //
-      // Prefer the latest user prompt: appending recent assistant prose dilutes
-      // complexity classification and adds unrelated tool/skill vocabulary.
-      // Short follow-ups ("continue", "fix it") still fall back to the recent
-      // prose context so their meaning is not lost.
+      // Prefer the latest user prompt: appending recent assistant prose adds
+      // unrelated tool/skill vocabulary. Short follow-ups ("continue", "fix it")
+      // still fall back to the recent prose context so their meaning is not lost.
       const recentQuery = recentProseContext(messages) || userPrompt0;
       const requestQuery = userPrompt0.trim().length >= 24 ? userPrompt0 : recentQuery;
       const exposurePlan = planToolExposure(
@@ -632,7 +612,7 @@ export default Plugin.define({
       const compactMinMessages = tinyPlan?.minMessages ?? COMPACT_MIN_MESSAGES;
       const compactionEligible = messages.length > compactMinMessages;
       const historyToScore = compactionEligible
-        ? messages.slice(0, -(tinyPlan?.keepRecent.simple ?? COMPACT_KEEP_RECENT.simple))
+        ? messages.slice(0, -(tinyPlan?.keepRecent ?? COMPACT_KEEP_RECENT))
         : [];
       const historyToRank: any[] = [];
       for (const message of historyToScore) {
@@ -646,12 +626,13 @@ export default Plugin.define({
       // The catalog is read on the INITIAL prompt of a conversation only (a
       // local GET; skills listed for this location), skills the model already
       // loaded are skipped, and scores come from the embeddings model comparing
-      // the task with each skill description.
+      // the task with each skill description. Suggestions always use the
+      // high-level policy (score every skill, suggest every candidate above
+      // threshold); there is no cheap reduced tier.
       const skillSuggestionScores = new Map<string, number>();
       const skillSuggestionDescriptions = new Map<string, string | undefined>();
       const skillCheckEligible =
         isNewUserRequest &&
-        config.embeddings?.skillSuggestions === "auto" &&
         event.tools?.[SKILL_TOOL] &&
         typeof (ctx.skill as any)?.list === "function" &&
         !skillCheckedOnceBySession.has(event.sessionID);
@@ -675,13 +656,6 @@ export default Plugin.define({
         }
       }
 
-      const wantsComplexity = Boolean(
-        isNewUserRequest &&
-        !decisionCache.complexityResolved &&
-        embeddings &&
-        requestQuery.trim() &&
-        !userPrompt0.includes("[object Object]"),
-      );
       const wantsToolSelection = Boolean(
         semanticToolRetrieval &&
         embeddings &&
@@ -716,7 +690,7 @@ export default Plugin.define({
         isNewUserRequest &&
         embeddings &&
         requestQuery.trim() &&
-        (wantsComplexity || wantsToolSelection || wantsProjectMemory || wantsUserMemory || wantsHistory || wantsSkills)
+        (wantsToolSelection || wantsProjectMemory || wantsUserMemory || wantsHistory || wantsSkills)
       ) {
         const prefetchTexts: string[] = [];
         const prefetchStable: boolean[] = [];
@@ -738,7 +712,6 @@ export default Plugin.define({
         };
 
         addPrefetch([requestQuery], false, "search", "query");
-        if (wantsComplexity) addPrefetch(complexityEmbeddingTexts(), true, "classification");
         if (wantsToolSelection && exposurePlan) {
           addPrefetch(
             exposurePlan.candidates.map((name) => toolEmbeddingDocument(name, event.tools ?? {})),
@@ -775,11 +748,6 @@ export default Plugin.define({
           });
         }
       }
-
-      const complexityPromise =
-        wantsComplexity && embeddings
-          ? classifyComplexitySemantically(embeddings, requestQuery).catch(() => null)
-          : null;
 
       const semanticSelectionPromise =
         wantsToolSelection && embeddings && exposurePlan
@@ -826,7 +794,6 @@ export default Plugin.define({
 
       // ---- AWAIT THE PARALLEL SEMANTIC WORK ----
       const [
-        complexity,
         selection,
         memoryBlockValue,
         userMemoryBlockValue,
@@ -834,7 +801,6 @@ export default Plugin.define({
         skillScores,
         tinyTaskClassification,
       ] = await Promise.all([
-        complexityPromise ?? Promise.resolve(null),
         semanticSelectionPromise ?? Promise.resolve(null),
         memoryPromise ?? Promise.resolve(null),
         userMemoryPromise ?? Promise.resolve(null),
@@ -890,22 +856,6 @@ export default Plugin.define({
         );
       }
 
-      if (complexity) {
-        decisionCache.complexityResolved = true;
-        decisionCache.complexityLevel = complexity.level;
-        decisionCache.complexityConfidence = complexity.confidence;
-      } else if (
-        isNewUserRequest &&
-        !decisionCache.complexityResolved &&
-        (!embeddings || !requestQuery.trim() || userPrompt0.includes("[object Object]"))
-      ) {
-        // No embeddings configured (or no usable prompt): keep the default and
-        // stop retrying. A temporary embeddings failure stays unresolved so the
-        // next user request tries again.
-        decisionCache.complexityResolved = true;
-        decisionCache.complexityLevel = null;
-      }
-
       if (selection) {
         decisionCache.toolSemanticResolved = true;
         decisionCache.toolSemanticScores = selection.scores;
@@ -957,11 +907,10 @@ export default Plugin.define({
 
       if (promptKey) requestDecisionsBySession.set(event.sessionID, decisionCache);
 
-      const level: EffortLevel = decisionCache.complexityLevel ?? "medium";
-
       // ---- SUB-ROUTINE A: DECISION-DRIVEN HISTORY COMPACTION ----
-      // Keeps the most recent messages verbatim (keep window sized by the level),
-      // keeps a bounded set of high-relevance older messages verbatim as prose
+      // Keeps the most recent messages verbatim (the fixed 40-message keep
+      // window, or the tiny enhancer's context-sized plan), keeps a bounded set
+      // of high-relevance older messages verbatim as prose
       // alone (tool plumbing and reasoning stripped from the copies), discards
       // the structural tail outright, and folds the remaining older messages
       // into the per-session long-term block so their detail is compressed
@@ -974,7 +923,7 @@ export default Plugin.define({
       // per-session score cache and fold state mean each message is embedded
       // once and summarized once, no matter how many tool rounds replay it.
       if (compactionEligible) {
-        const keepRecent = tinyPlan ? tinyPlan.keepRecent[level] : COMPACT_KEEP_RECENT[level];
+        const keepRecent = tinyPlan ? tinyPlan.keepRecent : COMPACT_KEEP_RECENT;
         const maxPreserved = tinyPlan?.maxPreserved ?? COMPACT_MAX_PRESERVED;
         const distantPast = messages.slice(0, -keepRecent);
         const recentPast = messages.slice(-keepRecent);
@@ -1162,36 +1111,15 @@ export default Plugin.define({
         );
       }
 
-      // ---- SUB-ROUTINE B: PRE-EVALUATION AND COMPLEXITY INJECTION ----
-      // Uses the cached request-level classification to set maxTokens and suggest
-      // the confidence tool on medium/high tasks. Tool continuations reuse it.
-      if (decisionCache.complexityLevel !== null) {
-        levelBySession.set(event.sessionID, level);
-        if (!userEffortOverride) {
-          // Clamp the level cap to opencode's pre-filled model-aware default
-          // (model catalog output limit, fitted to the room the prompt leaves),
-          // so a level cap never exceeds what the model can actually emit.
-          const wanted = LEVEL_REQUEST[level].maxTokens;
-          const cap = event.options.maxTokens;
-          event.options.maxTokens =
-            typeof cap === "number" && cap > 0 ? Math.min(wanted, cap) : wanted;
-        }
-
-        const margin = (decisionCache.complexityConfidence ?? 0).toFixed(3);
-        if (level === "simple") {
-          console.log(`[System One]: Simple task (embedding margin ${margin}). Optimizing for speed.`);
-        } else {
-          console.log(`[System One]: ${level} complexity (embedding margin ${margin}). Optimizing for deep thinking.`);
-          // Suggest the confidence check only on the request's first model call.
-          // Tool continuations already saw the note; repeating it spends tokens
-          // and can push the model toward redundant confidence-tool calls.
-          if (isNewUserRequest) {
-            event.system.push({
-              type: "text",
-              text: `This is a ${level} complexity task. Before committing to a solution, consider calling the ${CONFIDENCE_TOOL} tool with your current plan and follow its verdict.`,
-            });
-          }
-        }
+      // ---- SUB-ROUTINE B1: CONFIDENCE NUDGE ----
+      // Suggest the confidence check on the request's first model call. Tool
+      // continuations already saw the note in their transcript; repeating it
+      // spends tokens and can push the model toward redundant checks.
+      if (isNewUserRequest) {
+        event.system.push({
+          type: "text",
+          text: `Before committing to a solution, consider calling the ${CONFIDENCE_TOOL} tool with your current plan and follow its verdict.`,
+        });
       }
 
       // ---- SUB-ROUTINE B2: SKILL SUGGESTION INJECTION ----
@@ -1334,60 +1262,19 @@ export default Plugin.define({
     // ==========================================
     // TINY ENHANCER ENDPOINT TRACKING
     // Providers normally expose their base URL in provider metadata, but a
-    // provider that hides it is classified from the real request URL. This
-    // runs for every primary request, even when effort rewriting is skipped.
+    // provider that hides it is classified from the real request URL.
     // ==========================================
     if (tinyEnhancerEnabled) {
       await ctx.session.hook("model.request", (event) => {
         if (event.kind !== "primary") return;
         noteTinyModelEndpoint(event.model, event.baseURL);
       });
-    }
 
-    // ==========================================
-    // HOOK 2: EFFORT ON EVERY PRIMARY REQUEST
-    // Applies the session's level to each request body, including tool continuations,
-    // unless the agent has an explicit non-default effort/variant setting.
-    // The dialect is detected per request from the model actually being requested
-    // (event.model), so every model gets only the fields its own API accepts —
-    // including when one gateway (OpenCode Go) proxies many models on one server.
-    // Requests that speak none of the supported dialects stay untouched.
-    // ==========================================
-    await ctx.session.hook("http.request", async (event) => {
-      if (event.kind !== "primary") return;
-      if (tinyEnhancerEnabled) noteTinyModelEndpoint(event.model, event.request.url);
-      if (dynamicEffortBySession.get(event.sessionID) !== true) return;
-      const level = levelBySession.get(event.sessionID);
-      if (!level) return;
-
-      let body: any;
-      try {
-        body = JSON.parse(await event.request.clone().text());
-      } catch {
-        return;
-      }
-
-      const dialect = detectBackend(event.model, body, event.request.url);
-      if (!dialect) return;
-
-      try {
-        if (!(await applyEffortToRequest(body, level, event.request.url, dialect))) return;
-      } catch (error: any) {
-        // The effort rewrite must never fail the primary request. A rejection by the
-        // remote API cannot be caught here, which is why a request is only rewritten
-        // after its dialect was confirmed.
-        console.warn(`[Effort Warning]: Skipped effort rewrite for ${event.request.url}: ${error.message}`);
-        return;
-      }
-
-      const headers = new Headers(event.request.headers);
-      headers.delete("content-length");
-      event.request = new Request(event.request.url, {
-        method: event.request.method,
-        headers,
-        body: JSON.stringify(body),
+      await ctx.session.hook("http.request", (event) => {
+        if (event.kind !== "primary") return;
+        noteTinyModelEndpoint(event.model, event.request.url);
       });
-    });
+    }
 
     // ==========================================
     // DEBUG: LOG OUTGOING REQUEST BODY (enable with "debugLog" option)

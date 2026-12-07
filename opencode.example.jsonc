@@ -77,8 +77,8 @@
     //                  tool set with embeddings; "all" keeps every schema
     //   toolRetrieval (true), toolTopK (8), toolMinScore (0.2)
     //   skillSuggestions / skills
-    //                  "auto" (default) suggests matching skills from the
-    //                  opening prompt; "off" disables it
+    //                  accepted for compatibility and ignored; skill
+    //                  suggestions always use the full suggest policy
     //   memory (true), memoryTopK (4), memoryMinScore (0.3),
     //   memoryPrune (true; remove facts an explicit reflex_remember
     //   supersedes, confirmed by update or negation language)
@@ -91,7 +91,7 @@
     //   tools is unset; an explicit "tools": "all" still keeps every schema.
 
     // Local decision model plus the local embeddings endpoint that drives
-    // orchestration: complexity, tool retrieval, history compaction, skill
+    // orchestration: tool retrieval, history compaction, skill
     // suggestions, loop detection, .ai/LONGTERM.md project memory, cross-project
     // USER_REFLEX.md user-preference memory, the semantic_search tool and (when
     // "cache": true) the semantic answer cache.
@@ -272,14 +272,5 @@
     //     }
     //   }
     // }
-
-    // Effort control is automatic for the main agent model: every model that
-    // supports it gets effort written in its own dialect. Local llama.cpp or
-    // Ollama gets top-level reasoning_effort (llama.cpp additionally
-    // chat_template_kwargs.enable_thinking); LM Studio stays untouched; Z.ai GLM
-    // uses thinking.type + reasoning_effort (OpenCode Go uses reasoning_effort
-    // alone); OpenAI GPT uses reasoning.effort / reasoning_effort; Gemini, Qwen,
-    // Kimi, Grok and MiniMax each use their own fields. Multimodel setups work
-    // without extra options because the dialect is detected per request.
   ]
 }

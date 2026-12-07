@@ -5,7 +5,7 @@
 // loop fingerprints, edit-check parsers and reflex_run dispatch helpers.
 
 import { isLocalHost, systemOneHeaders } from "./provider";
-import type { EffortLevel, SystemOneConfig } from "./provider";
+import type { SystemOneConfig } from "./provider";
 import { sharedInferenceGate } from "./runtime";
 
 export const REQUEST_TIMEOUT_MS = 20_000;
@@ -334,9 +334,9 @@ function fitSystemOneRequest(
 }
 
 // ---- HISTORY COMPACTION (embedding-driven) ----
-// Compaction keeps the most recent messages verbatim (the keep window, sized by
-// complexity level so a task in flight never loses its working context), keeps a
-// bounded set of high-relevance older messages verbatim, and turns the remaining
+// Compaction keeps the most recent messages verbatim (a fixed keep window so a
+// task in flight never loses its working context), keeps a bounded set of
+// high-relevance older messages verbatim, and turns the remaining
 // older messages into one structured digest instead of discarding their detail.
 // Relevance and digest extraction are embedding operations in embed.ts; nothing
 // depends on a classifier or a free-text generation call. Structural content —
@@ -349,9 +349,10 @@ function fitSystemOneRequest(
 // delta pass per fold instead of re-summarizing its whole dropped tail on every
 // user request.
 //
-// Keep-window (most recent messages always kept verbatim) per complexity level.
-// High-complexity work has the most moving parts, so it keeps the most context.
-export const COMPACT_KEEP_RECENT: Record<EffortLevel, number> = { simple: 12, medium: 26, high: 40 };
+// Keep-window: the most recent messages always stay verbatim. Every request
+// uses the same generous window; a shorter one saved little and could drop
+// context mid-task.
+export const COMPACT_KEEP_RECENT = 40;
 
 // Trigger only when the history is meaningfully longer than the keep window.
 export const COMPACT_MIN_MESSAGES = 48;
@@ -3878,12 +3879,6 @@ export interface ToolExposurePlan {
 
 export interface RequestDecisionCache {
   promptKey: string;
-  complexityResolved: boolean;
-  // Level chosen by the embedding classifier for this user request, or null
-  // when no answer was available (the request then stays at medium).
-  complexityLevel: EffortLevel | null;
-  // Similarity margin behind the level, for logs only.
-  complexityConfidence: number | null;
   // Semantic tool retrieval verdicts for this user request. `scores` is kept
   // for continuations; `failed` means the embeddings endpoint was unavailable
   // and every tool must stay exposed for the request.
@@ -3905,9 +3900,6 @@ export interface RequestDecisionCache {
 export function createRequestDecisionCache(promptKey: string): RequestDecisionCache {
   return {
     promptKey,
-    complexityResolved: false,
-    complexityLevel: null,
-    complexityConfidence: null,
     toolSemanticResolved: false,
     toolSemanticScores: null,
     toolSemanticKeep: new Set(),

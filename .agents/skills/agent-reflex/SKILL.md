@@ -6,7 +6,7 @@ description: Brief on the agent-reflex plugin's capabilities and the options tha
 # agent-reflex plugin
 
 An OpenCode plugin that puts an embeddings model in the agent loop for
-orchestration (complexity, tool exposure, compaction, skills, memory, search,
+orchestration (tool exposure, compaction, skills, memory, search,
 loop detection) and keeps a System One decision model for command-risk
 guarantees and confidence checks. This skill briefs the user on its capabilities
 and explains how to configure it. It does not install anything itself.
@@ -108,8 +108,9 @@ availability can change; the automatic selection reads the live catalog.
 
 Feature switches and defaults inside `embeddings`: `tools` / `toolExposure`
 (`auto` when tool retrieval is on, otherwise `all`), `toolRetrieval` (`true`),
-`toolTopK` (`8`), `toolMinScore` (`0.2`), `skillSuggestions` / `skills`
-(`auto`), `memory` (`true`), `memoryTopK` (`4`), `memoryMinScore` (`0.3`),
+`toolTopK` (`8`), `toolMinScore` (`0.2`), skill suggestions always use the
+full `suggest` policy (`skillSuggestions` / `skills` are accepted but
+ignored), `memory` (`true`), `memoryTopK` (`4`), `memoryMinScore` (`0.3`),
 `memoryPrune` (`true`), `userMemory` (`true`), `userMemoryPath` (defaults to
 `USER_REFLEX.md` in the system Documents directory), `userMemoryTopK` (`4`),
 `userMemoryMinScore` (`0.3`), `search` (`true`), `cache` (`false`),
@@ -122,7 +123,7 @@ remote).
 The plugin uses two local or remote models:
 
 - An OpenAI-compatible **embeddings endpoint** (`POST <baseURL>/embeddings`,
-  `{ model, input }`) drives orchestration: complexity, tool retrieval, history
+  `{ model, input }`) drives orchestration: tool retrieval, history
   compaction, skill suggestions, loop detection, memory, semantic search and
   the answer cache.
 - A **System One decision model** at `<baseURL>/systemone` is kept for the
@@ -147,22 +148,17 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 
 ## Capabilities (brief the user with this)
 
-- **Embedding-driven complexity**: the request is compared with simple/medium/
-  high coding-request exemplars; a tier must win by a clear margin or the
-  request stays medium. The level sets `maxTokens` and (when the agent has no
-  explicit variant/effort setting) writes reasoning effort in the dialect the
-  requested model actually speaks. Medium/high prompts get a system note
-  suggesting a confidence check before committing to a solution.
-- **Confidence tool** (decision model): on the first model call of a medium/high
-  request the plugin suggests `systemone_check_confidence`, which asks whether
-  the current plan is circular or stuck, using the user's request as context,
+- **Confidence tool** (decision model): on the first model call of a request
+  the plugin suggests `systemone_check_confidence`, which asks whether the
+  current plan is circular or stuck, using the user's request as context,
   and returns CONTINUE or RESTART at a 75% confidence threshold. At most two
   actual checks run per user request and repeated thoughts reuse the cached
   verdict.
 - **Embedding-driven history compaction**: every model call is checked, not
   only the first call of a user request, because the V2 host rebuilds the
-  message list from the session store for each call. Recent messages are kept
-  verbatim (a keep-window that widens with complexity), the active user request
+  message list from the session store for each call. The most recent 40
+  messages stay verbatim (a local tiny model sizes the window to its real
+  context instead), the active user request
   is pinned even when a long tool chain pushes it past that window, the older
   prose closest to the current request is preserved (bounded), and the rest is
   folded into a compact structured digest. Structural messages (tool
@@ -239,8 +235,8 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 
 agent-reflex is an OpenCode plugin; OpenCode is the only supported harness.
 Every capability above works there: the guardrail is a hard block, post-edit
-parser checks run inline, compaction is embedding-driven, dynamic effort speaks
-each model's own dialect, tool exposure can remove schemas from the request, and
+parser checks run inline, compaction is embedding-driven, tool exposure can
+remove schemas from the request, and
 `reflex_run` dispatches tools using embeddings.
 
 ## Credentials

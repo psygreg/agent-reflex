@@ -24,7 +24,7 @@ import { askSystemOneQuestions, contentToText, renderToolOutput } from "./decisi
 import { cosineSimilarity } from "./embed";
 import type { EmbeddingClient } from "./embed";
 import { isLocalHost } from "./provider";
-import type { EffortLevel, SystemOneConfig } from "./provider";
+import type { SystemOneConfig } from "./provider";
 
 export type TinyTaskKind = "code" | "docs" | "web" | "tools" | "general";
 
@@ -32,8 +32,8 @@ export const TINY_TASK_KINDS: TinyTaskKind[] = ["code", "docs", "web", "tools", 
 
 // Few-shot exemplars for the embedding router. They describe the *shape* of a
 // request, not a specific project, so one set serves every repository. The
-// router uses the mean of the two closest exemplars per kind, mirroring the
-// complexity classifier's calibrated margin rule.
+// router uses the mean of the two closest exemplars per kind and requires a
+// clear margin before changing the default kind.
 export const TINY_TASK_EXEMPLARS: Record<TinyTaskKind, string[]> = {
   code: [
     "fix this bug in my TypeScript code",
@@ -614,8 +614,9 @@ export function buildTinyReminder(task: TinyTaskKind): string {
 export interface TinyCompactionPlan {
   // Compact once the transcript is longer than this, on every model call.
   minMessages: number;
-  // Most recent messages kept verbatim per complexity level.
-  keepRecent: Record<EffortLevel, number>;
+  // Most recent messages kept verbatim. The local plan uses the widest window
+  // for its context tier.
+  keepRecent: number;
   // Older prose messages kept verbatim after relevance ranking.
   maxPreserved: number;
   foldBatchMin: number;
@@ -645,27 +646,27 @@ export function tinyCompactionPlan(contextWindow: number): TinyCompactionPlan {
     TINY_MAX_CONTEXT_WINDOW,
   );
   const context = Math.min(reported, TINY_EFFECTIVE_CONTEXT_MAX);
-  let keepRecent: Record<EffortLevel, number>;
+  let keepRecent: number;
   let minMessages: number;
   let maxPreserved: number;
   if (context <= 4_096) {
-    keepRecent = { simple: 4, medium: 6, high: 8 };
+    keepRecent = 8;
     minMessages = 10;
     maxPreserved = 2;
   } else if (context <= 8_192) {
-    keepRecent = { simple: 6, medium: 8, high: 10 };
+    keepRecent = 10;
     minMessages = 12;
     maxPreserved = 2;
   } else if (context <= 16_384) {
-    keepRecent = { simple: 8, medium: 10, high: 14 };
+    keepRecent = 14;
     minMessages = 16;
     maxPreserved = 3;
   } else if (context <= 32_768) {
-    keepRecent = { simple: 10, medium: 14, high: 18 };
+    keepRecent = 18;
     minMessages = 20;
     maxPreserved = 4;
   } else {
-    keepRecent = { simple: 14, medium: 20, high: 26 };
+    keepRecent = 26;
     minMessages = 28;
     maxPreserved = 6;
   }

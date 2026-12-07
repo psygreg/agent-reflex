@@ -1,9 +1,9 @@
 // Embedding-model features.
 //
 // The OpenAI-compatible embeddings client plus every feature built on it:
-// complexity classification, semantic tool retrieval, history relevance and
-// digest extraction, skill matching, loop-output similarity, memory and
-// supersession, semantic search and the semantic answer cache.
+// semantic tool retrieval, history relevance and digest extraction, skill
+// matching, loop-output similarity, memory and supersession, semantic search
+// and the semantic answer cache.
 
 import {
   EMBEDDINGS_LOCAL_MAX_BATCH,
@@ -17,7 +17,7 @@ import {
   isLocalHost,
   resolveOpenCodeGoModel,
 } from "./provider";
-import type { EffortLevel, EmbeddingsConfig, SystemOneConfig } from "./provider";
+import type { EmbeddingsConfig, SystemOneConfig } from "./provider";
 import { sharedInferenceGate } from "./runtime";
 import {
   COMPACT_SCORE_MAX_CHARS,
@@ -136,70 +136,7 @@ export const MEMORY_SUPERSEDE_CHANGE_RE =
 export const MEMORY_SUPERSEDE_NEGATION_RE =
   /\b(?:not|never|without|disabled|no longer|cannot|can't|don't|doesn't|isn't|won't)\b/i;
 
-// ---- EMBEDDING CLASSIFICATION ----
-// Complexity is a nearest-exemplar decision: the prompt is embedded once and
-// compared with a small curated set of simple/medium/high coding requests. The
-// winning tier must beat the runner-up by a clear margin, otherwise the request
-// stays medium (the historical default), so a borderline prompt never gets the
-// simple treatment by accident.
-export const COMPLEXITY_LEVELS: EffortLevel[] = ["simple", "medium", "high"];
-export const COMPLEXITY_EXEMPLARS: Record<EffortLevel, string[]> = {
-  simple: [
-    "rename this variable",
-    "fix the typo in the README",
-    "what does this function return?",
-    "add a missing semicolon",
-    "show me the contents of package.json",
-    "format this file",
-    "change this label text",
-    "what port does the server use?",
-    "where is the config file?",
-    "show me the last lines of the log",
-    "remove the unused import",
-    "fix the typo in the error message",
-    "read this file and tell me what it does",
-    "change the label text",
-  ],
-  medium: [
-    "add a retry loop to the HTTP client",
-    "fix the failing unit test in the parser module",
-    "implement a new CLI flag for verbose logging",
-    "refactor this component to use the new hook",
-    "update the API endpoint to validate the request body",
-    "add input validation to the settings form",
-    "write tests for the new helper",
-    "add pagination to the search endpoint",
-    "make the CLI accept a verbose flag",
-    "update the CI workflow to cache dependencies",
-    "write tests for the date parser",
-    "migrate the settings screen to a new form library",
-    "add retry with backoff to the HTTP client",
-  ],
-  high: [
-    "design a lock-free concurrent queue and prove it has no data races",
-    "architect a multi-tenant authorization system with row-level security",
-    "diagnose a memory leak under heavy concurrent load",
-    "implement a distributed consensus protocol with leader election",
-    "optimize the database query planner across a complex schema",
-    "redesign the plugin into a new module architecture across many files",
-    "why is this test flaky under parallel execution?",
-    "refactor the monorepo into independent packages",
-    "design an event-sourcing migration for existing data",
-    "diagnose a deadlock under concurrent load",
-    "implement a distributed lock with failover",
-    "redesign the auth flow for multiple tenants",
-  ],
-};
-export const COMPLEXITY_SIMPLE_MARGIN = 0.06;
-export const COMPLEXITY_HIGH_MARGIN = 0.05;
-export const COMPLEXITY_MIN_SIMILARITY = 0.45;
-
-// Stable embedding texts for complexity. Kept as one helper so the request-level
-// prefetch uses exactly the same strings as the classifier.
-export function complexityEmbeddingTexts(): string[] {
-  return COMPLEXITY_LEVELS.flatMap((level) => COMPLEXITY_EXEMPLARS[level]);
-}
-
+// ---- EMBEDDING RETRIEVAL ----
 // History relevance: how close an old message must be to the current request
 // to be preserved verbatim. Tuned on Qwen3 embeddings: on-topic decisions land
 // around 0.7, related context around 0.45, unrelated chatter below 0.3.
@@ -1149,7 +1086,7 @@ export function createEmbeddingClient(
     ),
   );
   // Texts currently being embedded. Concurrent features routinely ask for the
-  // same query (complexity, tool retrieval, memory, skills), so sharing the
+  // same query (tool retrieval, memory, skills), so sharing the
   // in-flight promise prevents duplicate requests before the result is cached.
   const pending = new Map<string, Promise<number[] | null>>();
   let resolvedModel: string | undefined = isAutoModelSelection(config.model) ? undefined : config.model;
@@ -1468,65 +1405,6 @@ export function createEmbeddingClient(
 // asks the embeddings model "what is this closest to?" instead. The decision
 // model is reserved for the safety-critical checks that need a calibrated
 // probability (command danger and the confidence tool).
-
-export interface SemanticComplexity {
-  level: EffortLevel;
-  // Margin between the winning tier and the runner-up; kept for logs.
-  confidence: number;
-}
-
-// Classifies a request into simple/medium/high by nearest exemplars. A tier
-// must win by a clear margin to change the default: simple is only chosen when
-// it wins confidently, high only with a solid lead, and medium otherwise.
-export async function classifyComplexitySemantically(
-  client: EmbeddingClient,
-  prompt: string,
-): Promise<SemanticComplexity | null> {
-  const query = prompt.trim();
-  if (!query) return { level: "medium", confidence: 0 };
-
-  const entries: Array<{ level: EffortLevel; text: string }> = [];
-  for (const level of COMPLEXITY_LEVELS) {
-    for (const text of COMPLEXITY_EXEMPLARS[level]) entries.push({ level, text });
-  }
-
-  const vectors = await client.embed(
-    [query, ...entries.map((entry) => entry.text)],
-    { stable: (_text, index) => index > 0, task: "classification" },
-  );
-  const queryVector = vectors[0];
-  if (!queryVector) return null;
-  if (vectors.slice(1).some((vector) => !vector)) return null;
-
-  const perLevel = new Map<EffortLevel, number[]>();
-  entries.forEach((entry, index) => {
-    const vector = vectors[index + 1];
-    if (!vector) return;
-    const list = perLevel.get(entry.level) ?? [];
-    list.push(cosineSimilarity(queryVector, vector));
-    perLevel.set(entry.level, list);
-  });
-
-  const ranked = COMPLEXITY_LEVELS.map((level) => {
-    const scores = (perLevel.get(level) ?? []).sort((a, b) => b - a);
-    const top = scores.slice(0, 2);
-    const score = top.length > 0 ? top.reduce((sum, value) => sum + value, 0) / top.length : 0;
-    return { level, score };
-  }).sort((a, b) => b.score - a.score);
-
-  const best = ranked[0];
-  const second = ranked[1];
-  if (!best || !second) return { level: "medium", confidence: 0 };
-  const margin = best.score - second.score;
-
-  let level: EffortLevel = "medium";
-  if (best.level === "simple" && margin >= COMPLEXITY_SIMPLE_MARGIN && best.score >= COMPLEXITY_MIN_SIMILARITY) {
-    level = "simple";
-  } else if (best.level === "high" && margin >= COMPLEXITY_HIGH_MARGIN && best.score >= COMPLEXITY_MIN_SIMILARITY) {
-    level = "high";
-  }
-  return { level, confidence: margin };
-}
 
 // Exact text embedded for an old history message. Shared by ranking and prefetch.
 export function historyEmbeddingText(message: any, maxChars = COMPACT_SCORE_MAX_CHARS): string {
