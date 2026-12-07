@@ -245,7 +245,7 @@ function buildProjectNote(found: AgentDocsFound, options: ProjectNoteOptions): s
   return parts.join("\n\n");
 }
 export default Plugin.define({
-  id: "agent-reflex",
+  id: "cardinal",
 
   async setup(ctx) {
     const config = resolveConfig((ctx.options ?? {}) as Record<string, unknown>);
@@ -362,7 +362,7 @@ export default Plugin.define({
     console.log(`[System One Orchestrator]: Initialized (${config.model} @ ${config.baseURL}), monitoring context...`);
     const askSystemOneQueued = createSystemOneDecisionClient(config);
     // Exact shell-command verdicts are shared between the permission guardrail
-    // and reflex_run. Repeated commands in a test/build loop skip the classifier.
+    // and cardinal_run. Repeated commands in a test/build loop skip the classifier.
     const commandDangerScore = createDangerScoreCache((command) =>
       scoreCommandDanger(config, command, askSystemOneQueued),
     );
@@ -1161,7 +1161,7 @@ export default Plugin.define({
         event.system.push({ type: "text", text: memoryBlock });
       }
 
-      // ---- SUB-ROUTINE B2c: CROSS-PROJECT USER-PREFERENCE MEMORY (USER_REFLEX.md) ----
+      // ---- SUB-ROUTINE B2c: CROSS-PROJECT USER-PREFERENCE MEMORY (USER_CARDINAL.md) ----
       // The user-preference counterpart of project memory. It is available in
       // every session — with or without a repository or a .ai/ directory —
       // because its file lives at the configured user path.
@@ -1499,7 +1499,7 @@ export default Plugin.define({
       editor.add({
         name: TOOL_EXPOSURE_TOOL,
         description:
-          "Recovery path when reflex_run did not produce the needed result or you need a different direct tool. Lists the tools available to this agent and restores all their tool schemas for the rest of this user request. This tool does not execute another tool; choose one from the returned inventory and call it directly.",
+          "Recovery path when cardinal_run did not produce the needed result or you need a different direct tool. Lists the tools available to this agent and restores all their tool schemas for the rest of this user request. This tool does not execute another tool; choose one from the returned inventory and call it directly.",
         input: {
           type: "object",
           properties: {},
@@ -1648,7 +1648,7 @@ export default Plugin.define({
         editor.add({
           name: MEMORY_FORGET_TOOL,
           description:
-            "Remove a stored project fact from .ai/LONGTERM.md when it is no longer applicable: a decision that was reversed, a convention that changed, an environment detail that is now wrong, or a fact superseded by new work. Pass the stored fact text, or a distinctive phrase from it. If no exact fact matches, the tool lists the closest stored facts so you can retry with the exact text. Use reflex_remember to save the corrected fact. Only available in projects carrying a .ai/ directory.",
+            "Remove a stored project fact from .ai/LONGTERM.md when it is no longer applicable: a decision that was reversed, a convention that changed, an environment detail that is now wrong, or a fact superseded by new work. Pass the stored fact text, or a distinctive phrase from it. If no exact fact matches, the tool lists the closest stored facts so you can retry with the exact text. Use cardinal_remember to save the corrected fact. Only available in projects carrying a .ai/ directory.",
           input: {
             type: "object",
             properties: {
@@ -1697,10 +1697,10 @@ export default Plugin.define({
     }
 
     // ==========================================
-    // TOOLS: CROSS-PROJECT USER-PREFERENCE MEMORY (USER_REFLEX.md)
+    // TOOLS: CROSS-PROJECT USER-PREFERENCE MEMORY (USER_CARDINAL.md)
     // ==========================================
-    // The user-preference counterparts of reflex_remember / reflex_forget.
-    // They target the configured USER_REFLEX.md, which — unlike .ai/LONGTERM.md
+    // The user-preference counterparts of cardinal_remember / cardinal_forget.
+    // They target the configured USER_CARDINAL.md, which — unlike .ai/LONGTERM.md
     // — is not tied to a repository and applies to every project and task, so
     // the model can save a standing preference stated outside a .ai/ project
     // and remove one that no longer holds.
@@ -1710,7 +1710,7 @@ export default Plugin.define({
         editor.add({
           name: USER_MEMORY_TOOL,
           description:
-            "Save a durable user preference to USER_REFLEX.md, the cross-project user memory. Use it for standing preferences the user states: how to communicate (language, tone, length, formatting), how to work (planning, testing, reviews, asking first), tools and conventions they favor, environment details, stable personal context, and boundaries to respect. Do not store project-specific facts (use reflex_remember), transient task state, or anything already obvious. Project-specific rules belong in the repository's agent documentation (AGENTS.md or .ai/), which takes precedence over this file whenever they conflict. A preference saved here supersedes contradicting stored ones when memory pruning is enabled. This file applies to every project and task, with or without a .ai/ directory.",
+            "Save a durable user preference to USER_CARDINAL.md, the cross-project user memory. Use it for standing preferences the user states: how to communicate (language, tone, length, formatting), how to work (planning, testing, reviews, asking first), tools and conventions they favor, environment details, stable personal context, and boundaries to respect. Do not store project-specific facts (use cardinal_remember), transient task state, or anything already obvious. Project-specific rules belong in the repository's agent documentation (AGENTS.md or .ai/), which takes precedence over this file whenever they conflict. A preference saved here supersedes contradicting stored ones when memory pruning is enabled. This file applies to every project and task, with or without a .ai/ directory.",
           input: {
             type: "object",
             properties: {
@@ -1733,15 +1733,15 @@ export default Plugin.define({
                 prune: true,
               });
             } catch (error: any) {
-              return { content: `[${USER_MEMORY_TOOL}] Could not write USER_REFLEX.md: ${error?.message ?? error}` };
+              return { content: `[${USER_MEMORY_TOOL}] Could not write USER_CARDINAL.md: ${error?.message ?? error}` };
             }
             if (result.added === 0) {
-              return { content: `[${USER_MEMORY_TOOL}] Not saved: the preference is already present in USER_REFLEX.md.` };
+              return { content: `[${USER_MEMORY_TOOL}] Not saved: the preference is already present in USER_CARDINAL.md.` };
             }
             const pruned = result.removed.length > 0
               ? ` Removed ${result.removed.length} superseded preference(s): ${result.removed.map((line) => clipChars(line, 160)).join("; ")}.`
               : "";
-            return { content: `[${USER_MEMORY_TOOL}] Saved to USER_REFLEX.md; future requests in any project can retrieve it.${pruned}` };
+            return { content: `[${USER_MEMORY_TOOL}] Saved to USER_CARDINAL.md; future requests in any project can retrieve it.${pruned}` };
           },
         });
       });
@@ -1750,7 +1750,7 @@ export default Plugin.define({
         editor.add({
           name: USER_MEMORY_FORGET_TOOL,
           description:
-            "Remove a stored user preference from USER_REFLEX.md when it is no longer applicable: a changed preference, an outdated tool choice, a boundary the user lifted, or a fact superseded by a new statement. Pass the stored preference text, or a distinctive phrase from it. If no exact preference matches, the tool lists the closest stored ones so you can retry with the exact text. Use reflex_remember_user to save the corrected preference. This file applies to every project and task.",
+            "Remove a stored user preference from USER_CARDINAL.md when it is no longer applicable: a changed preference, an outdated tool choice, a boundary the user lifted, or a fact superseded by a new statement. Pass the stored preference text, or a distinctive phrase from it. If no exact preference matches, the tool lists the closest stored ones so you can retry with the exact text. Use cardinal_remember_user to save the corrected preference. This file applies to every project and task.",
           input: {
             type: "object",
             properties: {
@@ -1769,18 +1769,18 @@ export default Plugin.define({
             try {
               result = await forgetUserMemoryFact(userMemoryConfig, preference, embeddings);
             } catch (error: any) {
-              return { content: `[${USER_MEMORY_FORGET_TOOL}] Could not update USER_REFLEX.md: ${error?.message ?? error}` };
+              return { content: `[${USER_MEMORY_FORGET_TOOL}] Could not update USER_CARDINAL.md: ${error?.message ?? error}` };
             }
             if (result.disabled) {
               return { content: `[${USER_MEMORY_FORGET_TOOL}] Not removed: user memory is disabled.` };
             }
             if (result.absent) {
-              return { content: `[${USER_MEMORY_FORGET_TOOL}] No stored preferences were found in USER_REFLEX.md.` };
+              return { content: `[${USER_MEMORY_FORGET_TOOL}] No stored preferences were found in USER_CARDINAL.md.` };
             }
             if (result.removed.length > 0) {
               return {
                 content:
-                  `[${USER_MEMORY_FORGET_TOOL}] Removed ${result.removed.length} preference(s) from USER_REFLEX.md:\n` +
+                  `[${USER_MEMORY_FORGET_TOOL}] Removed ${result.removed.length} preference(s) from USER_CARDINAL.md:\n` +
                   result.removed.map((line) => `- ${line}`).join("\n"),
               };
             }
@@ -1800,7 +1800,7 @@ export default Plugin.define({
 
 
     // ==========================================
-    // reflex_run: EMBEDDING TOOL DISPATCH (OPTIONAL FALLBACK)
+    // cardinal_run: EMBEDDING TOOL DISPATCH (OPTIONAL FALLBACK)
     // A fallback the model reaches for ONLY when it cannot decide which underlying
     // tool to call for a task. It is not the default path — the model calls the real
     // tools directly whenever it knows which one fits. When it is unsure, its
@@ -1808,15 +1808,15 @@ export default Plugin.define({
     // when embeddings are available, dispatches that tool via its registered
     // execute(), and FEEDS THE SUB-TOOL'S REAL OUTPUT BACK into this tool's result
     // so the model sees what actually happened. Arguments come from the model's own
-    // reflex_run call. The shell guardrail runs before dispatch, so it is enforced
-    // however reflex_run is invoked.
+    // cardinal_run call. The shell guardrail runs before dispatch, so it is enforced
+    // however cardinal_run is invoked.
     // ==========================================
-    const REFLEX_RUN_TOOL = "reflex_run";
+    const CARDINAL_RUN_TOOL = "cardinal_run";
     await ctx.tool.transform((editor) => {
       editor.add({
-        name: REFLEX_RUN_TOOL,
+        name: CARDINAL_RUN_TOOL,
         description:
-          "Fallback dispatcher for when you cannot decide which underlying tool to call for a task. Pass the intent and any target (a file path, a shell command, a search query); Reflex picks the right tool, runs it, and returns its real output. Prefer calling tools directly when you already know which one to use — reach for this only when the correct tool is unclear.",
+          "Fallback dispatcher for when you cannot decide which underlying tool to call for a task. Pass the intent and any target (a file path, a shell command, a search query); Cardinal picks the right tool, runs it, and returns its real output. Prefer calling tools directly when you already know which one to use — reach for this only when the correct tool is unclear.",
         input: {
           type: "object",
           properties: {
@@ -1840,9 +1840,9 @@ export default Plugin.define({
           }
 
           // Pool-driven: read the REAL registered tool pool and dispatch from it —
-          // no hardcoded tool catalog or guessed arg shapes. Meta-tools (reflex_run
+          // no hardcoded tool catalog or guessed arg shapes. Meta-tools (cardinal_run
           // itself and the Code Mode infrastructure) are not dispatch targets.
-          const META = new Set(["reflex_run", TOOL_EXPOSURE_TOOL, SEMANTIC_SEARCH_TOOL, MEMORY_TOOL, MEMORY_FORGET_TOOL, USER_MEMORY_TOOL, USER_MEMORY_FORGET_TOOL, "execute", "search", "skill", "question", "subagent"]);
+          const META = new Set(["cardinal_run", TOOL_EXPOSURE_TOOL, SEMANTIC_SEARCH_TOOL, MEMORY_TOOL, MEMORY_FORGET_TOOL, USER_MEMORY_TOOL, USER_MEMORY_FORGET_TOOL, "execute", "search", "skill", "question", "subagent"]);
           let registered: any[] = [];
           try {
             registered = [...(await ctx.tool.list())];
@@ -1859,7 +1859,7 @@ export default Plugin.define({
             byName.set(name, t);
           }
           if (pool.length === 0) {
-            return { content: "[reflex_run] No dispatchable tools are registered in this session." };
+            return { content: "[cardinal_run] No dispatchable tools are registered in this session." };
           }
 
           // Deterministic selection by schema fit: only tools whose required args the
@@ -1870,7 +1870,7 @@ export default Plugin.define({
           // report, never dispatch an unfit tool.
           const fitting = fitTools(pool, task, target);
           if (fitting.length === 0) {
-            return { content: `[reflex_run] No registered tool's required arguments can be satisfied by the given task/target. Call a tool directly with explicit arguments.` };
+            return { content: `[cardinal_run] No registered tool's required arguments can be satisfied by the given task/target. Call a tool directly with explicit arguments.` };
           }
 
           let chosen: ToolCandidate & { args: Record<string, any>; missing: string[]; fallback: boolean };
@@ -1912,14 +1912,14 @@ export default Plugin.define({
               else if (/(?:search|grep|find|pattern|query)/.test(desc)) args = { pattern: target || task, query: target || task };
               else if (/(?:fetch|web|url|http)/.test(desc)) args = { url: target };
               else if (/(?:write|content|create)/.test(desc)) args = { path: target, content: task };
-              else return { content: `[reflex_run] Cannot infer the arguments for \`${chosenName}\` from its schema/description. Call it directly with explicit arguments.` };
+              else return { content: `[cardinal_run] Cannot infer the arguments for \`${chosenName}\` from its schema/description. Call it directly with explicit arguments.` };
             }
             missing = [];
           }
           const conf = fitting.length === 1 ? "schema-fit" : confidenceLabel;
           if (missing.length > 0) {
             return {
-              content: `[reflex_run] \`${chosenName}\` needs argument(s) the task/target did not supply: ${missing.join(", ")}. Re-invoke reflex_run with more detail, or call \`${chosenName}\` directly with explicit arguments.`,
+              content: `[cardinal_run] \`${chosenName}\` needs argument(s) the task/target did not supply: ${missing.join(", ")}. Re-invoke cardinal_run with more detail, or call \`${chosenName}\` directly with explicit arguments.`,
             };
           }
 
@@ -1934,9 +1934,9 @@ export default Plugin.define({
           try {
             const result = await entry.execute(args, context);
             const output = truncateOutput(renderToolOutput(result));
-            return { content: `[reflex_run] Delegated to \`${chosenName}\` (${conf} confident).\n\n${output}` };
+            return { content: `[cardinal_run] Delegated to \`${chosenName}\` (${conf} confident).\n\n${output}` };
           } catch (error: any) {
-            return { content: `[reflex_run] Failed to run \`${chosenName}\`: ${error?.message ?? error}` };
+            return { content: `[cardinal_run] Failed to run \`${chosenName}\`: ${error?.message ?? error}` };
           }
         },
       });

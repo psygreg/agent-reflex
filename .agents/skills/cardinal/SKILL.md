@@ -1,9 +1,9 @@
 ---
-name: agent-reflex
-description: Brief on the agent-reflex plugin's capabilities and the options that configure its decision and embeddings models (OpenCode Go included)
+name: cardinal
+description: Brief on the Cardinal plugin's capabilities and the options that configure its decision and embeddings models (OpenCode Go included)
 ---
 
-# agent-reflex plugin
+# Cardinal plugin
 
 An OpenCode plugin that puts an embeddings model in the agent loop for
 orchestration (tool exposure, compaction, skills, memory, search,
@@ -17,13 +17,13 @@ to configure it. It does not install anything itself.
 Install or update the plugin only through OpenCode's plugin manager:
 
 ```sh
-opencode plugin add psygreg/agent-reflex
+opencode plugin add psygreg/cardinal
 ```
 
 To update an existing installation:
 
 ```sh
-opencode plugin update psygreg/agent-reflex
+opencode plugin update psygreg/cardinal
 ```
 
 Do not clone the repository, run a third-party installer, or copy plugin files
@@ -42,7 +42,7 @@ CLI may write a bare package string; the options belong in the object form:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "psygreg/agent-reflex",
+      "package": "psygreg/cardinal",
       "options": {
         "decision": {
           "provider": "opencode-go"
@@ -117,7 +117,7 @@ Feature switches and defaults inside `embeddings`: `tools` / `toolExposure`
 full `suggest` policy (`skillSuggestions` / `skills` are accepted but
 ignored), `memory` (`true`), `memoryTopK` (`4`), `memoryMinScore` (`0.3`),
 `memoryPrune` (`true`), `userMemory` (`true`), `userMemoryPath` (defaults to
-`USER_REFLEX.md` in the system Documents directory), `userMemoryTopK` (`4`),
+`USER_CARDINAL.md` in the system Documents directory), `userMemoryTopK` (`4`),
 `userMemoryMinScore` (`0.3`), `search` (`true`), `cache` (`false`),
 `cacheThreshold` (`0.95`), `cacheMaxEntries` (`200`), `timeoutMs` (`20000`),
 `batchSize` (4 local / 16 remote), and `maxInputChars` (2,000 local / 8,000
@@ -133,7 +133,7 @@ The plugin uses two local or remote models:
   the answer cache.
 - A **System One decision model** at `<baseURL>/systemone` is kept for the
   safety-critical checks and one advisory workflow classification: the shell
-  guardrail, command checks before `reflex_run` dispatches a shell-like tool,
+  guardrail, command checks before `cardinal_run` dispatches a shell-like tool,
   the confidence tool, and the conversation's task type. Local llama.cpp
   (0.6+)/Ollama (0.35+)/LM Studio (0.4.26+), or TypeSafe's Jev through
   the TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen or OpenCode
@@ -202,14 +202,14 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   `.ai/` directory, `.ai/LONGTERM.md` is created automatically and durable
   facts are stored there as embedded Markdown chunks. A background pass extracts
   durable facts through a lexical plus embedding durability gate; the
-  compaction mirror keeps only durable digest lines, and `reflex_remember`
-  appends an explicit fact. `reflex_forget` removes a fact that is no longer
+  compaction mirror keeps only durable digest lines, and `cardinal_remember`
+  appends an explicit fact. `cardinal_forget` removes a fact that is no longer
   applicable, and `memoryPrune` removes facts explicitly superseded.
 - **Cross-project user-preference memory** (with embeddings): a
-  `USER_REFLEX.md` at a user-chosen location (the system Documents directory by
+  `USER_CARDINAL.md` at a user-chosen location (the system Documents directory by
   default) records standing preferences and is always active, with or without a
-  `.ai/` directory. `reflex_remember_user` saves one explicitly and
-  `reflex_forget_user` removes outdated ones. Repository instructions and
+  `.ai/` directory. `cardinal_remember_user` saves one explicitly and
+  `cardinal_forget_user` removes outdated ones. Repository instructions and
   project documentation (`AGENTS.md`, anything under `.ai/`) always take
   precedence over these preferences.
 - **Semantic search** (with embeddings): `semantic_search` returns the closest
@@ -220,7 +220,7 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   opening question above the threshold returns a stored plain-text answer
   without a provider call. Enable it with `"cache": true` inside the
   `embeddings` option.
-- **Embedding-driven tool dispatch** (`reflex_run`): an optional fallback for
+- **Embedding-driven tool dispatch** (`cardinal_run`): an optional fallback for
   when the model cannot decide which underlying tool a task needs. It narrows
   the pool by schema fit, picks the closest tool by meaning, runs it and returns
   its real output. The shell guardrail runs before dispatch.
@@ -247,11 +247,11 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 
 ## OpenCode support
 
-agent-reflex is an OpenCode plugin; OpenCode is the only supported harness.
+Cardinal is an OpenCode plugin; OpenCode is the only supported harness.
 Every capability above works there: the guardrail is a hard block, post-edit
 parser checks run inline, compaction is embedding-driven, tool exposure can
 remove schemas from the request, and
-`reflex_run` dispatches tools using embeddings.
+`cardinal_run` dispatches tools using embeddings.
 
 ## Credentials
 

@@ -26,5 +26,5 @@ Thumbs.db
 *.rej
 
 # Classifier debug logs (debugLog option writes here)
-agent-reflex.log
+cardinal.log
 *.log

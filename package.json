@@ -1,12 +1,12 @@
 {
-  "name": "agent-reflex",
+  "name": "cardinal",
   "version": "0.1.0",
-  "description": "OpenCode plugin for coding agent workflow optimization and safeguarding, driven by an embeddings model with System One checks for command safety, confidence and workflow instructions.",
+  "description": "Cardinal — OpenCode plugin for coding agent workflow optimization and safeguarding, driven by an embeddings model with System One checks for command safety, confidence and workflow instructions.",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/psygreg/agent-reflex.git"
+    "url": "git+https://github.com/psygreg/cardinal.git"
   },
   "keywords": [
     "opencode",
@@ -22,7 +22,7 @@
   },
   "files": [
     "plugins/opencode",
-    ".agents/skills/agent-reflex",
+    ".agents/skills/cardinal",
     "opencode.example.jsonc",
     "README.md",
     "LICENSE"

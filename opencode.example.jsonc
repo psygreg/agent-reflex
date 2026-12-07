@@ -1,7 +1,7 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    // Plugin entry (object form). `opencode plugin add psygreg/agent-reflex`
+    // Plugin entry (object form). `opencode plugin add psygreg/cardinal`
     // normally writes a bare package string; replace it with the object form
     // below when the plugin needs options.
     //
@@ -84,10 +84,10 @@
     //                  accepted for compatibility and ignored; skill
     //                  suggestions always use the full suggest policy
     //   memory (true), memoryTopK (4), memoryMinScore (0.3),
-    //   memoryPrune (true; remove facts an explicit reflex_remember
+    //   memoryPrune (true; remove facts an explicit cardinal_remember
     //   supersedes, confirmed by update or negation language)
-    //   userMemory (true), userMemoryPath (default: USER_REFLEX.md in the
-    //   system Documents directory; a directory gets /USER_REFLEX.md
+    //   userMemory (true), userMemoryPath (default: USER_CARDINAL.md in the
+    //   system Documents directory; a directory gets /USER_CARDINAL.md
     //   appended), userMemoryTopK (4), userMemoryMinScore (0.3)
     //   search (true), cache (false; opt-in), cacheThreshold (0.95),
     //   cacheMaxEntries (200)
@@ -97,10 +97,10 @@
     // Local decision model plus the local embeddings endpoint that drives
     // orchestration: tool retrieval, history compaction, skill
     // suggestions, loop detection, .ai/LONGTERM.md project memory, cross-project
-    // USER_REFLEX.md user-preference memory, the semantic_search tool and (when
+    // USER_CARDINAL.md user-preference memory, the semantic_search tool and (when
     // "cache": true) the semantic answer cache.
     {
-      "package": "psygreg/agent-reflex",
+      "package": "psygreg/cardinal",
       "options": {
         "decision": {
           "provider": "llamacpp",
@@ -110,7 +110,7 @@
         "embeddings": {
           "baseURL": "http://127.0.0.1:1118/v1",
           "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
-          "userMemoryPath": "~/Documents/USER_REFLEX.md",
+          "userMemoryPath": "~/Documents/USER_CARDINAL.md",
           "batchSize": 4,
           "maxInputChars": 2000,
           "toolRetrieval": true,
@@ -130,7 +130,7 @@
     // General feature options are top-level because they do not configure a
     // model endpoint. Add them to the entry above as needed.
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "llamacpp",
@@ -139,7 +139,7 @@
     //     "embeddings": {
     //       "baseURL": "http://127.0.0.1:1118/v1"
     //     },
-    //     "debugLog": "/tmp/agent-reflex.log",
+    //     "debugLog": "/tmp/cardinal.log",
     //     "inferenceConcurrency": 1,
     //     "loopDetection": "auto",
     //     "agentDocs": "auto",
@@ -157,7 +157,7 @@
     // Current examples: jev-1.14 for decisions, qwen3-embedding-8b for
     // embeddings (both normally the cheapest).
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "opencode-go"
@@ -170,7 +170,7 @@
     //
     // Explicit model selection on the same Go endpoints:
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "opencode-go",
@@ -186,7 +186,7 @@
     // Decision model on Jev, TypeSafe AI's System One model, through the
     // TypeSafe API directly. Model IDs like "jev-latest" or a pinned release.
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "typesafe",
@@ -200,7 +200,7 @@
     // Decisions API). Model IDs like "typesafe/jev-1.14" or
     // "~typesafe/jev-latest".
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "openrouter",
@@ -213,7 +213,7 @@
     // Decision model through the Vercel AI Gateway (TypeSafe-compatible
     // surface). Model IDs like "typesafe-ai/jev".
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "vercel",
@@ -227,7 +227,7 @@
     // to the paid twin automatically when the free window closes. Model IDs like
     // "jev-1.13" (paid), "jev-1.13-free" (limited-time free).
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "opencode",
@@ -242,7 +242,7 @@
     // (bundled with 0.35) or "d1" (Liquid AI), asked through Ollama's
     // /v1/systemone endpoint.
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "ollama",
@@ -254,7 +254,7 @@
     // Decision model on LM Studio (0.4.26 onwards) from the catalog, asked
     // through LM Studio's /v1/systemone endpoint.
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "lmstudio",
@@ -266,7 +266,7 @@
     // Custom remote System One endpoint (any server serving the System One shape
     // at <baseURL>/systemone) with an API key from the environment.
     // {
-    //   "package": "psygreg/agent-reflex",
+    //   "package": "psygreg/cardinal",
     //   "options": {
     //     "decision": {
     //       "provider": "custom",

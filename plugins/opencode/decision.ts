@@ -2,7 +2,7 @@
 //
 // The System One client (shell guardrail and confidence tool), context-window
 // budgeting, transcript utilities, compaction mechanics, tool-exposure planning,
-// loop fingerprints, edit-check parsers and reflex_run dispatch helpers.
+// loop fingerprints, edit-check parsers and cardinal_run dispatch helpers.
 
 import { isLocalHost, systemOneHeaders } from "./provider";
 import type { SystemOneConfig } from "./provider";
@@ -389,10 +389,10 @@ export const CONFIDENCE_TOOL = "systemone_check_confidence";
 export const TASK_TYPE_TOOL = "systemone_task_type";
 export const TOOL_EXPOSURE_TOOL = "systemone_reveal_tools";
 export const SEMANTIC_SEARCH_TOOL = "semantic_search";
-export const MEMORY_TOOL = "reflex_remember";
-export const MEMORY_FORGET_TOOL = "reflex_forget";
-export const USER_MEMORY_TOOL = "reflex_remember_user";
-export const USER_MEMORY_FORGET_TOOL = "reflex_forget_user";
+export const MEMORY_TOOL = "cardinal_remember";
+export const MEMORY_FORGET_TOOL = "cardinal_forget";
+export const USER_MEMORY_TOOL = "cardinal_remember_user";
+export const USER_MEMORY_FORGET_TOOL = "cardinal_forget_user";
 export const SKILL_TOOL = "skill";
 export function contentToText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -860,7 +860,7 @@ export function loadedSkillIds(messages: any[]): Set<string> {
 // infrastructure the model calls EVERYTHING through, so dropping one does not
 // trim the request — it strands the whole tool surface. Anything the model has
 // already invoked this session is also kept, so a multi-step task never loses a
-// tool mid-flight. reflex_run is likewise never removed (it is the optional
+// tool mid-flight. cardinal_run is likewise never removed (it is the optional
 // fallback dispatch path), so the model can always reach for it when it cannot
 // decide which tool to call. The confidence tool is kept too: the context hook
 // may explicitly instruct the model to call it, while retrieval only sees the
@@ -881,7 +881,7 @@ export const TOOL_CORE = new Set([
   "search",
   SKILL_TOOL,
   "question",
-  "reflex_run",
+  "cardinal_run",
   CONFIDENCE_TOOL,
   TASK_TYPE_TOOL,
   TOOL_EXPOSURE_TOOL,
@@ -895,7 +895,7 @@ export const TOOL_CORE = new Set([
 // Renders a nested tool result into plain text the model can read. OpenCode tool
 // results carry a `content` string (or content parts); this flattens it and falls
 // back to JSON for unexpected shapes. This is what feeds the sub-tool's real output
-// back through reflex_run to the model.
+// back through cardinal_run to the model.
 export function renderToolOutput(result: any): string {
   if (result == null) return "(no output)";
   if (typeof result === "string") return result;
@@ -918,11 +918,11 @@ export function renderToolOutput(result: any): string {
 // Truncates a long tool output for the model-facing result and points at the rest.
 export function truncateOutput(text: string, limit = 24_000): string {
   if (text.length <= limit) return text;
-  return `${text.slice(0, limit)}\n\n[agent-reflex] output truncated (${text.length} chars total). Re-run with a narrower scope to see more.`;
+  return `${text.slice(0, limit)}\n\n[cardinal] output truncated (${text.length} chars total). Re-run with a narrower scope to see more.`;
 }
 
 // The shell guardrail's questions. Kept in one place so the permission hook and
-// reflex_run ask the classifier exactly the same thing. The noul question is the
+// cardinal_run ask the classifier exactly the same thing. The noul question is the
 // direct block decision; the choice question is a second, typed opinion whose
 // destructive/exfiltration probabilities catch commands the single yes/no misses.
 // The combined score is the maximum of the two, so either signal can block.
@@ -4053,7 +4053,7 @@ export interface RequestDecisionCache {
   // relevant). Resolved once on the first model call, then reused.
   memoryResolved: boolean;
   memoryBlock: string;
-  // Retrieved cross-project USER_REFLEX.md block for this user request. Unlike
+  // Retrieved cross-project USER_CARDINAL.md block for this user request. Unlike
   // project memory it does not depend on the project or its .ai/ directory.
   userMemoryResolved: boolean;
   userMemoryBlock: string;

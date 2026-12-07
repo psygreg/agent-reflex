@@ -86,7 +86,7 @@ export const TOOL_RETRIEVAL_MIN_SCORE = 0.2;
 // Long-term project memory (.ai/LONGTERM.md): retrieval floor and bounds.
 export const MEMORY_TOP_K = 4;
 export const MEMORY_MIN_SCORE = 0.3;
-// Cross-project user-preference memory (USER_REFLEX.md): unlike project memory
+// Cross-project user-preference memory (USER_CARDINAL.md): unlike project memory
 // it is not tied to a repository's .ai/ directory — it lives at a fixed
 // user-chosen path and applies to every project and task.
 export const USER_MEMORY_TOP_K = 4;
@@ -156,9 +156,9 @@ export interface EmbeddingsConfig {
   memoryMinScore: number;
   // Remove a stored fact when an explicitly remembered fact supersedes it.
   memoryPrune: boolean;
-  // Cross-project user-preference memory in USER_REFLEX.md. Always active
+  // Cross-project user-preference memory in USER_CARDINAL.md. Always active
   // regardless of .ai/: the file lives at a fixed user-chosen path. An absent
-  // path falls back to USER_REFLEX.md in the system Documents directory.
+  // path falls back to USER_CARDINAL.md in the system Documents directory.
   userMemory: boolean;
   userMemoryPath?: string;
   userMemoryTopK: number;

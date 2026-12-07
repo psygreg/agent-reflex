@@ -110,7 +110,7 @@ const MEMORY_SENTENCE_VERB_RE =
   /\b(?:is|are|was|were|be|been|being|has|have|had|do|does|did|can|could|may|might|must|shall|should|will|would|use|uses|used|run|runs|ran|keep|keeps|kept|add|adds|added|remove|removes|removed|prefer|prefers|avoid|avoids|ensure|ensures|check|checks|verify|verifies|update|updates|change|changes|set|sets|write|writes|read|reads|create|creates|move|moves|live|lives|store|stores|contain|contains|need|needs|require|requires|support|supports|allow|allows|provide|provides|make|makes|work|works|belong|belongs|apply|applies|follow|follows|call|calls|return|returns|handle|handles|own|owns|target|targets|cover|covers|default|defaults)\b/i;
 
 // Memory maintenance. There are two removal paths:
-//  - the reflex_forget tool removes a fact the model names explicitly (exact,
+//  - the cardinal_forget tool removes a fact the model names explicitly (exact,
 //    substring, or semantic candidates when the wording differs);
 //  - an explicitly remembered fact can supersede related stored facts. The
 //    candidate pairs are narrowed with embeddings first; a related pair is
@@ -165,7 +165,7 @@ export const DIGEST_BUCKETS: Record<string, DigestBucket> = {
   pending: { description: "Open questions, TODOs, or next steps agreed but not yet completed", keywords: ["todo", "next", "later", "pending", "open question", "remaining", "still need", "follow up", "unresolved"] },
 };
 
-// USER_REFLEX.md candidates are no longer digested into bucket lines. Like the
+// USER_CARDINAL.md candidates are no longer digested into bucket lines. Like the
 // durable-project-memory capture (see the "STANDING USER PREFERENCES" section),
 // user turns now go through a deterministic noise filter plus a nearest-category
 // classifier over the embeddings model, so a stored line is the user's own
@@ -189,8 +189,8 @@ const USER_PREFERENCE_LEGACY_PREFIXES = [
 export const MEMORY_SECRET_CANDIDATE_RE =
   /(?:api[_-]?key|secret|password|passwd|access[_-]?token|client[_-]?secret|credential)\s*[:=]\s*\S{8,}|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|\b(?:sk|pk|ghp|gho|ghu|ghs|github_pat|xox[baprs]|AKIA)[-_]?[A-Za-z0-9_-]{12,}/i;
 
-// ---- USER-PREFERENCE DURABILITY (USER_REFLEX.md) ----
-// USER_REFLEX.md is cross-project and long-lived, so it holds the same contract
+// ---- USER-PREFERENCE DURABILITY (USER_CARDINAL.md) ----
+// USER_CARDINAL.md is cross-project and long-lived, so it holds the same contract
 // as .ai/LONGTERM.md: only standing preferences, never session debris. Older
 // plugin versions captured raw conversation lines (logs, code snippets, task
 // narration, repo documentation) as "preferences"; the same two-gate pattern
@@ -1821,7 +1821,7 @@ export function wrapLanguageModelWithSemanticCache(
 // A repository that carries a .ai/ directory can keep durable project facts in
 // .ai/LONGTERM.md. The file stays human-readable Markdown: every `##` section is
 // a memory chunk. New facts are appended by the compaction fold (old turns,
-// compressed into the structured digest) and by the reflex_remember tool (an
+// compressed into the structured digest) and by the cardinal_remember tool (an
 // explicit user preference or learned fact). At each new user request the
 // prompt is embedded, the closest chunks are retrieved, and only those are
 // injected — the whole file is never carried in context.
@@ -1831,22 +1831,22 @@ export function wrapLanguageModelWithSemanticCache(
 
 export const LONGTERM_HEADER =
   "# LONGTERM\n\n" +
-  "<!-- Project long-term memory read by agent-reflex. Facts are appended automatically and can be edited by hand. -->\n";
+  "<!-- Project long-term memory read by Cardinal. Facts are appended automatically and can be edited by hand. -->\n";
 
-// ============ CROSS-PROJECT USER-PREFERENCE MEMORY (USER_REFLEX.md) ============
+// ============ CROSS-PROJECT USER-PREFERENCE MEMORY (USER_CARDINAL.md) ============
 // The companion to project memory. It keeps standing user preferences — how to
 // answer, how to work, which tools and conventions to use, environment and
 // personal context, boundaries — and it is NOT tied to a repository: the file
-// lives at a user-chosen path (by default USER_REFLEX.md in the system
+// lives at a user-chosen path (by default USER_CARDINAL.md in the system
 // Documents directory) and applies to every project and task, coding or not.
 // The user picks the location at install time so the file is easy to find,
 // move and back up. The path itself is the switch.
 
-export const USER_REFLEX_HEADER =
-  "# USER_REFLEX\n\n" +
-  "<!-- Cross-project user preferences read by agent-reflex. Preferences are recorded automatically and can be edited by hand. Repository documentation (AGENTS.md, .ai/) takes precedence when they conflict. -->\n";
+export const USER_CARDINAL_HEADER =
+  "# USER_CARDINAL\n\n" +
+  "<!-- Cross-project user preferences read by Cardinal. Preferences are recorded automatically and can be edited by hand. Repository documentation (AGENTS.md, .ai/) takes precedence when they conflict. -->\n";
 
-export const USER_REFLEX_FILENAME = "USER_REFLEX.md";
+export const USER_CARDINAL_FILENAME = "USER_CARDINAL.md";
 
 // User preferences are advisory and cross-project; the repository's own agent
 // documentation describes the project the work is actually happening in, so it
@@ -1923,7 +1923,7 @@ export async function ensureProjectMemoryFile(root: string | undefined): Promise
   }
 }
 
-// Normalizes a configured user-memory location into the USER_REFLEX.md file
+// Normalizes a configured user-memory location into the USER_CARDINAL.md file
 // path. A value ending in .md is the file itself; anything else is treated as
 // the directory that holds it (a directory is easier to find and move than a
 // file in a long path).
@@ -1931,7 +1931,7 @@ export function memoryFileOfPath(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return "";
   if (/\.md$/i.test(trimmed)) return trimmed;
-  return `${trimmed.replace(/[\\/]+$/, "")}/${USER_REFLEX_FILENAME}`;
+  return `${trimmed.replace(/[\\/]+$/, "")}/${USER_CARDINAL_FILENAME}`;
 }
 
 async function expandHomePath(value: string): Promise<string> {
@@ -1966,11 +1966,11 @@ export async function defaultUserMemoryFile(): Promise<string> {
   };
   const configured = process.env.XDG_DOCUMENTS_DIR?.trim() || (await fromConfig());
   const directory = await expandHomePath(configured || "Documents");
-  return `${directory}/${USER_REFLEX_FILENAME}`;
+  return `${directory}/${USER_CARDINAL_FILENAME}`;
 }
 
 // Resolves the configured user-memory file. `~` and relative paths resolve
-// against the home directory. The default is USER_REFLEX.md in the system
+// against the home directory. The default is USER_CARDINAL.md in the system
 // Documents directory, so a hand-written embeddings config without a path
 // still gets the documented default location.
 export async function resolveUserMemoryFile(config: EmbeddingsConfig): Promise<string> {
@@ -1979,7 +1979,7 @@ export async function resolveUserMemoryFile(config: EmbeddingsConfig): Promise<s
   return defaultUserMemoryFile();
 }
 
-// Creates USER_REFLEX.md with its header when the configured path has no file
+// Creates USER_CARDINAL.md with its header when the configured path has no file
 // yet. The containing directory is created too (the user may point at a new
 // folder). An existing file is never touched, and the file lives outside the
 // project so no repository is ever changed by this feature.
@@ -1995,7 +1995,7 @@ export async function ensureUserMemoryFile(config: EmbeddingsConfig): Promise<st
     } catch {
       // absent: create it below
     }
-    await writeFile(file, USER_REFLEX_HEADER, { flag: "wx" }).catch((error: any) => {
+    await writeFile(file, USER_CARDINAL_HEADER, { flag: "wx" }).catch((error: any) => {
       // Another process may have created it between stat and write.
       if (error?.code !== "EEXIST") throw error;
     });
@@ -2693,7 +2693,7 @@ export async function healProjectMemoryFile(root: string | undefined): Promise<n
   return removed;
 }
 
-// Chooses the units the USER_REFLEX.md auto-heal should remove. Unlike the
+// Chooses the units the USER_CARDINAL.md auto-heal should remove. Unlike the
 // project variant it never applies the session-bound filter: user preferences
 // legitimately speak in the first person, so only junk shapes (logs, code,
 // HTML, credentials, fragments) and duplicate groups are removed here. Legacy
@@ -2768,7 +2768,7 @@ async function userMemoryHealSignature(file: string, semantic: boolean): Promise
   return `memory:${info.mtimeMs}:${info.size}:semantic:${semantic}`;
 }
 
-// Cleans the cross-project USER_REFLEX.md the way healProjectMemoryFile cleans
+// Cleans the cross-project USER_CARDINAL.md the way healProjectMemoryFile cleans
 // .ai/LONGTERM.md: a deterministic pass removes junk-shaped units (terminal
 // output, code snippets, HTML, credentials, fragments) and duplicate groups;
 // when an embeddings client is available the most recent units are also
@@ -2832,10 +2832,10 @@ export async function healUserMemoryFile(
     if (next === existing) return 0;
     await writeFile(file, next);
     longTermCache.delete(file);
-    console.log(`[System One Memory]: Auto-healed ${redundant.size} non-preference or duplicate fact(s) in USER_REFLEX.md.`);
+    console.log(`[System One Memory]: Auto-healed ${redundant.size} non-preference or duplicate fact(s) in USER_CARDINAL.md.`);
     return redundant.size;
   }).catch((error: any) => {
-    console.warn(`[System One Memory]: Could not auto-heal USER_REFLEX.md (${error?.message ?? error}).`);
+    console.warn(`[System One Memory]: Could not auto-heal USER_CARDINAL.md (${error?.message ?? error}).`);
     return 0;
   });
 
@@ -2845,7 +2845,7 @@ export async function healUserMemoryFile(
 }
 
 // The closest stored facts to a free-form query. Used only to point the model
-// at the exact text when reflex_forget cannot find a literal match; semantic
+// at the exact text when cardinal_forget cannot find a literal match; semantic
 // similarity alone never deletes anything.
 export async function closestMemoryUnits(
   client: EmbeddingClient,
@@ -3019,11 +3019,11 @@ export async function retrieveUserMemory(
     maxChars: MEMORY_MAX_CHARS,
     maxChunks: USER_MEMORY_RETRIEVAL_MAX_CHUNKS,
     intro:
-      "[User preference memory] Standing preferences recorded in USER_REFLEX.md, shared across every project and task " +
+      "[User preference memory] Standing preferences recorded in USER_CARDINAL.md, shared across every project and task " +
       `(retrieved for this request; the full file is available if you need more). ${USER_MEMORY_PRECEDENCE_NOTE}` +
       " Preferences retrieved for this request:",
     removalTool: USER_MEMORY_FORGET_TOOL,
-    label: "USER_REFLEX.md",
+    label: "USER_CARDINAL.md",
   });
 }
 
@@ -3171,7 +3171,7 @@ export async function pruneSupersededMemoryFacts(
 export interface MemoryWriteContext {
   config?: SystemOneConfig;
   embeddings?: EmbeddingClient | null;
-  // Only an explicit reflex_remember / reflex_remember_user may delete older
+  // Only an explicit cardinal_remember / cardinal_remember_user may delete older
   // facts. Background capture and compaction write facts extracted from older
   // turns, so removing a stored fact on their word could delete a newer
   // correction another session saved.
@@ -3273,7 +3273,7 @@ export async function appendProjectMemoryFacts(
   return appendMemoryFacts(`${dir}/LONGTERM.md`, LONGTERM_HEADER, ".ai/LONGTERM.md", lines, sessionID, context, guidance);
 }
 
-// Appends user preferences to the cross-project USER_REFLEX.md. No project
+// Appends user preferences to the cross-project USER_CARDINAL.md. No project
 // check: the file's configured path is the only requirement.
 export async function appendUserMemoryFacts(
   config: EmbeddingsConfig,
@@ -3283,7 +3283,7 @@ export async function appendUserMemoryFacts(
 ): Promise<MemoryWriteResult> {
   if (!config.userMemory) return { added: 0, removed: [] };
   const file = await resolveUserMemoryFile(config);
-  return appendMemoryFacts(file, USER_REFLEX_HEADER, "USER_REFLEX.md", lines, sessionID, context);
+  return appendMemoryFacts(file, USER_CARDINAL_HEADER, "USER_CARDINAL.md", lines, sessionID, context);
 }
 
 // Removes a fact named by the model. Literal matches (exact, then a unique
@@ -3359,7 +3359,7 @@ export async function forgetUserMemoryFact(
 ): Promise<MemoryForgetOutcome> {
   if (!config.userMemory) return { disabled: true, absent: false, removed: [], candidates: [] };
   const file = await resolveUserMemoryFile(config);
-  return forgetMemoryFact(file, fact, client, "USER_REFLEX.md");
+  return forgetMemoryFact(file, fact, client, "USER_CARDINAL.md");
 }
 
 // Automatic capture for sessions that never reach the compaction path. The
@@ -3675,7 +3675,7 @@ export function isSearchableFile(name: string): boolean {
   const lower = name.toLowerCase();
   // The memory files have their own retrieval path; if a user-memory location
   // happens to sit inside the project, search must not duplicate it.
-  if (name === "LONGTERM.md" || name === USER_REFLEX_FILENAME) return false;
+  if (name === "LONGTERM.md" || name === USER_CARDINAL_FILENAME) return false;
   if (SEARCH_SKIP_FILES.has(name)) return false;
   // Never index credential material: semantic search must not become a path
   // around the shell guardrail's "do not leak environment keys" rule.
