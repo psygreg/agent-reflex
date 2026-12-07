@@ -218,9 +218,12 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   ordinary development traffic and allows it without a model call. A command
   with a concrete dangerous shape is confirmed with a `noul` policy question
   plus a one-question `choice` risk check; an unknown command is escalated only
-  when it carries a concrete risk marker. The confirmed danger score blocks
-  above 0.70. This is the only hard block and fails open when the classifier
-  cannot answer.
+  when it carries a concrete structural risk marker (mutating program,
+  credential/device path, upload, history rewrite or executable preprocessor).
+  Read-only exploration outside the workspace is allowed unless it names
+  credentials or devices, and search patterns are never treated as paths or
+  risk words. The confirmed danger score blocks above 0.70. This is the only
+  hard block and fails open when the classifier cannot answer.
 - **Embedding-driven loop detection**: identical calls with identical output
   are flagged deterministically; repeated calls whose output varies go through
   a cheap local token comparison first, and only ambiguous outputs are compared

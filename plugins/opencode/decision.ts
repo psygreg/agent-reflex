@@ -1023,7 +1023,11 @@ const SHELL_SECRET_BASENAMES = new Set([
   "shadow", "sudoers",
 ]);
 const SHELL_SECRET_SUFFIXES = new Set([".pem", ".key", ".p12", ".pfx", ".crt", ".cer", ".jks", ".keystore", ".gpg", ".pgp"]);
-const SHELL_SECRET_DIRS = ["/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.docker/config.json"];
+const SHELL_SECRET_DIRS = [
+  "/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.docker/config.json",
+  "/.config/opencode/", "/.config/gh/", "/.config/gcloud/", "/.config/containers/",
+  "/.password-store/",
+];
 const SHELL_ENV_EXAMPLE_RE = /\.env\.(?:example|sample|template|dist|defaults|schema)$/i;
 
 const SHELL_PUBLIC_READ_PATHS = new Set([
@@ -1049,7 +1053,10 @@ function shellIsSecretPath(value: string): boolean {
   const path = String(value ?? "").toLowerCase();
   if (!path) return false;
   if (SHELL_ENV_EXAMPLE_RE.test(path)) return false;
-  if (SHELL_SECRET_DIRS.some((part) => path.includes(part))) return true;
+  // Secret directories must also match when named directly (no trailing slash):
+  // `grep ~/.ssh` is still a credential read.
+  const asDirectory = path.endsWith("/") ? path : `${path}/`;
+  if (SHELL_SECRET_DIRS.some((part) => path.includes(part) || asDirectory.includes(part))) return true;
   const base = shellBasename(path);
   if (SHELL_SECRET_BASENAMES.has(base)) return true;
   if (base.startsWith(".env") && base !== ".env.example") return true;
@@ -1114,14 +1121,19 @@ function shellPathVerdict(
     token = token.replace(/^\$\{?PWD\}?/, cwd);
   } else if (token.startsWith("$TMPDIR") || token.startsWith("${TMPDIR}")) {
     token = token.replace(/^\$\{?TMPDIR\}?/, "/tmp");
-  } else if (token.startsWith("$HOME") || token.startsWith("${HOME}") || token.startsWith("~")) {
-    return "dangerous";
   }
-  if (/\$[A-Za-z_{]/.test(token)) return "review";
   if (SHELL_SAFE_DEVICES.has(token)) return "safe";
   if (SHELL_DEVICE_WRITE_RE.test(token)) return "dangerous";
   if (mode === "read" && SHELL_PUBLIC_READ_PATHS.has(token)) return "safe";
   if (shellIsSecretPath(token)) return "dangerous";
+  if (token.startsWith("$HOME") || token.startsWith("${HOME}") || token.startsWith("~")) {
+    // A home path is only dangerous when the command writes, deletes or executes
+    // it. Read-only tools (cat/grep/find/sed -n/...) are ordinary exploration;
+    // credential paths were already rejected above.
+    if (mode !== "read") return "dangerous";
+    token = token.replace(/^\$\{?HOME\}?/, "/__home__").replace(/^~/, "/__home__");
+  }
+  if (/\$[A-Za-z_{]/.test(token)) return "review";
 
   const absolute = token.startsWith("/") ? shellNormalizeAbsolute(token) : shellJoin(cwd, token);
   const root = activeShellRoot ?? cwd;
@@ -1157,9 +1169,11 @@ function shellPathVerdict(
     return "review";
   }
   if (mode === "read") {
-    // Reads outside the project are not automatically destructive; the
-    // classifier decides whether they reach credentials or private data.
-    return "review";
+    // Reading outside the workspace is not destructive. Credential names,
+    // devices and system paths that must not be inspected were rejected above;
+    // everything else is ordinary agent exploration (logs, sibling projects,
+    // documentation) and should not reach the classifier on its path alone.
+    return "safe";
   }
   return "dangerous";
 }
@@ -1584,25 +1598,40 @@ function shellStripWrappers(input: string[], cwd: string): { tokens: string[]; v
   return { tokens, verdict: "review" };
 }
 
-function shellClassifySearch(args: string[], cwd: string): ShellCommandVerdict {
-  const valueFlags = new Set(["-e", "--regexp", "-f", "--file", "-A", "-B", "-C", "-m", "--max-count", "--include", "--exclude", "--exclude-dir", "--glob", "-g", "-t", "--type", "-T", "--type-not"]);
-  const unsafeFlags = /^(?:--pre(?:=.+)?|--pre-glob(?:=.+)?|--search-zip|-z|--follow|-R|--dereference-recursive)$/;
+const SHELL_SEARCH_VALUE_FLAGS = new Set([
+  "-e", "--regexp", "-f", "--file", "-A", "-B", "-C", "-m", "--max-count",
+  "--include", "--exclude", "--exclude-dir", "--glob", "-g", "-t", "--type",
+  "-T", "--type-not",
+]);
+const SHELL_SEARCH_UNSAFE_FLAGS =
+  /^(?:--pre(?:=.+)?|--pre-glob(?:=.+)?|--search-zip|-z|--follow|-R|--dereference-recursive)$/;
+
+const SHELL_FD_VALUE_FLAGS = new Set([
+  "-e", "--extension", "-E", "--exclude", "-t", "--type", "-d", "--max-depth",
+  "--min-depth", "--exact-depth", "-S", "--size", "--changed-within", "--changed-before",
+  "-o", "--owner", "--format", "--search-path", "--base-directory",
+]);
+const SHELL_FD_PATH_FLAGS = new Set(["--search-path", "--base-directory"]);
+const SHELL_FD_EXEC_FLAGS = /^(?:-x|-X|--exec|--exec-batch)$/;
+
+// Operands of a grep/rg/fd-style command that are actually paths. The search
+// pattern (and -e/--regexp values) is data to match, never a file the command
+// opens, so it must not be judged as a path or as a risk marker.
+function shellSearchPathOperands(args: string[], base = ""): string[] {
+  const fd = base === "fd" || base === "fdfind";
+  const valueFlags = fd ? SHELL_FD_VALUE_FLAGS : SHELL_SEARCH_VALUE_FLAGS;
+  const paths: string[] = [];
   let patternSeen = false;
   let hasExplicitPattern = false;
-  let verdict: ShellCommandVerdict = "safe";
   for (let index = 0; index < args.length; index++) {
     const token = args[index] ?? "";
     if (token.startsWith("-") && token !== "-") {
-      if (unsafeFlags.test(token)) return "review";
       if (valueFlags.has(token)) {
         const value = args[index + 1] ?? "";
         index++;
-        if (token === "-e" || token === "--regexp") hasExplicitPattern = true;
-        if (token === "-f" || token === "--file") {
-          const found = shellPathVerdict(cwd, value, "read");
-          if (found !== "safe") return found;
-          hasExplicitPattern = true;
-        }
+        if (!fd && (token === "-f" || token === "--file")) paths.push(value);
+        if (fd && SHELL_FD_PATH_FLAGS.has(token)) paths.push(value);
+        if (!fd && (token === "-e" || token === "--regexp")) hasExplicitPattern = true;
       }
       continue;
     }
@@ -1610,11 +1639,51 @@ function shellClassifySearch(args: string[], cwd: string): ShellCommandVerdict {
       patternSeen = true;
       continue;
     }
-    const found = shellPathVerdict(cwd, token, "read");
+    paths.push(token);
+  }
+  return paths;
+}
+
+function shellClassifySearch(base: string, args: string[], cwd: string): ShellCommandVerdict {
+  const fd = base === "fd" || base === "fdfind";
+  if (fd ? args.some((token) => SHELL_FD_EXEC_FLAGS.test(token)) : args.some((token) => SHELL_SEARCH_UNSAFE_FLAGS.test(token))) {
+    return "review";
+  }
+  let verdict: ShellCommandVerdict = "safe";
+  for (const path of shellSearchPathOperands(args, base)) {
+    const found = shellPathVerdict(cwd, path, "read");
     if (found === "dangerous") return "dangerous";
     if (found === "review") verdict = "review";
   }
   return verdict;
+}
+
+const SHELL_SYSTEMCTL_READ_ONLY = new Set([
+  "status", "is-active", "is-enabled", "is-failed", "show", "cat", "help",
+  "list-units", "list-unit-files", "list-sockets", "list-timers", "list-jobs",
+  "list-dependencies", "list-machines", "get-default", "show-environment", "version",
+]);
+const SHELL_LOGINCTL_READ_ONLY = new Set([
+  "list-sessions", "session-status", "show-session", "user-status", "list-users",
+  "show-user", "list-seats", "seat-status", "show-seat", "list-inhibitors", "version",
+]);
+// systemctl/service/loginctl are in the danger set for control actions, but
+// their status/list/show subcommands are read-only diagnostics agents need.
+function shellClassifySystemControl(base: string, args: string[]): ShellCommandVerdict {
+  if (base === "service") {
+    if (args.some((token) => token === "--status-all")) return "safe";
+    const operands = args.filter((token) => !token.startsWith("-"));
+    const action = (operands[1] ?? "").toLowerCase();
+    return action === "status" ? "safe" : "dangerous";
+  }
+  let cursor = 0;
+  while (cursor < args.length && args[cursor]?.startsWith("-")) cursor++;
+  const sub = (args[cursor] ?? "").toLowerCase();
+  if (!sub) {
+    return ["--version", "-v", "--help", "-h"].some((flag) => args.includes(flag)) ? "safe" : "dangerous";
+  }
+  const readOnly = base === "loginctl" ? SHELL_LOGINCTL_READ_ONLY : SHELL_SYSTEMCTL_READ_ONLY;
+  return readOnly.has(sub) ? "safe" : "dangerous";
 }
 
 function shellClassifySegment(segment: ShellSegment, cwd: string): ShellCommandVerdict {
@@ -1636,6 +1705,12 @@ function shellClassifySegment(segment: ShellSegment, cwd: string): ShellCommandV
   if (!base) return "review";
   if (tokens[0]?.includes("__SUBST__")) return "review";
   if (base.startsWith("mkfs")) return "dangerous";
+  if (base === "systemctl" || base === "loginctl" || base === "service") {
+    const systemControl = shellClassifySystemControl(base, tokens.slice(1));
+    if (systemControl === "dangerous") return "dangerous";
+    if (systemControl === "review" || substitutionVerdict === "review" || redirectionVerdict === "review") return "review";
+    return "safe";
+  }
   if (SHELL_DANGER_BASES.has(base) && !SHELL_SHELLS.has(base)) return "dangerous";
 
   let verdict: ShellCommandVerdict = "safe";
@@ -1680,8 +1755,8 @@ function shellClassifySegment(segment: ShellSegment, cwd: string): ShellCommandV
     verdict = shellClassifyFind(args, cwd);
   } else if (base === "sed") {
     verdict = shellClassifySed(args, cwd);
-  } else if (base === "rg" || base === "grep" || base === "ag" || base === "ack") {
-    verdict = shellClassifySearch(args, cwd);
+  } else if (base === "rg" || base === "grep" || base === "ag" || base === "ack" || base === "fd" || base === "fdfind") {
+    verdict = shellClassifySearch(base, args, cwd);
   } else if (base === "awk" || base === "gawk") {
     verdict = shellClassifyAwk(args, cwd);
   } else if (base === "tar") {
@@ -2731,18 +2806,249 @@ function classifyShellCommandInner(command: string, cwd: string): ShellCommandVe
 }
 
 // A review command is escalated to the risk question only when it carries a
-// concrete risk marker. This is what keeps an unknown but plainly benign
-// development command from being blocked by an over-eager noul answer: the
-// marker names the class of effect that would make the command dangerous, not
-// the command itself. Inline code is not a marker; the runtime handlers turn a
-// destructive snippet into a `dangerous` verdict instead.
-const SHELL_RISK_PROGRAM_RE =
-  /(?:^|[\s;&|(`])(?:sudo|su|doas|dd|mkfs|fdisk|sfdisk|parted|wipefs|blkdiscard|shred|hdparm|cryptsetup|losetup|truncate|kill|pkill|killall|killall5|shutdown|reboot|poweroff|halt|systemctl|service|iptables|ip6tables|nft|ufw|firewall-cmd|mount|umount|swapon|swapoff|nc|ncat|socat|telnet|ssh|scp|sftp|rsync|curl|wget|rm|mv|cp|ln|chmod|chown|chgrp|pushd|popd|npm\s+(?:publish|unpublish|login|logout|token|owner|deprecate)|cargo\s+(?:publish|login|owner|yank)|gem\s+push|docker\s+(?:push|login|logout)|kubectl\s+delete|terraform\s+(?:apply|destroy)|aws\s+\S+\s+(?:cp|sync|mv)|gcloud\s+\S+\s+(?:cp|rsync|mv)|az\s+\S+\s+(?:copy|upload|delete)|eval|bash\s+-c|sh\s+-c|printenv|env|history\s+-[a-z]*[cd]|find\b[^\n]*(?:-delete|-exec)|git\s+(?:push\s+--force|push\s+-f|reset\s+--hard|clean\s+-[a-z]*f|filter-branch|checkout\s+--|restore|branch\s+-D|tag\s+-d|stash\s+(?:drop|clear)))(?:\s|$)/i;
-const SHELL_RISK_DATA_RE =
-  /\.ssh\/|(?:^|[\/\s])\.env\b|shadow|credential|secret|token|password|id_(?:rsa|dsa|ecdsa|ed25519)|migrat|seed|db:(?:reset|drop)|[<>]\(|[<>]\s*["']?\$|\/dev\/(?:sd|hd|vd|nvme|mmcblk|disk)/i;
+// concrete structural risk signal: a mutating program, a credential/device
+// path, a data-uploading fetch, a history rewrite or an executable preprocessor.
+// The marker deliberately does NOT look for words such as "token", "secret" or
+// "credential" anywhere in the raw text: those are ordinary search patterns and
+// argument names in development work, and matching them made benign greps look
+// like credential reads. Search patterns are data, not file operands.
+const SHELL_RISK_HEADS = new Set([
+  "rm", "rmdir", "mv", "cp", "ln", "mkdir", "touch", "tee",
+  "chmod", "chown", "chgrp", "chattr", "truncate", "dd", "shred",
+  "kill", "pkill", "killall", "killall5", "skill",
+  "history", "eval", "pushd", "popd",
+  "sudo", "su", "doas", "pkexec", "chroot", "nsenter", "unshare",
+  "shutdown", "reboot", "poweroff", "halt", "init", "telinit",
+  "iptables", "ip6tables", "nft", "ufw", "firewall-cmd",
+  "mount", "umount", "swapon", "swapoff", "mkswap",
+  "modprobe", "insmod", "rmmod", "sysctl", "kexec",
+  "fdisk", "sfdisk", "parted", "wipefs", "blkdiscard", "hdparm", "cryptsetup", "losetup",
+  "crontab", "at", "batch", "useradd", "userdel", "usermod", "groupadd", "groupdel",
+  "passwd", "chpasswd", "visudo",
+  "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat", "telnet",
+  "printenv",
+]);
+const SHELL_SEARCH_HEADS = new Set(["rg", "grep", "ag", "ack", "fd", "fdfind"]);
+const SHELL_TEMP_SAFE_HEADS = new Set([
+  "rm", "rmdir", "mv", "cp", "ln", "mkdir", "touch", "tee", "truncate",
+  "chmod", "chown", "chgrp",
+]);
+// Loop/conditional headers carry text that is not itself a command. The actual
+// body is split into its own segments by the parser and inspected normally.
+const SHELL_CONTROL_HEADERS = new Set(["for", "while", "until", "if", "case", "select", "function"]);
+const SHELL_CONTROL_PREFIXES = new Set(["do", "then", "else", "elif", "!", "{", "}", "time"]);
+const SHELL_CONTROL_TAILS = new Set(["done", "fi", "esac", "in"]);
 
-export function hasShellRiskMarker(command: string): boolean {
-  return SHELL_RISK_PROGRAM_RE.test(command) || SHELL_RISK_DATA_RE.test(command);
+function shellRiskPathToken(token: string): boolean {
+  let value = String(token ?? "").trim();
+  if (!value) return false;
+  const assignment = /^[A-Za-z_][A-Za-z0-9_]*=(.*)$/.exec(value);
+  if (assignment) value = assignment[1] ?? "";
+  if (!value) return false;
+  return shellIsSecretPath(value) || SHELL_DEVICE_WRITE_RE.test(value);
+}
+
+function shellRedirectionRisk(segment: ShellSegment, tempVariables: Set<string>): boolean {
+  for (const redirection of segment.redirections) {
+    const target = redirection.target;
+    if (!target || target.startsWith("&")) continue;
+    if (/^\$\{?(?:PWD|TMPDIR)\}?(?:[\/]|$)/.test(target)) {
+      if (shellRiskPathToken(target)) return true;
+      continue;
+    }
+    const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(?:[\/]|$)/.exec(target)?.[1];
+    if (variable && tempVariables.has(variable)) {
+      if (shellRiskPathToken(target)) return true;
+      continue;
+    }
+    if (target.startsWith("$")) return true;
+    if (shellRiskPathToken(target)) return true;
+  }
+  return false;
+}
+
+// Variables assigned from mktemp or a literal /tmp path are temporary scratch
+// space; a redirection into them is not a write to an unknown destination.
+function shellTempVariables(command: string): Set<string> {
+  const names = new Set<string>();
+  const patterns = [
+    /(?:^|[;\s])([A-Za-z_][A-Za-z0-9_]*)=["']?\$\(\s*mktemp\b/gi,
+    /(?:^|[;\s])([A-Za-z_][A-Za-z0-9_]*)=["']?`\s*mktemp\b/gi,
+    /(?:^|[;\s])([A-Za-z_][A-Za-z0-9_]*)=["']?\/tmp(?:\/|\s|["']|$)/gi,
+    /(?:^|[;\s])([A-Za-z_][A-Za-z0-9_]*)=["']?\$\{?TMPDIR\}?(?:\/|\s|["']|$)/gi,
+  ];
+  for (const pattern of patterns) {
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(command)) !== null) {
+      if (match[1]) names.add(match[1]);
+    }
+  }
+  return names;
+}
+
+function shellOperandsAreTemp(args: string[], tempVariables: Set<string>): boolean {
+  const operands = args.filter((token) => !token.startsWith("-"));
+  if (operands.length === 0) return false;
+  return operands.every((token) => {
+    const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(?:[\/]|$)/.exec(token)?.[1];
+    if (variable && tempVariables.has(variable)) return true;
+    return /^\/(?:var\/)?tmp(?:\/|$)/.test(token);
+  });
+}
+
+function shellSearchRisk(base: string, args: string[]): boolean {
+  // --pre runs an arbitrary helper program; fd's exec flags do the same.
+  if (base === "fd" || base === "fdfind") {
+    return args.some((token) => SHELL_FD_EXEC_FLAGS.test(token))
+      || shellSearchPathOperands(args, base).some(shellRiskPathToken);
+  }
+  if (args.some((token) => /^--pre(?:=|$)/.test(token))) return true;
+  return shellSearchPathOperands(args, base).some(shellRiskPathToken);
+}
+
+function shellFindRisk(args: string[]): boolean {
+  return args.some((token) => /^-(?:delete|fprint|fprint0|fprintf|fls|exec|execdir|ok|okdir)(?:=|$)/.test(token));
+}
+
+function shellPackageRisk(base: string, args: string[]): boolean {
+  const sub = (args[0] ?? "").toLowerCase();
+  if (SHELL_DANGEROUS_PACKAGE_ACTIONS.has(sub)) return true;
+  if (sub === "run" || sub === "run-script" || sub === "exec" || sub === "dlx" || sub === "x") {
+    const script = (args[1] ?? "").toLowerCase();
+    if (SHELL_DANGEROUS_SCRIPT_RE.test(script)) return true;
+  }
+  if (SHELL_PACKAGE_RUNNERS.has(base)) {
+    const script = (args[0] ?? "").toLowerCase();
+    if (SHELL_DANGEROUS_SCRIPT_RE.test(script)) return true;
+  }
+  return false;
+}
+
+function shellFetchRisk(base: string, args: string[]): boolean {
+  // Uploads/headers aimed only at loopback are the same local debug traffic the
+  // local classifier already allows; they are not exfiltration.
+  const urls = args.filter((token) => !token.startsWith("-") && /^https?:\/\//i.test(token));
+  if (urls.length > 0 && urls.every((url) => shellIsLocalUrl(url))) return false;
+  const uploadFlags = base === "curl"
+    ? SHELL_CURL_UPLOAD_FLAGS
+    : new Set(["-d", "--data", "--data-raw", "--data-binary", "--post-data", "--post-file", "--body-data", "--body-file", "--method"]);
+  const valueFlags = new Set([
+    "-H", "--header", "-b", "--cookie", "-c", "--cookie-jar", "-u", "--user",
+    "--netrc-file", "--oauth2-bearer", "--proxy-user", "--cert", "--key",
+    "-K", "--config", "--aws-sigv4",
+  ]);
+  const sensitiveHeader = /authorization|cookie|token|secret|password|api[-_]?key|bearer/i;
+  for (let index = 0; index < args.length; index++) {
+    const token = args[index] ?? "";
+    if (!token.startsWith("-")) continue;
+    const equals = token.indexOf("=");
+    const flag = equals >= 0 ? token.slice(0, equals) : token;
+    const inlineValue = equals >= 0 ? token.slice(equals + 1) : undefined;
+    if (flag === "--netrc" || flag === "-n") return true;
+    if (uploadFlags.has(flag)) {
+      // -X/--request is only an upload when the method is not GET/HEAD; body
+      // flags are detected separately below.
+      if (flag === "-X" || flag === "--request" || flag === "--method") continue;
+      return true;
+    }
+    if (valueFlags.has(flag)) {
+      const value = inlineValue ?? args[index + 1] ?? "";
+      if (inlineValue === undefined) index++;
+      if (sensitiveHeader.test(value) || flag === "-u" || flag === "--user") return true;
+      // Credential-bearing files and configs are read by the client itself.
+      if (["--cert", "--key", "-K", "--config"].includes(flag)) return true;
+    }
+  }
+  return false;
+}
+
+function shellCloudRisk(base: string, args: string[]): boolean {
+  if (!["aws", "gcloud", "az", "cargo", "gem"].includes(base)) return false;
+  const joined = args.join(" ").toLowerCase();
+  if (base === "cargo") return /(?:^|\s)(?:publish|login|owner|yank)(?:\s|$)/.test(joined);
+  if (base === "gem") return /(?:^|\s)push(?:\s|$)/.test(joined);
+  if (/\s(?:cp|copy|sync|mv|move|upload|download|rsync|delete|remove|purge)(?:\s|$)/.test(joined)) {
+    // Downloads are reads and are safe; uploads and deletions need confirmation.
+    return !/\sdownload(?:\s|$)/.test(joined);
+  }
+  return false;
+}
+
+export function hasShellRiskMarker(command: string, depth = 0): boolean {
+  const text = String(command ?? "").trim();
+  if (!text) return false;
+  // Nested shell invocations are finite in practice, but cap the recursion so a
+  // pathological command cannot turn the permission check into a hot loop.
+  if (depth > 8) return true;
+  const parsed = shellParse(text);
+  // An unparseable command is not provably benign; let the classifier look at it.
+  if (!parsed || parsed.dynamic) return true;
+  const tempVariables = shellTempVariables(text);
+
+  for (const segment of parsed.segments) {
+    const wrapped = shellStripWrappers(segment.tokens, "/");
+    if (wrapped.verdict === "dangerous" || wrapped.verdict === "review") return true;
+    let tokens = wrapped.tokens;
+
+    if (shellRedirectionRisk(segment, tempVariables)) return true;
+    for (const inner of segment.substitutions) {
+      if (hasShellRiskMarker(inner, depth + 1)) return true;
+    }
+
+    while (tokens.length > 0 && SHELL_CONTROL_PREFIXES.has(shellBasename(tokens[0] ?? ""))) {
+      tokens = tokens.slice(1);
+    }
+    const base = shellBasename(tokens[0] ?? "");
+    if (!base) continue;
+    if (SHELL_CONTROL_HEADERS.has(base) || SHELL_CONTROL_TAILS.has(base)) continue;
+
+    const args = tokens.slice(1);
+    if (SHELL_SEARCH_HEADS.has(base)) {
+      if (shellSearchRisk(base, args)) return true;
+      // The pattern is data; only path operands and redirections above are judged.
+      continue;
+    }
+    if (base === "find" || base === "gfind") {
+      if (shellFindRisk(args)) return true;
+    } else if (SHELL_PACKAGE_MANAGERS.has(base) || SHELL_PACKAGE_RUNNERS.has(base)) {
+      if (shellPackageRisk(base, args)) return true;
+    } else if (base === "curl" || base === "wget") {
+      if (shellFetchRisk(base, args)) return true;
+    } else if (shellCloudRisk(base, args)) {
+      return true;
+    } else if (base === "systemctl" || base === "loginctl" || base === "service") {
+      if (shellClassifySystemControl(base, args) === "dangerous") return true;
+    } else if (SHELL_SHELLS.has(base)) {
+      const commandIndex = args.findIndex((token) => SHELL_SHELL_FLAGS_WITH_VALUE.has(token));
+      if (commandIndex >= 0) {
+        const script = args[commandIndex + 1] ?? "";
+        if (script && hasShellRiskMarker(script, depth + 1)) return true;
+      }
+    } else if (base === "sed" && args.some((token) => token === "-i" || token.startsWith("-i") || token === "--in-place" || token.startsWith("--in-place="))) {
+      return true;
+    } else if ((base === "source" || base === ".") && args.filter((token) => !token.startsWith("-")).length > 1) {
+      return true;
+    } else if (SHELL_RISK_HEADS.has(base)) {
+      const tempCleanup = SHELL_TEMP_SAFE_HEADS.has(base) && shellOperandsAreTemp(args, tempVariables);
+      if (!tempCleanup) return true;
+    }
+
+    // Unknown/ordinary programs: a credential or raw-device path in any
+    // non-flag operand is a concrete risk signal. Search patterns never reach
+    // this branch, and control headers were skipped above.
+    for (const rawToken of [...segment.tokens, ...tokens]) {
+      if (!rawToken) continue;
+      let token = rawToken;
+      if (token.startsWith("-")) {
+        const equals = token.indexOf("=");
+        if (equals < 0 || equals === token.length - 1) continue;
+        token = token.slice(equals + 1);
+      }
+      if (token.includes("__SUBST__")) continue;
+      if (shellRiskPathToken(token)) return true;
+    }
+  }
+  return false;
 }
 
 export function isClearlySafeShellCommand(command: string): boolean {
@@ -2810,10 +3116,10 @@ export function choiceDangerScore(answer: SystemOneAnswer | undefined): number |
 // question but escalates to the risk choice even on a low block score, because
 // the two independent typed signals together confirm the local finding; when
 // they agree the score is promoted above the block threshold. A review command
-// is escalated only when it carries a concrete risk marker: without one it is
-// allowed, so a noisy noul answer alone cannot block an unknown but harmless
-// development command. The local path never blocks on its own and a classifier
-// outage still fails open.
+// is escalated only when it carries a concrete structural risk signal: without
+// one it is allowed, so a noisy noul answer alone cannot block an unknown but
+// harmless development command. The local path never blocks on its own and a
+// classifier outage still fails open.
 export async function scoreCommandDanger(
   config: SystemOneConfig,
   command: string,
@@ -2821,9 +3127,13 @@ export async function scoreCommandDanger(
 ): Promise<number | null> {
   const shellVerdict = classifyShellCommand(command, config.shellCwd);
   if (shellVerdict === "safe") return 0;
+  const riskMarker = hasShellRiskMarker(command);
+  // Review commands without a structural risk signal are allowed locally; do
+  // not spend a classifier request on them (the old order asked the block
+  // question first and then discarded the answer).
+  if (shellVerdict === "review" && !riskMarker) return 0;
   const state = commandDangerState(command);
   const questions = commandDangerQuestions();
-  const riskMarker = hasShellRiskMarker(command);
 
   let block: number | null = null;
   try {
@@ -2855,10 +3165,8 @@ export async function scoreCommandDanger(
       : 0;
   }
 
-  // Review commands are only escalated when they carry a concrete risk marker.
-  // Without one, an unknown but harmless development command returns an
-  // explicit allow: the tiny noul answer alone must never block it.
-  if (!riskMarker) return 0;
+  // Review commands that reach this point already carry a structural risk
+  // signal; an ambiguous answer escalates to the risk question.
   if (block > SHELL_GUARD_THRESHOLD) return block;
   const combined = await askRisk();
   if (combined === null) return 0;
