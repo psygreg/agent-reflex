@@ -228,44 +228,22 @@ export const DIGEST_BUCKETS: Record<string, DigestBucket> = {
   pending: { description: "Open questions, TODOs, or next steps agreed but not yet completed", keywords: ["todo", "next", "later", "pending", "open question", "remaining", "still need", "follow up", "unresolved"] },
 };
 
-// User-preference buckets for the cross-project USER_REFLEX.md memory. The
-// project digest deliberately stays about the repository; this one looks for
-// the user's standing preferences, which survive the project and the task:
-// how they want to be answered, how they want work carried out, the tools and
-// conventions they favor, their environment, stable personal context, and the
-// boundaries they do not want crossed. Candidate sentences become options and
-// the embedding picks the closest one per category, so only the specific
-// preference is kept.
-export const USER_PREFERENCE_BUCKETS: Record<string, DigestBucket> = {
-  communication: {
-    description: "How the user wants answers communicated (language, tone, length, formatting, level of explanation)",
-    keywords: ["respond", "reply", "answer", "explain", "explanation", "concise", "brief", "detailed", "verbose", "tone", "language", "format", "markdown", "bullet", "short", "direct", "honest", "summarize", "summary"],
-  },
-  workflow: {
-    description: "How the user wants work carried out (planning, testing, reviewing, committing, asking before acting)",
-    keywords: ["workflow", "process", "plan", "review", "commit", "push", "confirm", "ask first", "before acting", "iterate", "verify", "approval", "autonomously", "step by step", "test suite", "run the tests", "tests first"],
-  },
-  tools: {
-    description: "Tools, libraries, commands or applications the user favors or wants avoided",
-    keywords: ["tool", "library", "framework", "package", "npm", "bun", "pnpm", "yarn", "pip", "uv", "cargo", "docker", "podman", "editor", "vim", "neovim", "vscode", "cli", "command", "instead of", "avoid"],
-  },
-  codeStyle: {
-    description: "Code style or engineering conventions the user wants followed (naming, structure, comments, typing, patterns)",
-    keywords: ["style", "naming", "convention", "comment", "typescript", "javascript", "python", "rust", "golang", "explicit", "import", "lint", "semantic", "architecture", "function", "class", "variable", "documentation", "docstring"],
-  },
-  environment: {
-    description: "The user's platform, environment or setup preferences (OS, shell, editor, device, paths, versions)",
-    keywords: ["environment", "system", "linux", "windows", "macos", "shell", "bash", "zsh", "fish", "terminal", "container", "version", "device", "distro", "arch", "nix", "fedora", "ubuntu", "debian", "desktop"],
-  },
-  personal: {
-    description: "Stable personal context or preferences unrelated to coding (language, name, accessibility, interests, constraints)",
-    keywords: ["i am", "i'm", "my name", "call me", "like", "love", "dislike", "hate", "timezone", "accessibility", "remember", "personal", "family", "schedule", "pronoun"],
-  },
-  boundaries: {
-    description: "Things the user does not want done or wants handled with care (avoid, privacy, cost, destructive actions)",
-    keywords: ["do not", "don't", "never", "avoid", "without", "must not", "forbidden", "careful", "privacy", "private", "secret", "credential", "cost", "expensive", "delete", "destructive", "stop"],
-  },
-};
+// USER_REFLEX.md candidates are no longer digested into bucket lines. Like the
+// durable-project-memory capture (see the "STANDING USER PREFERENCES" section),
+// user turns now go through a deterministic noise filter plus a nearest-category
+// classifier over the embeddings model, so a stored line is the user's own
+// sentence rather than a bucket-summary that drifts from the source. Only the
+// old category descriptions survive here, as legacy line prefixes that the
+// auto-heal strips when healing a file written by an older plugin version.
+const USER_PREFERENCE_LEGACY_PREFIXES = [
+  "How the user wants answers communicated (language, tone, length, formatting, level of explanation): ",
+  "How the user wants work carried out (planning, testing, reviewing, committing, asking before acting): ",
+  "Tools, libraries, commands or applications the user favors or wants avoided: ",
+  "Code style or engineering conventions the user wants followed (naming, structure, comments, typing, patterns): ",
+  "The user's platform, environment or setup preferences (OS, shell, editor, device, paths, versions): ",
+  "Stable personal context or preferences unrelated to coding (language, name, accessibility, interests, constraints): ",
+  "Things the user does not want done or wants handled with care (avoid, privacy, cost, destructive actions): ",
+];
 
 // Credential-shaped text never becomes a preference candidate. The memory file
 // is cross-project and long-lived, so a secret pasted into one conversation
@@ -273,6 +251,378 @@ export const USER_PREFERENCE_BUCKETS: Record<string, DigestBucket> = {
 // fact by hand if it is genuinely a preference.
 export const MEMORY_SECRET_CANDIDATE_RE =
   /(?:api[_-]?key|secret|password|passwd|access[_-]?token|client[_-]?secret|credential)\s*[:=]\s*\S{8,}|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|\b(?:sk|pk|ghp|gho|ghu|ghs|github_pat|xox[baprs]|AKIA)[-_]?[A-Za-z0-9_-]{12,}/i;
+
+// ---- USER-PREFERENCE DURABILITY (USER_REFLEX.md) ----
+// USER_REFLEX.md is cross-project and long-lived, so it holds the same contract
+// as .ai/LONGTERM.md: only standing preferences, never session debris. Older
+// plugin versions captured raw conversation lines (logs, code snippets, task
+// narration, repo documentation) as "preferences"; the same two-gate pattern
+// used for project facts now protects the user file:
+//  1. a deterministic preference-shape filter (terminal/log/code/HTML shapes,
+//     URLs, credentials and fragments are rejected without an embedding);
+//  2. a nearest-category classifier over the embeddings model. A sentence is
+//     stored only when its best preference category beats every transient
+//     category by a clear margin.
+// Both gates fail closed: when embeddings are unavailable the capture keeps its
+// buffer and retries later instead of writing unvetted facts.
+export const USER_PREFERENCE_MIN_SCORE = 0.5;
+export const USER_PREFERENCE_MIN_MARGIN = 0.02;
+// Same purpose as MEMORY_DURABLE_MAX_CANDIDATES: bound one background pass.
+export const USER_PREFERENCE_MAX_CANDIDATES = 48;
+
+export const USER_PREFERENCE_CATEGORIES: Record<string, MemoryDurabilityCategory> = {
+  communication: {
+    keep: true,
+    examples: [
+      "Keep answers short and direct.",
+      "Answer me in Portuguese.",
+      "Use bullet lists in explanations instead of long paragraphs.",
+      "Skip preamble and get straight to the task.",
+      "Explain changes briefly, then show the code.",
+      "Prefiro respostas concisas em português.",
+      "The user wants concise answers with short summaries.",
+      "Do not repeat the full file contents when a summary is enough.",
+      "The user prefers concise, direct answers.",
+      "Address the user informally.",
+    ],
+  },
+  workflow: {
+    keep: true,
+    examples: [
+      "Stage changes but never commit; the user reviews and commits.",
+      "Always run the type check before finishing a change.",
+      "Ask before running destructive commands.",
+      "Propose a plan and wait for approval before editing.",
+      "Write tests for every change before considering the task done.",
+      "Nunca faça commit; eu reviso as mudanças.",
+      "The user reviews every commit, so never push without asking.",
+      "Prefer to complete the task instead of speculating about missing details.",
+      "The agent prepares the changes and a human does the commit.",
+      "Check with the user before installing anything system-wide.",
+    ],
+  },
+  tools: {
+    keep: true,
+    examples: [
+      "Prefer bun over npm for running scripts.",
+      "Always use polkit instead of sudo for GUI actions.",
+      "Install this package only through the plugin manager.",
+      "Use ripgrep for searching instead of grep.",
+      "The user manages packages with apt on Debian systems.",
+      "Prefere usar bun em vez de npm.",
+      "The user runs Fedora and prefers native packaging.",
+      "Keep OpenCode installed only through the plugin manager, never a local copy.",
+      "Use systemd user units for background services.",
+      "Prefer the TUI interface over web dashboards.",
+    ],
+  },
+  codeStyle: {
+    keep: true,
+    examples: [
+      "Always include a shebang in shell scripts.",
+      "Use two spaces for indentation in TypeScript files.",
+      "Write explicit types at module boundaries.",
+      "Keep functions small and named after what they return.",
+      "Never use default exports in this workflow.",
+      "Sempre inclua o shebang nos scripts.",
+      "The user prefers explicit imports over barrel files.",
+      "Write comments explaining why, not what.",
+      "Keep configuration files formatted as JSONC with comments.",
+      "Prefer async/await over promise chains.",
+    ],
+  },
+  environment: {
+    keep: true,
+    examples: [
+      "The development machine runs Debian 13 with Fluxbox.",
+      "The user's system uses sysvinit, not systemd.",
+      "The main editor is configured with a dark theme.",
+      "The laptop has 12 GiB of RAM, so keep local models small.",
+      "O sistema é Fedora com Wayland.",
+      "The user works on a desktop with an Intel i5 processor.",
+      "The user's timezone is Europe/Lisbon.",
+      "The workstation is x86_64 with an Intel GPU.",
+      "The user communicates in Portuguese and English.",
+      "Sessions usually run from the Projects directory.",
+    ],
+  },
+  caution: {
+    keep: true,
+    examples: [
+      "Never store API keys in memory files.",
+      "Do not touch the production database without asking.",
+      "Never paste credentials into logs or transcripts.",
+      "Avoid writing anything that would leak personal information.",
+      "Não toque em arquivos fora do projeto sem pedir.",
+      "The user does not want telemetry enabled anywhere.",
+      "The user is careful about privacy, so never send code to public endpoints.",
+      "Do not reinstall packages without confirming first.",
+      "The user refuses paid subscriptions for this.",
+      "Never modify files outside the project directory.",
+    ],
+  },
+  taskNarrative: {
+    keep: false,
+    examples: [
+      "The steam installer fails because i386 packages are not enabled.",
+      "Adding a preflight check should solve the dependency error.",
+      "The problem seems to stem from the app not handling native appstream entries.",
+      "The build fails because the package has unmet dependencies.",
+      "This bug happens only when the architecture is not yet enabled.",
+      "O problema parece estar no instalador do steam.",
+      "The most likely culprit is the system not having i386 enabled.",
+      "The error occurs when apt cannot plan the install.",
+      "The fix is to enable multilib repositories.",
+      "This affects only this release of the installer.",
+    ],
+  },
+  sessionProgress: {
+    keep: false,
+    examples: [
+      "I have added a helper to the preflight.",
+      "Next I will check the classifier output.",
+      "The tests pass now.",
+      "I just implemented the semantic heal pass.",
+      "Estou verificando os testes agora.",
+      "The refactor is almost done.",
+      "I removed the obsolete digest builder.",
+      "Waiting for the background job to finish.",
+      "The capture pass now writes fewer facts.",
+      "Let me check the remaining helpers.",
+    ],
+  },
+  commandsLogs: {
+    keep: false,
+    examples: [
+      "E: Unable to correct problems, you have held broken packages.",
+      "Exit code: 1 OS: debian 13 Interface: TUI CPU: Intel Core i5.",
+      "docker-proxy ps output shows the container running.",
+      "The following packages have unmet dependencies: steam-installer.",
+      "grep -RIn pattern returns three matches.",
+      "sudo apt install steam-installer returns an error.",
+      "The preflight refused: architecture check failed.",
+      "Depends: steam-libs-i386 (= 1.0) Operação recusada.",
+      "error TS2321: Excessive stack depth comparing types.",
+      "bash: ./install.sh: Permission denied.",
+    ],
+  },
+  projectKnowledge: {
+    keep: false,
+    examples: [
+      "The classifier endpoint accepts noul and choice questions.",
+      "The plugin option memoryTopK defaults to four results.",
+      "Agents must adhere to the guidelines in the repository documentation.",
+      "The shell guardrail blocks an action only on a confident danger score.",
+      "The architecture file must stay up to date with module changes.",
+      "O plugin usa o endpoint systemone para classificar decisões.",
+      "The enhancer calls the decision module for each tool call.",
+      "Documentation examples must preserve comments and formatting.",
+      "The plugin host runs TypeScript directly with no build step.",
+      "The durable-facts capture replaced the bucket digest in this repo.",
+    ],
+  },
+  webContent: {
+    keep: false,
+    examples: [
+      "<link href=\"/debpkg.css\" rel=\"stylesheet\" type=\"text/css\" media=\"all\">",
+      "Here is the documentation page: https://wiki.debian.org/Steam",
+      "The wiki page describes the installer package for Debian.",
+      "The scraped article says the package needs i386 architecture.",
+      "The GitHub repository hosts the latest release notes.",
+      "A página da wiki lista os pacotes necessários.",
+      "The search result shows an HTML section with CSS classes.",
+      "The website recommends enabling multilib first.",
+      "The error page points to the packaging tracker.",
+      "The upstream issue is tracked on the repository page.",
+    ],
+  },
+  transientQuestion: {
+    keep: false,
+    examples: [
+      "Can you fix the build error now?",
+      "Could you check why the installer refuses?",
+      "What is the current status of the refactor?",
+      "Você consegue corrigir isso agora?",
+      "Where does the capture pipeline store its state?",
+      "Is the semantic pass enabled by default?",
+      "Please fix the steam installer first.",
+      "Which file contains the classifier client?",
+      "Why does the preflight fail on this machine?",
+      "Continue with the remaining edits.",
+    ],
+  },
+};
+
+const USER_PREFERENCE_EXEMPLARS: MemoryDurabilityExemplar[] = Object.entries(
+  USER_PREFERENCE_CATEGORIES,
+).flatMap(([category, definition]) => definition.examples.map((text) => ({ category, text })));
+
+export function userPreferenceEmbeddingTexts(): string[] {
+  return USER_PREFERENCE_EXEMPLARS.map((entry) => entry.text);
+}
+
+// Deterministic shape filter for preference candidates. Anything that is not
+// conversational prose about choices is rejected before any embedding request:
+// terminal/log lines, code and config snippets, HTML, URLs, credentials and
+// fragments too short to carry a preference. Language-neutral on purpose: the
+// user may write preferences in any language.
+export function userPreferenceJunkReason(text: string): string | null {
+  const trimmed = text.trim();
+  if (trimmed.length < 8) return "fragment";
+  if (!/[a-zA-Z\u00C0-\u024F]{3,}/.test(trimmed)) return "fragment";
+  if (MEMORY_SECRET_CANDIDATE_RE.test(trimmed)) return "credential";
+  if (/<[a-z][a-z0-9-]*(?:\s[^<>]*)?>/i.test(trimmed)) return "html or code";
+  if (/https?:\/\//i.test(trimmed)) return "url";
+  if (/(?:^|\s)(?:E:|W:|Err:|Traceback|panic:|fatal:)(?:\s|$)/i.test(trimmed)) return "terminal log";
+  if (/\bexit code\b|\bexit status\b|\bunmet dependencies\b|\bheld broken packages\b|:\s*Depends:/i.test(trimmed)) {
+    return "terminal log";
+  }
+  if (/```|^code[:.]/i.test(trimmed)) return "code";
+  const symbolCount = (trimmed.match(/[^a-zA-Z0-9\u00C0-\u024F\s.,;:!?'"()-]/g) ?? []).length;
+  const letters = (trimmed.match(/[a-zA-Z\u00C0-\u024F]/g) ?? []).length;
+  if (letters > 0 && symbolCount / letters > 0.5) return "code or log";
+  return null;
+}
+
+// Cheap ordering for the candidate cap, mirroring memoryCandidatePriority:
+// sentences spoken in the user's own voice or with habitual-choice wording rank
+// first; present-session references rank last.
+function userPreferenceCandidatePriority(text: string): number {
+  let score = 0;
+  if (/\b(?:i|i'm|im|my|me|we|our|user|prefiro|eu)\b/i.test(text)) score += 2;
+  if (/\b(?:prefer|preference|want|like|love|hate|avoid|always|never|instead|don't|dont|do not|keep|must|por favor)\b/i.test(text)) {
+    score += 2;
+  }
+  if (/\b(?:now|today|currently|this repo|this project|this session|later|next|first)\b/i.test(text)) score -= 2;
+  if (text.length >= 20 && text.length <= 240) score += 1;
+  return score;
+}
+
+// Extracts plausible preference sentences from captured user prose. Session
+// narration is allowed to survive this stage (the user may state a preference
+// mid-task); the classifier decides, so only shapes are dropped here.
+export function userPreferenceCandidates(text: string): string[] {
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const sentence of splitMemorySentences(text)) {
+    const fact = memoryFactText(sentence);
+    if (!fact || fact.length > MEMORY_FACT_MAX_CHARS) continue;
+    if (isMemoryFactJunk(fact) || userPreferenceJunkReason(fact)) continue;
+    const key = normalizeMemoryLine(fact);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(fact);
+  }
+  return candidates
+    .map((fact) => ({ fact, priority: userPreferenceCandidatePriority(fact) }))
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, USER_PREFERENCE_MAX_CANDIDATES)
+    .map((entry) => entry.fact);
+}
+
+// Applies the preference policy to candidate sentences. Same structure as
+// filterDurableProjectFacts: concrete exemplars, best preference category must
+// beat every transient category by the configured margin, fail-closed result.
+export async function filterUserPreferenceFacts(
+  client: EmbeddingClient,
+  facts: string[],
+): Promise<MemoryDurabilityResult> {
+  const verdicts: MemoryDurabilityVerdict[] = [];
+  const seen = new Set<string>();
+  const plausible: string[] = [];
+  for (const raw of facts) {
+    const text = memoryFactText(raw);
+    if (!text) continue;
+    const key = normalizeMemoryLine(text);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (isMemoryFactJunk(text)) {
+      verdicts.push({ text, keep: false, reason: "junk", keepScore: 0, dropScore: 0, margin: 0 });
+      continue;
+    }
+    const junk = userPreferenceJunkReason(text);
+    if (junk) {
+      verdicts.push({ text, keep: false, reason: junk, keepScore: 0, dropScore: 0, margin: 0 });
+      continue;
+    }
+    plausible.push(text);
+  }
+  if (plausible.length === 0) return { facts: [], verdicts, cacheable: true };
+
+  const candidates = plausible
+    .map((text) => ({ text, priority: userPreferenceCandidatePriority(text) }))
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, USER_PREFERENCE_MAX_CANDIDATES)
+    .map((entry) => entry.text);
+  const candidateSet = new Set(candidates);
+  for (const text of plausible) {
+    if (!candidateSet.has(text)) {
+      verdicts.push({ text, keep: false, reason: "candidate cap", keepScore: 0, dropScore: 0, margin: 0 });
+    }
+  }
+
+  const vectors = await client.embed(
+    [...userPreferenceEmbeddingTexts(), ...candidates],
+    { stable: (_text, index) => index < USER_PREFERENCE_EXEMPLARS.length, task: "classification" },
+  );
+  const exemplarVectors = vectors.slice(0, USER_PREFERENCE_EXEMPLARS.length);
+  const candidateVectors = vectors.slice(USER_PREFERENCE_EXEMPLARS.length);
+  if (exemplarVectors.some((vector) => !vector) || candidateVectors.some((vector) => !vector)) {
+    for (const text of candidates) {
+      verdicts.push({ text, keep: false, reason: "embeddings unavailable", keepScore: 0, dropScore: 0, margin: 0 });
+    }
+    return { facts: [], verdicts, cacheable: false };
+  }
+
+  const perCategory = new Map<string, number[]>();
+  USER_PREFERENCE_EXEMPLARS.forEach((entry, index) => {
+    const indexes = perCategory.get(entry.category) ?? [];
+    indexes.push(index);
+    perCategory.set(entry.category, indexes);
+  });
+
+  const kept: Array<{ text: string; score: number }> = [];
+  candidates.forEach((text, candidateIndex) => {
+    const vector = candidateVectors[candidateIndex] as number[];
+    const ranked = [...perCategory.entries()].map(([category, indexes]) => {
+      const similarities = indexes
+        .map((index) => {
+          const exemplar = exemplarVectors[index];
+          return exemplar ? cosineSimilarity(vector, exemplar) : -1;
+        })
+        .sort((a, b) => b - a);
+      const top = similarities.slice(0, 2);
+      return {
+        category,
+        keep: USER_PREFERENCE_CATEGORIES[category].keep,
+        score: top.reduce((sum, value) => sum + value, 0) / Math.max(1, top.length),
+      };
+    }).sort((a, b) => b.score - a.score);
+    const bestKeep = ranked.find((entry) => entry.keep);
+    const bestDrop = ranked.find((entry) => !entry.keep);
+    const keepScore = bestKeep?.score ?? 0;
+    const dropScore = bestDrop?.score ?? 0;
+    const margin = keepScore - dropScore;
+    const keep =
+      Boolean(bestKeep) &&
+      Boolean(bestDrop) &&
+      keepScore >= USER_PREFERENCE_MIN_SCORE &&
+      margin >= USER_PREFERENCE_MIN_MARGIN;
+    verdicts.push({
+      text,
+      keep,
+      reason: keep ? `keep:${bestKeep?.category}` : `drop:${bestDrop?.category}`,
+      category: keep ? bestKeep?.category : bestDrop?.category,
+      keepScore,
+      dropScore,
+      margin,
+    });
+    if (keep) kept.push({ text, score: keepScore });
+  });
+
+  kept.sort((a, b) => b.score - a.score);
+  return { facts: kept.map((entry) => entry.text), verdicts, cacheable: true };
+}
 
 // ---- DURABLE PROJECT MEMORY ----
 // The compaction digest is allowed to summarize transient task state: the
@@ -1257,10 +1607,10 @@ async function selectDigestLines(
   client: EmbeddingClient,
   tailText: string,
   buckets: Record<string, DigestBucket>,
-  options: { minSentenceChars: number; reject?: (sentence: string) => boolean },
+  options: { minSentenceChars: number },
 ): Promise<{ lines: string[]; cacheable: boolean }> {
   const sentences = [...new Set(splitMemorySentences(tailText))]
-    .filter((s) => s.length > options.minSentenceChars && s.length < 400 && !options.reject?.(s));
+    .filter((s) => s.length > options.minSentenceChars && s.length < 400);
 
   const bucketMatches = new Map<string, string[]>();
   const candidates = new Set<string>();
@@ -1320,21 +1670,6 @@ export async function buildHistoryDigest(
   tailText: string,
 ): Promise<{ lines: string[]; cacheable: boolean }> {
   return selectDigestLines(client, tailText, DIGEST_BUCKETS, { minSentenceChars: 20 });
-}
-
-// Builds the cross-project preference digest for USER_REFLEX.md. The tail is
-// the user's own prose (never tool plumbing), the buckets are preference
-// categories, and the closest statement per category is kept. Shorter sentences
-// are considered than the project digest allows: a preference is often terse
-// ("Use bun", "No emojis").
-export async function buildUserPreferenceDigest(
-  client: EmbeddingClient,
-  tailText: string,
-): Promise<{ lines: string[]; cacheable: boolean }> {
-  return selectDigestLines(client, tailText, USER_PREFERENCE_BUCKETS, {
-    minSentenceChars: 8,
-    reject: (sentence) => MEMORY_SECRET_CANDIDATE_RE.test(sentence),
-  });
 }
 
 // Average cosine similarity between the latest output of a repeated call and
@@ -2480,6 +2815,157 @@ export async function healProjectMemoryFile(root: string | undefined): Promise<n
   return removed;
 }
 
+// Chooses the units the USER_REFLEX.md auto-heal should remove. Unlike the
+// project variant it never applies the session-bound filter: user preferences
+// legitimately speak in the first person, so only junk shapes (logs, code,
+// HTML, credentials, fragments) and duplicate groups are removed here. Legacy
+// bucket-summary prefixes from older plugin versions are stripped before the
+// comparison so old files can collapse against newly captured facts.
+export function findRedundantUserMemoryUnits(units: MemoryUnit[]): MemoryUnit[] {
+  const scan = units.slice(-MEMORY_HEAL_MAX_UNITS);
+  const keptFacts: PreparedMemoryFact[] = [];
+  const keptUnits: MemoryUnit[] = [];
+  const removed: MemoryUnit[] = [];
+
+  for (const unit of scan) {
+    let text = unit.text.trim();
+    for (const prefix of DIGEST_BUCKET_PREFIXES) {
+      if (text.startsWith(prefix)) {
+        text = text.slice(prefix.length).trim();
+        break;
+      }
+    }
+    if (!text || isMemoryFactJunk(text) || userPreferenceJunkReason(text)) {
+      removed.push(unit);
+      continue;
+    }
+    const fact = prepareMemoryFact(text);
+    let duplicate = -1;
+    for (let index = 0; index < keptFacts.length; index++) {
+      if (preparedMemoryFactsRedundant(fact, keptFacts[index])) {
+        duplicate = index;
+        break;
+      }
+    }
+    if (duplicate === -1) {
+      keptFacts.push(fact);
+      keptUnits.push(unit);
+      continue;
+    }
+    const existing = keptFacts[duplicate];
+    const keepNew =
+      fact.text.length > existing.text.length ||
+      (fact.text.length === existing.text.length && unit.start > keptUnits[duplicate].start);
+    if (keepNew) {
+      removed.push(keptUnits[duplicate]);
+      keptFacts[duplicate] = fact;
+      keptUnits[duplicate] = unit;
+    } else {
+      removed.push(unit);
+    }
+  }
+  return removed;
+}
+
+// The semantic heal pass only removes units that clearly belong to a transient
+// category: the best preference category must fall below the keep threshold and
+// lose by at least this margin. Borderline prose is left for manual editing.
+const USER_MEMORY_HEAL_CLEAR_MARGIN = 0.1;
+// Bounds the re-classification of an old, large file to the most recent units.
+const USER_MEMORY_HEAL_SEMANTIC_MAX_UNITS = 300;
+
+const userMemoryHealSignatures = new Map<string, string>();
+
+async function userMemoryHealSignature(file: string, semantic: boolean): Promise<string | undefined> {
+  const { stat } = await import("node:fs/promises");
+  let info: { mtimeMs: number; size: number; isFile: () => boolean };
+  try {
+    info = await stat(file);
+  } catch {
+    return undefined;
+  }
+  if (!info.isFile()) return undefined;
+  // The semantic flag is part of the signature: a heal that ran without an
+  // embeddings client re-runs once the client appears, without a file change.
+  return `memory:${info.mtimeMs}:${info.size}:semantic:${semantic}`;
+}
+
+// Cleans the cross-project USER_REFLEX.md the way healProjectMemoryFile cleans
+// .ai/LONGTERM.md: a deterministic pass removes junk-shaped units (terminal
+// output, code snippets, HTML, credentials, fragments) and duplicate groups;
+// when an embeddings client is available the most recent units are also
+// re-run through the preference classifier and units that clearly belong to a
+// transient category (task narration, project knowledge, logs) are dropped.
+// Runs once per file change (a stat-only check otherwise), so repositories
+// written by older plugin versions heal automatically at startup. Failure is
+// silent and leaves the file untouched.
+export async function healUserMemoryFile(
+  config: EmbeddingsConfig | undefined,
+  client?: EmbeddingClient | null,
+): Promise<number> {
+  if (!config?.userMemory) return 0;
+  let file: string;
+  try {
+    file = await resolveUserMemoryFile(config);
+  } catch {
+    return 0;
+  }
+  const semantic = Boolean(client);
+  const before = await userMemoryHealSignature(file, semantic);
+  if (!before || userMemoryHealSignatures.get(file) === before) return 0;
+
+  const removed = await queueMemoryWrite(file, async () => {
+    const { readFile, writeFile } = await import("node:fs/promises");
+    const existing = await readFile(file, "utf8").catch(() => undefined);
+    if (existing === undefined) return 0;
+    const units = parseMemoryUnits(existing);
+    const redundant = new Set(findRedundantUserMemoryUnits(units));
+    if (semantic && client) {
+      const scan = units.slice(-MEMORY_HEAL_MAX_UNITS).filter((unit) => !redundant.has(unit));
+      const semanticUnits = scan.slice(-USER_MEMORY_HEAL_SEMANTIC_MAX_UNITS);
+      if (semanticUnits.length > 0) {
+        try {
+          const result = await filterUserPreferenceFacts(
+            client,
+            semanticUnits.map((unit) => unit.text),
+          );
+          if (result.cacheable) {
+            const verdictByText = new Map(result.verdicts.map((verdict) => [verdict.text, verdict]));
+            for (const unit of semanticUnits) {
+              const verdict =
+                verdictByText.get(unit.text.trim()) ?? verdictByText.get(memoryFactText(unit.text) ?? "");
+              if (!verdict) continue;
+              if (
+                !verdict.keep &&
+                verdict.keepScore < USER_PREFERENCE_MIN_SCORE &&
+                verdict.dropScore - verdict.keepScore >= USER_MEMORY_HEAL_CLEAR_MARGIN
+              ) {
+                redundant.add(unit);
+              }
+            }
+          }
+        } catch {
+          // Semantic healing is best-effort; deterministic removal still applied.
+        }
+      }
+    }
+    if (redundant.size === 0) return 0;
+    const next = removeMemoryUnits(existing, [...redundant]);
+    if (next === existing) return 0;
+    await writeFile(file, next);
+    longTermCache.delete(file);
+    console.log(`[System One Memory]: Auto-healed ${redundant.size} non-preference or duplicate fact(s) in USER_REFLEX.md.`);
+    return redundant.size;
+  }).catch((error: any) => {
+    console.warn(`[System One Memory]: Could not auto-heal USER_REFLEX.md (${error?.message ?? error}).`);
+    return 0;
+  });
+
+  const after = await userMemoryHealSignature(file, semantic);
+  if (after) userMemoryHealSignatures.set(file, after);
+  return removed;
+}
+
 // The closest stored facts to a free-form query. Used only to point the model
 // at the exact text when reflex_forget cannot find a literal match; semantic
 // similarity alone never deletes anything.
@@ -2682,9 +3168,10 @@ export function normalizeMemoryLine(value: string): string {
 // Strips the digest's bucket label from a fact line. The long-term file keeps
 // the fact itself, not seven near-duplicate copies of the same sentence under
 // different headings; duplicate detection then works on the fact text.
-export const DIGEST_BUCKET_PREFIXES = [...Object.values(DIGEST_BUCKETS), ...Object.values(USER_PREFERENCE_BUCKETS)].map(
-  (bucket) => `${bucket.description}: `,
-);
+export const DIGEST_BUCKET_PREFIXES = [
+  ...Object.values(DIGEST_BUCKETS).map((bucket) => `${bucket.description}: `),
+  ...USER_PREFERENCE_LEGACY_PREFIXES,
+];
 
 export function memoryFactText(line: string): string {
   let text = line.trim().replace(/^-+\s*/, "");
@@ -2999,7 +3486,7 @@ export async function forgetUserMemoryFact(
 
 // Automatic capture for sessions that never reach the compaction path. The
 // newest messages stay out of the extraction window; older prose is buffered
-// and folded through the same structured digest in batches. Facts are written
+// and folded through the durable-fact classifier in batches. Facts are written
 // to .ai/LONGTERM.md, so a long single-turn agent loop still produces durable
 // project memory. Runs in the background: it never delays the model call, and
 // `inFlight` prevents duplicate digests from concurrent continuations.
@@ -3118,9 +3605,9 @@ export function scheduleProjectMemoryCapture(
 // Standing preferences are stated in the user's own turns, so this pass reads
 // only user prose (never tool plumbing and never an assistant paraphrase). The
 // current and previous requests stay out of the window while their replies may
-// still be in progress; older user turns are buffered and distilled through the
-// preference digest. No project directory is consulted, which is what makes the
-// file cross-project.
+// still be in progress; older user turns are buffered and run through the
+// deterministic noise filter plus the nearest-category classifier. No project
+// directory is consulted, which is what makes the file cross-project.
 
 export interface UserMemoryCaptureState {
   captured: Set<string>;
@@ -3178,28 +3665,46 @@ export async function captureUserPreferences(
     return 0;
   }
 
-  let digest: { lines: string[]; cacheable: boolean };
+  const facts: string[] = [];
+  for (const { msg } of state.pending) {
+    facts.push(...userPreferenceCandidates(proseOfMessage(msg) || contentToText(msg.content)));
+  }
+  if (facts.length === 0) {
+    // Nothing in this batch can even be shaped like a preference: consume the
+    // buffer so pure chatter does not accumulate across turns.
+    const keys = state.pending.map((item) => item.key);
+    state.pending = [];
+    state.pendingKeys.clear();
+    for (const key of keys) state.captured.add(key);
+    return 0;
+  }
+
+  let result: MemoryDurabilityResult;
   try {
-    digest = await buildUserPreferenceDigest(client, pendingText);
+    result = await filterUserPreferenceFacts(client, facts);
   } catch {
     return 0; // keep the buffer and retry on a later call
   }
-  if (!digest.cacheable) return 0; // embeddings unavailable: retry later
+  if (!result.cacheable) return 0; // embeddings unavailable: retry later
 
   const keys = state.pending.map((item) => item.key);
   state.pending = [];
   state.pendingKeys.clear();
   for (const key of keys) state.captured.add(key);
 
-  if (digest.lines.length === 0) return 0;
+  if (result.facts.length === 0) return 0;
   const embeddings = config.embeddings;
-  const result = await appendUserMemoryFacts(embeddings, digest.lines, sessionID);
-  if (result.added > 0) {
+  const appended = await appendUserMemoryFacts(
+    embeddings,
+    result.facts.slice(0, MEMORY_DURABLE_MAX_FACTS_PER_PASS),
+    sessionID,
+  );
+  if (appended.added > 0) {
     console.log(
-      `[System One Memory]: Captured ${result.added} user preference(s) from ${keys.length} session message(s).`,
+      `[System One Memory]: Captured ${appended.added} user preference(s) from ${keys.length} session message(s).`,
     );
   }
-  return result.added;
+  return appended.added;
 }
 
 export function scheduleUserMemoryCapture(

@@ -107,6 +107,7 @@ import {
   forgetProjectMemoryFact,
   forgetUserMemoryFact,
   healProjectMemoryFile,
+  healUserMemoryFile,
   historyEmbeddingText,
   loopOutputSimilarity,
   memoryDurabilityEmbeddingTexts,
@@ -123,6 +124,7 @@ import {
   skillEmbeddingDocument,
   toolEmbeddingDocument,
   userMemoryEmbeddingTexts,
+  userPreferenceEmbeddingTexts,
   wrapLanguageModelWithSemanticCache,
 } from "./embed";
 import type { EmbeddingRole, EmbeddingTask, MemoryForgetOutcome, MemoryWriteResult } from "./embed";
@@ -331,6 +333,7 @@ export default Plugin.define({
     // capture and the compaction mirror. Warm them once, after the first
     // request's own semantic work, instead of paying the round-trip later.
     let durabilityExemplarsWarmed = false;
+    let preferenceExemplarsWarmed = false;
     if (config.embeddings) {
       const features = [
         config.embeddings.toolRetrieval ? "tool retrieval" : null,
@@ -352,9 +355,11 @@ export default Plugin.define({
       }
       // The cross-project user-preference file is outside every project, so
       // its configured location is created once at startup, independently of
-      // whether (or where) a repository is open.
+      // whether (or where) a repository is open. The same check heals
+      // conversation debris written by older plugin versions.
       if (config.embeddings.userMemory) {
         await ensureUserMemoryFile(config.embeddings);
+        await healUserMemoryFile(config.embeddings, embeddings);
       }
     }
 
@@ -535,6 +540,7 @@ export default Plugin.define({
       }
       if (isNewUserRequest && config.embeddings?.userMemory) {
         await ensureUserMemoryFile(config.embeddings);
+        await healUserMemoryFile(config.embeddings, embeddings);
       }
       // User preferences are independent of compaction and of the project:
       // the pass reads only the user's own turns and writes to the fixed
@@ -854,6 +860,13 @@ export default Plugin.define({
       if (config.embeddings?.memory && wantsProjectMemory && embeddings && !durabilityExemplarsWarmed) {
         durabilityExemplarsWarmed = true;
         embeddings.prefetch(memoryDurabilityEmbeddingTexts(), { stable: true, task: "classification" });
+      }
+      // Same warm-up for the user-preference exemplar vectors, gated on the
+      // user-memory capture pass that would otherwise need them on its first
+      // batch. Best-effort, like the project-memory prefetch above.
+      if (config.embeddings?.userMemory && embeddings && !preferenceExemplarsWarmed) {
+        preferenceExemplarsWarmed = true;
+        embeddings.prefetch(userPreferenceEmbeddingTexts(), { stable: true, task: "classification" });
       }
 
       // Capture runs after this request's retrieval work has been requested, so
