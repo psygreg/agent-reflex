@@ -1,19 +1,5 @@
 # Cardinal
-Cardinal is an OpenCode plugin for coding agent workflow optimization and safeguarding. Most orchestration runs on an OpenAI-compatible embeddings model; a System One decision model is kept for the safety-critical checks and one advisory workflow classification: command risk, the confidence tool and the conversation's task type.
-
-### Goals
-- Safeguard against potentially dangerous shell commands
-- Improve token efficiency
-- Deliver more reliable solutions to tasks
-
-### Requirements
-Most capabilities need an OpenAI-compatible text embeddings endpoint (`POST <embeddings.baseURL>/embeddings`, `{ model, input }`): llama.cpp, Ollama, LM Studio and OpenCode Go all serve that shape. The embeddings model drives tool retrieval, history compaction, skill suggestions, memory, semantic search, loop detection and dispatch.
-
-The System One decision model at `<baseURL>/systemone` is still required, but it is only asked narrow questions: the shell guardrail, command checks before `cardinal_run` dispatches a shell-like tool, the on-demand confidence tool, and one workflow classification per conversation. The guardrail first runs a local command analyzer: provably safe development traffic never reaches the model, a command with a concrete dangerous shape is confirmed by the `noul` block question plus the typed `choice` risk question, and an unknown command is escalated only when it carries a concrete structural risk marker (credential/device paths, uploads, privilege, system control, deletion, history rewrites). Read-only traversal and searches are allowed outside the workspace unless they name credentials or devices, and words inside search patterns or ordinary arguments are never treated as risk markers. The confidence check grounds a `noul` circularity question in the user's current request. The workflow check asks one `choice` question over a one-sentence summary of the opening request and returns the Information, Work or Multi-step job instruction set for the rest of the conversation. Every classifier request is fitted to the model's context window before it is sent (see `decision.contextWindow` below), so a small local model is never sent a prompt larger than it can hold.
-
-OpenCode Go is opt-in for both models. Select `decision.provider: "opencode-go"` for the decision model and/or `embeddings.provider: "opencode-go"` for embeddings. Leave the model unset (or use `"auto"` / `"cheapest"`) and the plugin reads the live Go catalog and picks the cheapest advertised model of that kind; an explicit model ID always wins. Current Go IDs include `jev-1.14`, `gemini-decision-1` and `gpt-6-luna-decision` for decisions, and `qwen3-embedding-8b`, `text-embedding-3-small` and `gemini-embedding-2` for embeddings. Go needs no separate API key — the plugin reads the credential of the account signed in through the OpenCode integration, and usage is billed to that account's Go subscription. A configured `apiKey` still takes precedence. The preset is never selected automatically, so existing configurations are unaffected.
-
-To run decision and embeddings models locally, the plugin was tuned for [nomic-embed-text-v1.5](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF) for embeddings and [Julia-1](https://huggingface.co/ggml-org/Julia-1-GGUF) for decisions, so it's easily viable on modest hardware. We recommend you use these models, or similar ones.
+**Cardinal** is an ***OpenCode*** plugin for intelligent agentic workflow optimization and safeguarding - for **all** kinds of tasks. Most orchestration runs on an OpenAI-compatible embeddings model; a System One decision model is kept for the safety-critical checks and one advisory workflow classification: command risk, the confidence tool and the conversation's task type.
 
 ### Features
 - **Embedding-driven history compaction**: when history grows long, the plugin compacts on **every model call**, not only on the first call of a request — the V2 host rebuilds each request's message list from the session store, so this is what keeps long tool continuations bounded. The most recent 40 messages stay verbatim (local tiny models use a keep window sized to their context), the active user request is always pinned even when a long tool chain pushes it past that window, the older prose closest to the current request is preserved (bounded), and the rest is folded into a compact structured digest. Folding is incremental: each compaction only summarizes the messages that aged out of the keep window since the last fold — batched so short turns stay cheap, folded once per session — and appends their facts to a persistent per-session long-term block, so per-request compaction cost stays roughly flat as the session grows. Tool outputs, tool-call plumbing and thinking/reasoning blocks past the keep window are not scored: they are discarded outright, since the assistant turns that interpreted them are the load-bearing content
@@ -33,31 +19,42 @@ To run decision and embeddings models locally, the plugin was tuned for [nomic-e
 - **Shell guardrail**: blocks commands that may damage a repository, remove files without backup or leak secrets. A local command analyzer first recognizes ordinary development work — reads/searches/tests/builds, package installs, project-relative file operations, non-force git writes, public GET fetches, project-relative pipelines/redirections, read-only `systemctl`/`service`/`loginctl` diagnostics, wrappers such as `env`/`timeout`/`nice`, and safe `cd` chains — so those commands never spend a decision request. Read-only exploration (searching, listing, reading logs or sibling projects) is allowed outside the workspace too, unless it names a credential path or a device. Commands with a concrete dangerous shape (root/home deletion, disk writes, privilege escalation, credential reads, remote uploads, destructive git, critical-process kills) are confirmed by the `noul` block question and the typed `choice` risk question; an unknown command is escalated only when it carries a concrete structural risk marker. Search patterns and ordinary argument text are data, not file paths or risk markers, so grepping for a word such as `token` or `secret` is not treated as reading a credential. The guardrail blocks when the confirmed danger score clears 0.70. The same check runs before `cardinal_run` dispatches a shell-like tool. Exact command scores are cached (2,048 entries), so repeated test/build/status commands skip the classifier; a failed classifier trips a 60-second circuit and uses the configured fallback, if any. This is the only hard block in the plugin, and it fails open when no classifier can answer
 - **Classifier context-window safety**: every System One request (state plus questions) is fitted to the decision model's context window. The window is read from `decision.contextWindow` when set, otherwise discovered once from `<baseURL>/models` on local/LAN endpoints, with a conservative fallback. Decision models generate no completion text, so only a small protocol margin is reserved and the state gets all the room the questions do not need; sets are split by the 4-question cap and by serialized request size, and an oversized state or question is truncated instead of overflowing the model
 
-### Running both models on one machine
+### Requirements
+Most capabilities need an OpenAI-compatible text embeddings endpoint (`POST <embeddings.baseURL>/embeddings`, `{ model, input }`): llama.cpp, Ollama, LM Studio and OpenCode Go all serve that shape. The embeddings model drives tool retrieval, history compaction, skill suggestions, memory, semantic search, loop detection and dispatch.
 
-The decision and embeddings endpoints often share one laptop's memory. The plugin keeps a single cross-model inference budget instead of letting every feature open its own requests:
+The System One decision model at `<baseURL>/systemone` is still required, but it is only asked narrow questions: the shell guardrail, command checks before `cardinal_run` dispatches a shell-like tool, the on-demand confidence tool, and one workflow classification per conversation. The guardrail first runs a local command analyzer: provably safe development traffic never reaches the model, a command with a concrete dangerous shape is confirmed by the `noul` block question plus the typed `choice` risk question, and an unknown command is escalated only when it carries a concrete structural risk marker (credential/device paths, uploads, privilege, system control, deletion, history rewrites). Read-only traversal and searches are allowed outside the workspace unless they name credentials or devices, and words inside search patterns or ordinary arguments are never treated as risk markers. The confidence check grounds a `noul` circularity question in the user's current request. The workflow check asks one `choice` question over a one-sentence summary of the opening request and returns the Information, Work or Multi-step job instruction set for the rest of the conversation. Every classifier request is fitted to the model's context window before it is sent (see `decision.contextWindow` below), so a small local model is never sent a prompt larger than it can hold.
 
-- **One shared gate.** Both clients go through `sharedInferenceGate`. The automatic concurrency is 1 when the embeddings endpoint is local (or only the decision model is configured), 2 when only the decision endpoint is local, and 3 when both are remote. Set the top-level `inferenceConcurrency` option (1–8) to override it. Decision checks take the next free slot before queued embedding batches, so a shell guardrail check is not stuck behind semantic indexing.
-- **Small local batches.** Local embeddings default to 4 texts per request and 2,000 characters per text (`embeddings.batchSize` / `embeddings.maxInputChars` override). Remote endpoints keep 16 / 8,000. If a local server still rejects an oversized input (llama.cpp's default physical batch is 512 tokens), the client retries that text with a smaller slice and keeps the rest of the batch, so one long file cannot disable every semantic feature.
-- **Batch-mode consistency.** A one-text request and a multi-text batch take slightly different numeric paths in llama.cpp (the same text moved by up to ~0.004, cosine ~0.9993). The client appends a one-token sentinel to one-text requests so a query and an identical document take the same path (residual batch-shape differences are below ~1e-4); the sentinel is never cached or returned. This matters for semantic search, where the query is embedded alone and the indexed chunks in batches.
-- **K/V cache quantization is inert for the bundled embedder.** nomic-bert is non-causal, so `-ctk`/`-ctv` do not enter the embedding computation. On Q8_0 and Q5_1/Q4_1 servers, 75 realistic texts produced identical vectors, and tool, skill and history decisions were identical. Choose the cache type for memory use, not expected embedding accuracy.
-- **Bounded prefetch and indexing.** A request prefetch is skipped above 24 texts, so one prompt never queues the whole tool/memory catalog. A first `semantic_search` indexes at most 48 new chunks per call and continues on the next search; it does not queue the whole repository at once.
-- **Smaller local decision window.** An automatically discovered local decision window is capped at 2,048 tokens; `decision.contextWindow` raises it explicitly. This keeps the encoder sequence short for commands and plans.
-- **Server flags still matter.** The plugin can only limit requests it sends. Start each local server with one slot and a modest context, for example `llama-server ... --parallel 1 -c 2048` (or `-np 1`), and keep `--sleep-idle-seconds` so an idle model releases memory. Two servers each started with four slots and a large context can exhaust a laptop even when the plugin sends one request at a time. If an OpenVINO GPU build reports `Compute error` on a MoE embedding model, use the standard CPU `llama.cpp` image (or a model that builds on your GPU) for the embedding server.
-- **OpenVINO compiled-model cache.** The OpenVINO backend compiles a graph per input shape and stores it under `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`. A decision model that receives many different prompt lengths can grow that cache to many gigabytes and keep a large compiled model resident even though the GGUF itself is small. For the small decision model, the standard CPU `llama.cpp` image avoids that cache; if you keep OpenVINO, clear the decision model's cache directory after changing prompt sizes.
+OpenCode Go is opt-in for both models. Select `decision.provider: "opencode-go"` for the decision model and/or `embeddings.provider: "opencode-go"` for embeddings. Leave the model unset (or use `"auto"` / `"cheapest"`) and the plugin reads the live Go catalog and picks the cheapest advertised model of that kind; an explicit model ID always wins. Current Go IDs include `jev-1.14`, `gemini-decision-1` and `gpt-6-luna-decision` for decisions, and `qwen3-embedding-8b`, `text-embedding-3-small` and `gemini-embedding-2` for embeddings. Go needs no separate API key — the plugin reads the credential of the account signed in through the OpenCode integration, and usage is billed to that account's Go subscription. A configured `apiKey` still takes precedence. The preset is never selected automatically, so existing configurations are unaffected.
 
-### Tiny local models
+To run decision and embeddings models locally, the plugin was tuned for [nomic-embed-text-v1.5](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF) for embeddings and [Julia-1](https://huggingface.co/ggml-org/Julia-1-GGUF) for decisions, so it's easily viable on modest hardware. We recommend you use these models, or similar ones.
 
-The top-level `tinyEnhancer` option (default `true`) activates an enhancement layer only when the **main session model** is served from `localhost`, a loopback address or a private LAN host. The gate reads the provider's configured base URL, falls back to the URL observed on the first primary request, and treats an unknown endpoint as remote — a cloud model can never receive it by accident. Set `"tinyEnhancer": false` to disable the layer entirely.
+## Usage
 
-For an active local session the enhancer:
+Install or update the plugin only through OpenCode's plugin manager:
 
-- **Routes the request** to one of four task shapes — code/terminal, documents, web research or tool use — using the embeddings model's nearest exemplars. A lexical router handles a low-confidence or unavailable embeddings answer, and the typed System One `choice` question is consulted only when both leave the task unclear. The decision model is deliberately not the primary router: a tiny decision model calibrated for narrow safety policies is not a reliable general intent classifier.
-- **Injects a compact contract** for that task on the first model call of each user prompt, and a one-line reminder on tool continuations. The contract states only the rules tiny models lose first: exact paths/tool arguments, no invented facts, read-before-edit and verify-after-edit, format/length for documents, citations for web results, and one tool call at a time. It ends with a task-specific final output rule (one solution, no meta-commentary, input URLs only, JSON-only tool arguments) because the last instruction carries the most weight with a tiny model and counters format drift from a quantized cache.
-- **Compacts history on every model call** once the transcript exceeds a window-sized trigger (10–16 messages instead of the default 48). The keep window, preservation cap, fold batch and digest block are all smaller and scale with the model's useful context, capped at 16k even when the server advertises 64k or more. Long prompts are disproportionately slow with a quantized K/V cache and a tiny model loses facts before the advertised limit, so the cap keeps the working transcript in the reliable range. The per-session fold state makes repeated rounds stable, and tool-call/result pairing is still repaired after each pass.
-- **Compresses long tool outputs** before they enter the transcript. Web/fetch/search results and long shell/test logs are split into passages, scored against the user's request by the embeddings model, and reduced to the most relevant passages plus head/tail anchors, error lines and URLs. `read`, `edit` and file-dumping shell commands are never compressed, so exact source text remains available for editing. If embeddings are down, a lexical scorer provides the same extractive pass; every failure leaves the original output untouched.
+```sh
+opencode plugin add psygreg/cardinal
+opencode plugin update psygreg/cardinal   # update an existing install
+```
 
-All three paths fail open. The enhancer never blocks a tool, changes a remote model's request, or breaks a session when the embeddings or decision endpoint is unavailable.
+The CLI owns the package install and writes the entry to the global
+`opencode.json(c)` (normally `~/.config/opencode/opencode.jsonc`). Add the
+plugin options there, in the object form shown above. If the CLI wrote a bare
+package string, replace it with `{ "package": "psygreg/cardinal",
+"options": { ... } }` or add the options to that entry; preserve unrelated
+entries and comments.
+
+The optional agent skill (`npx skills add psygreg/cardinal` or
+`bun x skills add psygreg/cardinal`) briefs an agent on the capabilities and
+helps it configure the plugin. It does not run an installer, clone the
+repository, or collect secrets in chat: for OpenCode Go it uses the signed-in
+account, and for other providers it references keys as `{env:NAME}` or leaves
+the config edit to the user.
+
+After installing or updating, restart OpenCode (`opencode service restart`) to
+load the plugin. For development, add a `"debugLog":` key to the plugin's
+options pointing to a file to write the logs into. Configuration reference
+examples live in `opencode.example.jsonc`.
 
 ### Decision model
 
@@ -186,66 +183,28 @@ automatically; the cross-project `USER_CARDINAL.md` is created at its configured
 location even outside a repository. The semantic answer cache lives in plugin
 memory and is cleared when OpenCode restarts.
 
-### Decision context window
+### Running both models on one machine
 
-The decision model no longer receives history excerpts or skill catalogs, so
-its prompts are small: a command, a thought, or one independent safety check.
-Each check keeps its own top-level `state` in a dedicated request (packing
-independent states into question instructions changes the model's input and can
-flip a verdict), and they are still fitted to the model's window before every
-request:
+The decision and embeddings endpoints can fit in just a laptop's memory - that's all you need to run the local decision and embeddings models **Cardinal** was tuned against. The plugin keeps a single cross-model inference budget instead of letting every feature open its own requests:
 
-- `decision.contextWindow` (tokens) sets the window explicitly.
-- `decision.workflowTask` (default `true`) sends one choice question per
-  conversation: the opening request summarized in a sentence and classified as
-  Information, Work or Multi-step job. Later prompts reuse the first answer.
-- When omitted, a local/LAN endpoint is probed once at `<baseURL>/models` for
-  `n_ctx`, `context_length`, `max_model_len` or similar metadata, then capped
-  at 2048 tokens. A remote endpoint defaults to 8192.
-- Decision models emit typed answers, not generated text, so the budget keeps
-  only a small protocol margin instead of a 15% output reserve. The state gets
-  the room the questions do not need (no fixed 35/65 split), the request is
-  estimated at 3 characters per token, sets are split by the 4-question cap and
-  by serialized request size, and any single oversized state or question is
-  truncated while keeping both ends of the text.
+- **One shared gate.** Both clients go through `sharedInferenceGate`. The automatic concurrency is 1 when the embeddings endpoint is local (or only the decision model is configured), 2 when only the decision endpoint is local, and 3 when both are remote. Set the top-level `inferenceConcurrency` option (1–8) to override it. Decision checks take the next free slot before queued embedding batches, so a shell guardrail check is not stuck behind semantic indexing.
+- **Small local batches.** Local embeddings default to 4 texts per request and 2,000 characters per text (`embeddings.batchSize` / `embeddings.maxInputChars` override). Remote endpoints keep 16 / 8,000. If a local server still rejects an oversized input (llama.cpp's default physical batch is 512 tokens), the client retries that text with a smaller slice and keeps the rest of the batch, so one long file cannot disable every semantic feature.
+- **Batch-mode consistency.** A one-text request and a multi-text batch take slightly different numeric paths in llama.cpp (the same text moved by up to ~0.004, cosine ~0.9993). The client appends a one-token sentinel to one-text requests so a query and an identical document take the same path (residual batch-shape differences are below ~1e-4); the sentinel is never cached or returned. This matters for semantic search, where the query is embedded alone and the indexed chunks in batches.
+- **K/V cache quantization is inert for the bundled embedder.** nomic-bert is non-causal, so `-ctk`/`-ctv` do not enter the embedding computation. On Q8_0 and Q5_1/Q4_1 servers, 75 realistic texts produced identical vectors, and tool, skill and history decisions were identical. Choose the cache type for memory use, not expected embedding accuracy.
+- **Bounded prefetch and indexing.** A request prefetch is skipped above 24 texts, so one prompt never queues the whole tool/memory catalog. A first `semantic_search` indexes at most 48 new chunks per call and continues on the next search; it does not queue the whole repository at once.
+- **Smaller local decision window.** An automatically discovered local decision window is capped at 2,048 tokens; `decision.contextWindow` raises it explicitly. This keeps the encoder sequence short for commands and plans.
+- **Server flags still matter.** The plugin can only limit requests it sends. Start each local server with one slot and a modest context, for example `llama-server ... --parallel 1 -c 2048` (or `-np 1`), and keep `--sleep-idle-seconds` so an idle model releases memory. Two servers each started with four slots and a large context can exhaust a laptop even when the plugin sends one request at a time. If an OpenVINO GPU build reports `Compute error` on a MoE embedding model, use the standard CPU `llama.cpp` image (or a model that builds on your GPU) for the embedding server.
+- **OpenVINO compiled-model cache.** The OpenVINO backend compiles a graph per input shape and stores it under `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`. A decision model that receives many different prompt lengths can grow that cache to many gigabytes and keep a large compiled model resident even though the GGUF itself is small. For the small decision model, the standard CPU `llama.cpp` image avoids that cache; if you keep OpenVINO, clear the decision model's cache directory after changing prompt sizes.
 
-Current decision GGUFs (Julia-1/Laya and d1) are non-causal decision heads.
-llama.cpp scores them from one full-attention pass, so there is no
-autoregressive K/V cache in the answer path and `-ctk`/`-ctv` cache quantization
-does not change `/systemone` answers. The plugin still isolates each decision in
-its own request, so a future causal decision backend cannot leak cached state
-between independent checks.
+### Tiny local main models
 
-### OpenCode support
+The top-level `tinyEnhancer` option (default `true`) activates an enhancement layer only when the **main session model** is served from `localhost`, a loopback address or a private LAN host. The gate reads the provider's configured base URL, falls back to the URL observed on the first primary request, and treats an unknown endpoint as remote — a cloud model can never receive it by accident. Set `"tinyEnhancer": false` to disable the layer entirely. These enhancements were done based on extensive testing and observation of small model failure patterns.
 
-Cardinal is built for OpenCode and supports it as the only harness. The
-shell guardrail is a hard block, post-edit parser checks run inline, compaction
-is embedding-driven, and tool exposure can remove schemas from the request.
+For an active local session the enhancer:
 
-## Usage
+- **Routes the request** to one of four task shapes — code/terminal, documents, web research or tool use — using the embeddings model's nearest exemplars. A lexical router handles a low-confidence or unavailable embeddings answer, and the typed System One `choice` question is consulted only when both leave the task unclear. The decision model is deliberately not the primary router: a tiny decision model calibrated for narrow safety policies is not a reliable general intent classifier.
+- **Injects a compact contract** for that task on the first model call of each user prompt, and a one-line reminder on tool continuations. The contract states only the rules tiny models lose first: exact paths/tool arguments, no invented facts, read-before-edit and verify-after-edit, format/length for documents, citations for web results, and one tool call at a time. It ends with a task-specific final output rule (one solution, no meta-commentary, input URLs only, JSON-only tool arguments) because the last instruction carries the most weight with a tiny model and counters format drift from a quantized cache.
+- **Compacts history on every model call** once the transcript exceeds a window-sized trigger (10–16 messages instead of the default 48). The keep window, preservation cap, fold batch and digest block are all smaller and scale with the model's useful context, capped at 16k even when the server advertises 64k or more. Long prompts are disproportionately slow with a quantized K/V cache and a tiny model loses facts before the advertised limit, so the cap keeps the working transcript in the reliable range. The per-session fold state makes repeated rounds stable, and tool-call/result pairing is still repaired after each pass.
+- **Compresses long tool outputs** before they enter the transcript. Web/fetch/search results and long shell/test logs are split into passages, scored against the user's request by the embeddings model, and reduced to the most relevant passages plus head/tail anchors, error lines and URLs. `read`, `edit` and file-dumping shell commands are never compressed, so exact source text remains available for editing. If embeddings are down, a lexical scorer provides the same extractive pass; every failure leaves the original output untouched.
 
-Install or update the plugin only through OpenCode's plugin manager:
-
-```sh
-opencode plugin add psygreg/cardinal
-opencode plugin update psygreg/cardinal   # update an existing install
-```
-
-The CLI owns the package install and writes the entry to the global
-`opencode.json(c)` (normally `~/.config/opencode/opencode.jsonc`). Add the
-plugin options there, in the object form shown above. If the CLI wrote a bare
-package string, replace it with `{ "package": "psygreg/cardinal",
-"options": { ... } }` or add the options to that entry; preserve unrelated
-entries and comments.
-
-The optional agent skill (`npx skills add psygreg/cardinal` or
-`bun x skills add psygreg/cardinal`) briefs an agent on the capabilities and
-helps it configure the plugin. It does not run an installer, clone the
-repository, or collect secrets in chat: for OpenCode Go it uses the signed-in
-account, and for other providers it references keys as `{env:NAME}` or leaves
-the config edit to the user.
-
-After installing or updating, restart OpenCode (`opencode service restart`) to
-load the plugin. For development, add a `"debugLog":` key to the plugin's
-options pointing to a file to write the logs into. Configuration reference
-examples live in `opencode.example.jsonc`.
+All three paths fail open. The enhancer never blocks a tool, changes a remote model's request, or breaks a session when the embeddings or decision endpoint is unavailable.
