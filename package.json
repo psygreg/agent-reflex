@@ -1,7 +1,7 @@
 {
   "name": "agent-reflex",
   "version": "0.1.0",
-  "description": "OpenCode plugin for coding agent workflow optimization and safeguarding, driven by an embeddings model with System One checks for command safety and confidence.",
+  "description": "OpenCode plugin for coding agent workflow optimization and safeguarding, driven by an embeddings model with System One checks for command safety, confidence and workflow instructions.",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {

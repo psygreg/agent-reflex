@@ -4,7 +4,7 @@
 
 ## 1. What agent-reflex is
 
-agent-reflex is an **OpenCode V2 plugin** that puts an **embeddings model** in the agent loop and keeps a small **System One decision model** for safety-critical checks. The embeddings model drives orchestration: tool exposure, history compaction, skill suggestions, loop detection, memory, semantic search and answer caching. The decision model is asked typed `noul`/`choice` questions at `<baseURL>/systemone` for command danger and the confidence tool, and every classifier request is fitted to that model's context window before it is sent.
+agent-reflex is an **OpenCode V2 plugin** that puts an **embeddings model** in the agent loop and keeps a small **System One decision model** for safety-critical checks and workflow classification. The embeddings model drives orchestration: tool exposure, history compaction, skill suggestions, loop detection, memory, semantic search and answer caching. The decision model is asked typed `noul`/`choice` questions at `<baseURL>/systemone` for command danger, the confidence tool and the one-time conversation task type, and every classifier request is fitted to that model's context window before it is sent.
 
 The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider and embeddings configuration; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints, edit-check parsers and `reflex_run` helpers; `embed.ts` holds the embeddings client and every semantic feature; `enhancer.ts` holds the tiny local-model layer (local gate, task router, contracts, compaction plan and extractive tool-output compression). The repository also ships an annotated configuration reference and an agent skill that briefs other agents and explains the plugin options; installation is handled only by OpenCode's plugin manager.
 
@@ -15,6 +15,7 @@ The runtime plugin is a small set of ESM modules loaded directly by OpenCode thr
 | Tool exposure | Each user request | Embedding top-k over tool name + description | Removes tool schemas the task cannot use while keeping the core toolset |
 | Skill suggestions | Initial prompt of a conversation | Embedding similarity per skill description | Injects the top matching skills for the model to load through the `skill` tool |
 | Project orientation note | Initial prompt of a conversation | Filesystem stat + configured features | Points the model at `AGENTS.md` / `.ai/` and advises `semantic_search`, once before work starts |
+| Workflow task type | Initial prompt of a conversation | Agent-written one-sentence request summary plus one `choice` classifier question | Fixes the conversation's task type (Information, Work or Multi-step job) and injects that type's workflow instructions on every later model call |
 | Long-term project memory | Requests in a repository with `.ai/` | Embeddings retrieval plus a durable-fact gate on writes | Injects the closest `.ai/LONGTERM.md` chunks, captures only durable project facts in the background (session-bound narration, progress, commands and task state are rejected by a lexical filter and an embedding category classifier), and removes facts superseded by an explicit `reflex_remember` |
 | Memory forget | `reflex_forget` tool call | Exact/substring match, then embeddings candidates | Deletes a stored fact that is no longer applicable; semantic similarity only points at the exact text, it never deletes by itself |
 | Cross-project user memory | Every request, with or without a repository/`.ai/` | Embeddings retrieval plus a durable-preference gate on writes | Injects the closest `USER_REFLEX.md` preference chunks, captures only standing preferences from the user's own turns in the background (narration, task progress, logs, code and project knowledge are rejected by a shape filter and an embedding category classifier), heals stale noise written by older plugin versions, and removes preferences superseded by an explicit `reflex_remember_user`; repository instructions (`AGENTS.md`, `.ai/`) always win a conflict |
@@ -33,10 +34,10 @@ agent-reflex/
 ├── package.json              # npm package identity; exports["."] → plugins/opencode/index.ts
 ├── tsconfig.json             # ES2022, strict, noEmit; includes plugins/**/*.ts
 ├── plugins/opencode/
-│   ├── index.ts              # Entry: Plugin.define, hook/tool wiring, agent-docs nudge
+│   ├── index.ts              # Entry: Plugin.define, hook/tool wiring, agent-docs and workflow notes
 │   ├── provider.ts           # Presets, options, credentials, model catalog
 │   ├── runtime.ts            # Shared inference gate across decision and embedding clients
-│   ├── decision.ts           # System One client, context budget and transcript/dispatch primitives
+│   ├── decision.ts           # System One client, workflow classification, context budget and transcript/dispatch primitives
 │   ├── embed.ts              # Embeddings client and every semantic feature
 │   └── enhancer.ts           # Tiny local-model gate, task contracts, aggressive compaction and output compression
 ├── opencode.example.jsonc    # Annotated configuration reference for every provider preset
@@ -72,7 +73,7 @@ OpenCode loads the package entry
               ctx.aisdk.hook("language")         # optional answer-cache wrapper
               ctx.session.hook("model.request")  # tiny-model endpoint tracking (when enabled)
               ctx.session.hook("http.request")   # endpoint tracking + optional debug log
-              ctx.tool.transform(...)            # confidence, reveal, search, memory, reflex_run
+              ctx.tool.transform(...)            # confidence, workflow task type, reveal, search, memory, reflex_run
               ctx.permission.hook("evaluate")    # shell guardrail
               ctx.tool.hook("execute.after")     # loop guard + edit checks + tiny output compression
 ```
@@ -93,13 +94,19 @@ First model call of a user request (context hook):
        (features join the prefetched in-flight entries or the cache)
   6. Await the embedding work, write verdicts into the request cache
   7. Compact history on every model call when it exceeds the plan threshold (tiny: window-sized)
-  8. Add the confidence note on the first model call only
-  9. Inject skill suggestions, retrieved memory, the project orientation note and the tiny contract
+  8. Add the confidence note on the first model call only; on a conversation's
+       opening prompt, add the one-turn workflow task-type request note
+  9. Inject skill suggestions, retrieved memory, the project orientation note,
+       the fixed workflow instruction set (once classified) and the tiny contract
  10. Apply tool exposure last, so it has the final word on event.tools
 
 Tool continuations of the same request:
   reuse the cached tool/skill/memory/tiny-task verdicts; a tiny session
   still re-checks history and receives the short tiny reminder instead of the full contract
+
+After the opening call's task-type tool runs:
+  the classified type is stored for the session and every later model call,
+  including follow-up prompts, receives the same workflow instruction set
 ```
 
 Per-session decisions live in module-level maps for the lifetime of the plugin process (session orchestration state in `index.ts`; semantic caches in `embed.ts`). A restarted server or a resumed session in a new process starts with empty caches and re-derives them on the next request.
@@ -110,10 +117,10 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 
 | File | Role |
 |---|---|
-| `index.ts` | `Plugin.define` and `setup`: reads configuration, configures the shared inference gate, creates the shared embedding client, registers every hook and tool, owns per-session state, and keeps the stat-only agent-docs / semantic-search orientation note |
+| `index.ts` | `Plugin.define` and `setup`: reads configuration, configures the shared inference gate, creates the shared embedding client, registers every hook and tool, owns per-session state, and keeps the stat-only agent-docs / semantic-search orientation note plus the per-conversation workflow note |
 | `provider.ts` | Provider presets, plugin-option resolution, bearer-token resolution (including the OpenCode Go account resolver), embeddings defaults and model catalog helpers |
 | `runtime.ts` | One cross-model inference gate: caps total in-flight requests, gives decision checks priority over embedding batches, and is configured at setup from the endpoint locality |
-| `decision.ts` | System One client (safety/confidence only), local shell command analysis, classifier context-window discovery and budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints, edit-check parser helpers and `reflex_run` dispatch helpers |
+| `decision.ts` | System One client (safety, confidence and workflow classification), local shell command analysis, classifier context-window discovery and budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints, edit-check parser helpers and `reflex_run` dispatch helpers |
 | `embed.ts` | OpenAI-compatible embeddings client and every feature built on it: semantic tool retrieval, history relevance and digest extraction, skill matching, semantic answer cache, project and user memory, durable-fact classification, memory supersession, semantic search and loop-output similarity |
 | `enhancer.ts` | Tiny local-model gate (provider URL, observed request URL, context discovery), task router (embedding exemplars → lexical → typed decision fallback), compact task contracts/reminders, window-sized per-round compaction plan, and extractive web/search/shell output compression with a lexical fallback |
 
@@ -126,10 +133,11 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | Credentials | `provider.ts` | `systemOneApiKey`, `systemOneHeaders`, `createOpenCodeGoTokenProvider`, `EmbeddingsConfig.resolveApiKey` | Configured key first, then the opt-in OpenCode account resolver for the decision and/or embeddings client; an unavailable credential leaves the request unauthenticated |
 | Message utilities | `decision.ts` | `contentToText`, `proseOfMessage`, `isStructuralMessage`, `latestUserMessage`, `latestUserPromptKey`, `historyMessageKey`, `isFoldBlock`, `recentProseContext` | Normalizes transcript shapes and separates prose from tool/reasoning plumbing |
 | System One client | `decision.ts` | `SystemOneQuestion`, `SystemOneAnswer`, `askSystemOneQuestions`, `askSystemOne`, `askSystemOneMany`, `askSystemOneManyChunked`, `createSystemOneDecisionClient`, `ShellCommandVerdict`, `classifyShellCommand`, `isClearlySafeShellCommand`, `hasShellRiskMarker`, `commandDangerQuestions`, `scoreCommandDanger`, `createDangerScoreCache`, `SHELL_GUARD_THRESHOLD`, `SHELL_GUARD_CONFIRM_THRESHOLD`, `assessConfidence`, `confidencePrompt`, `CONFIDENCE_MAX_CHECKS_PER_REQUEST`, `SYSTEMONE_MODEL_FAILURE_COOLDOWN_MS` | A three-way local shell analyzer (segments, quoted tokens, redirections, wrappers, paths and nested commands), typed `noul`/`choice` decision calls for safety/confidence, fallback model retry, protocol-error detection, a 60-second per-model circuit breaker, state-faithful single-request decisions for parallel checks, window-bounded batching and exact-command danger caching |
+| Workflow task type | `decision.ts`, `index.ts` | `TASK_TYPE_TOOL`, `WorkflowTaskType`, `WORKFLOW_TASK_LABELS`, `WORKFLOW_TASK_INSTRUCTIONS`, `WORKFLOW_TASK_SUMMARY_MAX_CHARS`, `workflowTaskPrompt`, `classifyWorkflowTask`, `buildWorkflowTaskNote`, `buildWorkflowTaskRequestNote`, `buildWorkflowTaskToolResult`, `buildWorkflowTaskAlreadyClassifiedResult` | The opening prompt receives a one-turn nudge to summarize the request, the `systemone_task_type` tool asks one `choice` question (Information, Work or Multi-step job), and the chosen instruction payload is injected on every later model call of that session; subagent sessions and classifier failures fail open |
 | Classifier context budget | `decision.ts` | `SYSTEMONE_*`, `classifierContextWindow`, `systemOneBudget`, `truncateClassifierText` | Discovers the decision model's context window from `contextWindow` or `/models`, derives a character budget, truncates state/questions, and splits batches by serialized request size |
 | History compaction | `decision.ts`, `embed.ts` | `COMPACT_*`, `HistoryFoldState`, `preservedVerbatimCopy`, `withoutToolParts`, `dropOrphanToolParts`, `rankHistoryMessages`, `HISTORY_RELEVANCE_MIN_SCORE`, `buildHistoryDigest` | Per-model-call incremental fold of old prose into a bounded digest, active-user pinning and safe tool-call/result pairing; relevance and digest facts are embedding-selected |
 | Skill suggestions | `decision.ts`, `embed.ts` | `SkillCandidate`, `SkillSuggestion`, `selectSkillsSemantically`, `skillSuggestionLine`, `buildSkillSuggestionBlock`, `loadedSkillIds`, `skillToolArgs` | Scores the skill catalog against the opening prompt with embeddings and nudges only matches the model has not loaded |
-| Agent-docs / orientation note | `index.ts` | `AgentDocsFound`, `detectAgentDocs`, `buildAgentDocsNote`, `buildSemanticSearchNote`, `buildProjectNote` | Stat-only detection of root `AGENTS.md` / `.ai/`, the one-shot pointer note, and the semantic-search advice; skipped for subagent sessions |
+| Agent-docs / orientation note | `index.ts` | `AgentDocsFound`, `detectAgentDocs`, `buildAgentDocsNote`, `buildSemanticSearchNote`, `buildProjectNote` | Stat-only detection of root `AGENTS.md` / `.ai/`, the one-shot pointer note, and the semantic-search advice (a separate first-call note requests the workflow task-type summary); skipped for subagent sessions |
 | Long-term memory | `embed.ts` | `LONGTERM_HEADER`, `projectAIDirectory`, `ensureProjectMemoryFile`, `parseMemoryChunks`, `readMemoryFileChunks`, `readProjectMemory`, `retrieveMemoryFile`, `retrieveProjectMemory`, `queueMemoryWrite`, `appendMemoryFacts`, `appendProjectMemoryFacts`, `captureProjectMemory`, `scheduleProjectMemoryCapture`, `MEMORY_DURABILITY_CATEGORIES`, `MEMORY_DURABLE_MIN_SCORE`, `MEMORY_DURABLE_MIN_MARGIN`, `MEMORY_DURABLE_MAX_CANDIDATES`, `MEMORY_DURABLE_MAX_FACTS_PER_PASS`, `sessionBoundMemoryReason`, `projectMemoryCandidates`, `filterDurableProjectFacts`, `parseGuidanceUnits`, `findRedundantMemoryUnits`, `healProjectMemoryFile` | `.ai/LONGTERM.md` creation, chunking, retrieval, durable-fact capture through a lexical plus embedding durability gate, guidance-aware deduplicated writes, startup auto-heal and background capture; the generic file layer is shared with user memory |
 | User memory | `provider.ts`, `decision.ts`, `embed.ts` | `USER_MEMORY_TOP_K`, `USER_MEMORY_MIN_SCORE`, `EmbeddingsConfig.userMemory*`, `USER_REFLEX_HEADER`, `USER_REFLEX_FILENAME`, `USER_MEMORY_PRECEDENCE_NOTE`, `memoryFileOfPath`, `defaultUserMemoryFile`, `resolveUserMemoryFile`, `ensureUserMemoryFile`, `retrieveUserMemory`, `appendUserMemoryFacts`, `captureUserPreferences`, `scheduleUserMemoryCapture`, `forgetUserMemoryFact`, `userPreferenceJunkReason`, `userPreferenceCandidates`, `USER_PREFERENCE_CATEGORIES`, `USER_PREFERENCE_MIN_SCORE`, `USER_PREFERENCE_MIN_MARGIN`, `USER_PREFERENCE_MAX_CANDIDATES`, `filterUserPreferenceFacts`, `userPreferenceEmbeddingTexts`, `DIGEST_BUCKET_PREFIXES`, `MEMORY_SECRET_CANDIDATE_RE`, `USER_MEMORY_CAPTURE_*`, `findRedundantUserMemoryUnits`, `healUserMemoryFile` | Cross-project `USER_REFLEX.md` preference memory: default Documents location, creation, durable-preference capture from the user's own turns through a shape filter plus embedding category gate, retrieval without any project/.ai gate, startup auto-heal and removal |
 | Memory maintenance | `embed.ts` | `MemoryUnit`, `parseMemoryUnits`, `removeMemoryUnits`, `closestMemoryUnits`, `forgetProjectMemoryFact`, `forgetUserMemoryFact`, `pruneSupersededMemoryFacts`, `MEMORY_SUPERSEDE_*`, `MemoryWriteContext`, `MemoryWriteResult`, `MemoryForgetOutcome` | Line-preserving fact removal, the `reflex_forget` / `reflex_forget_user` paths with semantic candidates, and embedding-plus-language supersession on explicit writes |
@@ -154,11 +162,12 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | `ctx.permission.hook("evaluate")` | Before a permission action executes | Scores shell commands and denies dangerous ones | `event.effect`, `event.message` |
 | `ctx.tool.hook("execute.after")` | After every completed tool call | Feeds the loop guard; runs syntax parser checks after `edit`/`write`; for an active tiny session compresses long web/search/shell output | Appends notes to `event.result.content`; replaces only the text portion of a compressed tool result; arms loop warnings |
 
-The plugin registers up to eight tools:
+The plugin registers up to nine tools:
 
 | Tool | Registered when | Purpose |
 |---|---|---|
 | `systemone_check_confidence` | Always | Scores whether the model's current plan is circular or stuck, grounded in the user's request; returns `CONTINUE` or `RESTART` at a 75% confidence threshold. At most two actual checks run per user request; repeated thoughts reuse the cached verdict |
+| `systemone_task_type` | `decision.workflowTask` | Classifies the opening request's workflow type from a one-sentence agent summary and returns the fixed workflow instructions for the rest of the conversation. Later calls report the already-classified type instead of reclassifying |
 | `systemone_reveal_tools` | Always | Lists the request's captured tool pool and restores every schema removed by automatic exposure |
 | `semantic_search` | `embeddings.search` | Semantic code/docs search with file paths and line ranges |
 | `reflex_remember` | `embeddings.memory` | Appends an explicit durable fact to `.ai/LONGTERM.md`; with `memoryPrune` on, related facts that the new one supersedes (confirmed by embedding plus update/negation language) are removed |
@@ -167,13 +176,14 @@ The plugin registers up to eight tools:
 | `reflex_forget_user` | `embeddings.userMemory` | Removes a stored user preference by its text; when the wording differs, returns the closest stored preferences |
 | `reflex_run` | Always | Fallback dispatcher: chooses and runs the real underlying tool, then returns its output |
 
-## 6. System One client (safety and confidence only)
+## 6. System One client (safety, confidence and workflow classification)
 
-The decision model is not used for orchestration (tool, history, skill or loop decisions). It is asked typed questions for the safety-critical paths:
+The decision model is not used for tool, history, skill or loop decisions. It is asked typed questions for the safety-critical paths and one advisory workflow classification:
 
 - the shell guardrail (`>` 0.70 denies the action) — a local analyzer classifies the command as `safe` (no model request), `dangerous` (a concrete destructive/exfiltration shape) or `review` (unknown). A `dangerous` command asks the `noul` block question and, unless that answer is already decisive, the `choice` risk question; a combined score at or above `SHELL_GUARD_CONFIRM_THRESHOLD` is promoted above the block threshold, so the classifier remains the authority that confirms the block. A `review` command is escalated only when `hasShellRiskMarker` finds a concrete structural risk signal; without one it is allowed. Search patterns and ordinary argument text are data, never file operands or risk markers, so grepping for `token`/`secret` does not look like a credential read,
 - the command check before `reflex_run` dispatches a shell-like tool (the same staged check),
-- the `systemone_check_confidence` tool — one `noul` circularity question grounded in the user's request.
+- the `systemone_check_confidence` tool — one `noul` circularity question grounded in the user's request,
+- the `systemone_task_type` tool — one `choice` question over a short agent-written summary of the opening request; its answer selects the fixed Information, Work or Multi-step job instruction set for the conversation. A null answer or request failure leaves the conversation without a set (fail-open).
 
 All classifier traffic uses the same wire shape:
 
@@ -304,7 +314,7 @@ All semantic features share one client; the orchestration features are inert unl
 | OpenCode config (`opencode.json` / `opencode.jsonc`) | User or OpenCode plugin CLI | The CLI writes the package entry; the user adds the plugin's `options` object (provider, model, embeddings and feature switches). Comments and formatting are preserved by the user/agent edit |
 | `debugLog` option | Plugin | Optional append-only log of primary request bodies after hook transformations, permission evaluations and guard scores |
 
-Everything else is process memory. The plugin keeps per-session maps in `index.ts` for the request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, project orientation note, loop-guard state and the tiny target/task/contract state; `embed.ts` holds the semantic answer cache, project and user memory capture state, the shared long-term chunk cache and search indexes; `enhancer.ts` holds the short-lived model-target, observed-endpoint and context-probe caches; `provider.ts` holds only the account-token cache.
+Everything else is process memory. The plugin keeps per-session maps in `index.ts` for the request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, project orientation note, workflow task-type state, loop-guard state and the tiny target/task/contract state; `embed.ts` holds the semantic answer cache, project and user memory capture state, the shared long-term chunk cache and search indexes; `enhancer.ts` holds the short-lived model-target, observed-endpoint and context-probe caches; `provider.ts` holds only the account-token cache.
 
 ## 13. Installation and configuration
 
@@ -358,11 +368,12 @@ Top-level general options:
 |---|---|---|
 | `provider` | `custom` | Preset that supplies the default `baseURL`; `opencode-go` is opt-in and uses the signed-in OpenCode account unless `apiKey` is set |
 | `baseURL` | preset-dependent | System One endpoint root; required for `custom`; the safety/confidence classifier is called at `<baseURL>/systemone` |
-| `model` | required except OpenCode Go | Classifier/decision model id (shell guardrail, `reflex_run` command checks and the confidence tool). On `provider: "opencode-go"` an omitted value (or `"auto"` / `"cheapest"`) selects the cheapest advertised decision model from the live Go catalog |
+| `model` | required except OpenCode Go | Classifier/decision model id (shell guardrail, `reflex_run` command checks, the confidence tool and the one-time workflow task type). On `provider: "opencode-go"` an omitted value (or `"auto"` / `"cheapest"`) selects the cheapest advertised decision model from the live Go catalog |
 | `decisionModel` | none | Alias for `model` inside the block |
 | `fallbackModel` | none | Second classifier model on the same endpoint and key, retried once when the primary gives no usable answer |
 | `apiKey` | none | Bearer token; `{env:NAME}` supported. OpenCode Go can omit it to use the signed-in account |
 | `contextWindow` | auto | Classifier context window in tokens. Explicit value wins; otherwise a local/LAN endpoint is probed once at `<baseURL>/models` and capped at 2,048 tokens, while a remote endpoint uses 8,192 |
+| `workflowTask` | `true` | Classify the conversation's opening request as Information, Work or Multi-step job and inject the matching workflow instructions on every model call. A conversation keeps its first classification; classifier failure leaves it uninjected |
 
 `embeddings` block:
 
@@ -406,7 +417,7 @@ One shape.
 
 | Failure | Behavior |
 |---|---|
-| Classifier unreachable, rejects, or returns malformed JSON | The primary model's circuit opens for 60 seconds and checks go straight to the configured fallback; with both models open, later checks return null immediately. A 400/422 response is treated as an unsupported question shape (not an outage), so an escalated guardrail check keeps its block score without opening the circuit. The shell guardrail and `reflex_run` command check allow the action (fail-open); the confidence tool reports that it is unavailable. Orchestration is unaffected because it no longer uses the classifier |
+| Classifier unreachable, rejects, or returns malformed JSON | The primary model's circuit opens for 60 seconds and checks go straight to the configured fallback; with both models open, later checks return null immediately. A 400/422 response is treated as an unsupported question shape (not an outage), so an escalated guardrail check keeps its block score without opening the circuit. The shell guardrail and `reflex_run` command check allow the action (fail-open); the confidence tool reports that it is unavailable; the workflow task type remains unset for the conversation. Orchestration is unaffected because it does not use the classifier |
 | Classifier window smaller than the request | The context budget truncates state/questions and splits batches so no request exceeds the window; oversized single questions are truncated rather than dropped |
 | Embeddings endpoint unreachable | Semantic tool selection keeps every tool; history ranking fails open (missing scores count as relevant up to the preservation cap) and folds wait for a later retry; skill suggestions stay pending; loop detection falls back to exact repeats and high-lexical matches; project and user memory inject nothing and both capture passes keep their pending buffers (retried after the cooldown, never written unvetted); `semantic_search` says it is unavailable; `reflex_forget` / `reflex_forget_user` fall back to literal matching and return no semantic candidates; the answer cache misses; requests resume after the 30-second cooldown |
 | An embedding text exceeds the server's physical batch | The client retries that text alone with a smaller slice, lowers the per-text cap for later requests, and keeps the rest of the batch. This is not treated as an endpoint outage, so semantic features stay available |

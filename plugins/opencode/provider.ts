@@ -195,6 +195,12 @@ export interface DecisionConfig {
   // location at setup; relative command paths are resolved against it so a
   // project-relative write is not mistaken for an outside path.
   shellCwd?: string;
+  // Workflow task type: on a conversation's opening prompt the plugin asks the
+  // model for a one-sentence summary and classifies it (Information / Work /
+  // Multi-step job) with one typed question. The matching instruction payload
+  // is then injected for the rest of that conversation. Default on; lives in
+  // the decision block because it depends on the classifier endpoint.
+  workflowTask?: boolean;
 }
 
 export interface SystemOneConfig extends DecisionConfig {
@@ -311,6 +317,7 @@ export function resolveDecisionConfig(
       contextWindow === undefined
         ? undefined
         : Math.round(clampNumber(contextWindow, 0, 512, 2_000_000)) || undefined,
+    workflowTask: block?.workflowTask !== false,
     resolveApiKey: undefined,
   };
 }

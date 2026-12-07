@@ -31,6 +31,7 @@ import {
   SKILL_SUGGEST_MAX,
   SKILL_SUGGEST_THRESHOLD,
   SKILL_TOOL,
+  TASK_TYPE_TOOL,
   TOOL_EXPOSURE_TOOL,
   USER_MEMORY_FORGET_TOOL,
   USER_MEMORY_TOOL,
@@ -38,6 +39,11 @@ import {
   buildArgsFromSchema,
   buildLoopWarning,
   buildSkillSuggestionBlock,
+  buildWorkflowTaskAlreadyClassifiedResult,
+  buildWorkflowTaskNote,
+  buildWorkflowTaskRequestNote,
+  buildWorkflowTaskToolResult,
+  classifyWorkflowTask,
   clipChars,
   CONFIDENCE_MAX_CHECKS_PER_REQUEST,
   CONFIDENCE_RESTART_THRESHOLD,
@@ -46,6 +52,7 @@ import {
   createRequestDecisionCache,
   createSystemOneDecisionClient,
   dropOrphanToolParts,
+  WORKFLOW_TASK_SUMMARY_MAX_CHARS,
   findExactLoop,
   findLoopCandidate,
   findSyntaxErrors,
@@ -82,6 +89,7 @@ import type {
   SkillCandidate,
   SkillSuggestion,
   ToolCandidate,
+  WorkflowTaskType,
 } from "./decision";
 import {
   EMBEDDINGS_PREFETCH_MAX_TEXTS,
@@ -410,6 +418,15 @@ export default Plugin.define({
     // conversation leaves its opening prompt, so the note can never return on a
     // later prompt.
     const projectNoteBySession = new Map<string, { promptKey: string; text: string }>();
+    // Workflow task type per conversation. It is classified once from the
+    // opening request and never re-evaluated on follow-up prompts, so every
+    // later model call receives the same instruction set. The request-note map
+    // holds the opening-turn nudge until the agent calls the task-type tool; the
+    // attempted map prevents a classifier outage from making the note loop for
+    // the rest of that prompt.
+    const workflowTaskTypeBySession = new Map<string, WorkflowTaskType>();
+    const workflowTaskRequestBySession = new Map<string, { promptKey: string; text: string }>();
+    const workflowTaskAttemptedBySession = new Map<string, string>();
 
     // Tiny local-model enhancer state. `tinyModelBySession` is set on every
     // model call once the gate has confirmed a loopback/LAN endpoint; it also
@@ -1152,6 +1169,51 @@ export default Plugin.define({
         event.system.push({ type: "text", text: userMemoryBlock });
       }
 
+      // ---- SUB-ROUTINE B2d: WORKFLOW TASK TYPE ----
+      // One classification per conversation. The opening prompt receives a
+      // one-turn note asking the agent to summarize the request and call the
+      // task-type tool; once classified, the same instruction set rides every
+      // model call of the session, including all follow-up prompts. The opening
+      // note is suppressed for subagent sessions, whose prompt is already scoped
+      // by their parent, and it disappears as soon as the request is classified,
+      // fails, or the conversation moves on.
+      if (config.workflowTask) {
+        const workflowType = workflowTaskTypeBySession.get(event.sessionID);
+        if (workflowType) {
+          event.system.push({ type: "text", text: buildWorkflowTaskNote(workflowType) });
+        } else {
+          const workflowRequest = workflowTaskRequestBySession.get(event.sessionID);
+          if (workflowRequest) {
+            const userCount = messages.filter((m) => m?.role === "user").length;
+            if (workflowRequest.promptKey !== promptKey || userCount > 1) {
+              workflowTaskRequestBySession.delete(event.sessionID);
+            } else if (!workflowTaskAttemptedBySession.has(event.sessionID)) {
+              event.system.push({ type: "text", text: workflowRequest.text });
+            }
+          } else if (
+            promptKey &&
+            !workflowTaskAttemptedBySession.has(event.sessionID) &&
+            messages.filter((m) => m?.role === "user").length === 1 &&
+            !messages.some((m) => m?.role === "assistant" || m?.role === "tool")
+          ) {
+            let primaryAgent = false;
+            try {
+              const info = await ctx.agent.get({ agentID: event.agent });
+              primaryAgent = info?.data?.mode !== "subagent";
+            } catch {
+              primaryAgent = false;
+            }
+            if (primaryAgent) {
+              const text = buildWorkflowTaskRequestNote();
+              workflowTaskRequestBySession.set(event.sessionID, { promptKey, text });
+              event.system.push({ type: "text", text });
+            } else {
+              workflowTaskAttemptedBySession.set(event.sessionID, promptKey);
+            }
+          }
+        }
+      }
+
       // ---- SUB-ROUTINE B3: PROJECT ORIENTATION NUDGE (AGENTS.md / .ai / semantic search) ----
       // The opening turn's model calls carry the note (its content cannot
       // change between continuations of the same prompt); the entry is dropped
@@ -1353,6 +1415,82 @@ export default Plugin.define({
         },
       });
     });
+
+    // ==========================================
+    // TOOL: WORKFLOW TASK TYPE (once per conversation)
+    // The model summarizes the opening request; System One returns the task
+    // type, whose instruction payload is then fixed for the session.
+    // ==========================================
+    if (config.workflowTask) {
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: TASK_TYPE_TOOL,
+          description:
+            "Classify this conversation's workflow type from a one-sentence summary of the user's request. Call it once on the opening request, before starting work. Returns the workflow instructions for the rest of the conversation; the task type is fixed, so do not call it again on later prompts.",
+          input: {
+            type: "object",
+            properties: {
+              summary: {
+                type: "string",
+                description:
+                  "One or two sentences describing what the user asks you to do. Summarize the request; do not paste the raw prompt.",
+              },
+            },
+            required: ["summary"],
+            additionalProperties: false,
+          },
+          execute: async (input: any, context: any) => {
+            const sessionID = String(context?.sessionID ?? "");
+            if (!sessionID) {
+              return { content: `[${TASK_TYPE_TOOL}] Cannot identify the current session; the workflow type was not classified.` };
+            }
+
+            const existing = workflowTaskTypeBySession.get(sessionID);
+            if (existing) return { content: buildWorkflowTaskAlreadyClassifiedResult(existing) };
+
+            const request = workflowTaskRequestBySession.get(sessionID);
+            if (!request) {
+              return {
+                content: `[${TASK_TYPE_TOOL}] This is not the opening request of the conversation, so the workflow type cannot be set now. Continue with your current approach.`,
+              };
+            }
+
+            const summary = clipChars(
+              String(input?.summary ?? "").replace(/\s+/g, " ").trim(),
+              WORKFLOW_TASK_SUMMARY_MAX_CHARS,
+            );
+            if (!summary) {
+              return { content: `[${TASK_TYPE_TOOL}] No summary provided. Pass a one-sentence summary of the user's request in \`summary\`.` };
+            }
+
+            // A failed classification still consumes the opening-turn nudge so
+            // a classifier outage does not keep asking for the same summary on
+            // every continuation. The type simply stays unset for the
+            // conversation.
+            workflowTaskAttemptedBySession.set(sessionID, request.promptKey);
+            workflowTaskRequestBySession.delete(sessionID);
+
+            try {
+              const classification = await classifyWorkflowTask(askSystemOneQueued, summary);
+              if (!classification) {
+                return {
+                  content: `[${TASK_TYPE_TOOL}] System One could not classify this request. Continue without a workflow instruction set.`,
+                };
+              }
+              workflowTaskTypeBySession.set(sessionID, classification.type);
+              const confidence =
+                classification.confidence == null ? "" : ` (confidence ${(classification.confidence * 100).toFixed(1)}%)`;
+              console.log(`[System One Workflow]: Session ${sessionID} task type ${classification.type}${confidence}.`);
+              return { content: buildWorkflowTaskToolResult(classification.type) };
+            } catch (error: any) {
+              return {
+                content: `[${TASK_TYPE_TOOL}] System One workflow classification failed (${error.message}). Continue without a workflow instruction set.`,
+              };
+            }
+          },
+        });
+      });
+    }
 
     // ==========================================
     // TOOL: RECOVER THE FULL TOOL SET FOR THIS USER REQUEST

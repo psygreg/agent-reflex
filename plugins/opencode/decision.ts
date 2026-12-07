@@ -386,6 +386,7 @@ export const COMPACT_BLOCK_LINE_CHARS = 240;
 export const SHELL_ACTIONS = new Set(["bash", "shell", "terminal"]);
 
 export const CONFIDENCE_TOOL = "systemone_check_confidence";
+export const TASK_TYPE_TOOL = "systemone_task_type";
 export const TOOL_EXPOSURE_TOOL = "systemone_reveal_tools";
 export const SEMANTIC_SEARCH_TOOL = "semantic_search";
 export const MEMORY_TOOL = "reflex_remember";
@@ -882,6 +883,7 @@ export const TOOL_CORE = new Set([
   "question",
   "reflex_run",
   CONFIDENCE_TOOL,
+  TASK_TYPE_TOOL,
   TOOL_EXPOSURE_TOOL,
   SEMANTIC_SEARCH_TOOL,
   MEMORY_TOOL,
@@ -939,6 +941,32 @@ export const CONFIDENCE_MAX_CHECKS_PER_REQUEST = 2;
 export const CONFIDENCE_TASK_MAX_CHARS = 1_200;
 export const CONFIDENCE_PLAN_MAX_CHARS = 2_800;
 export const SHELL_COMMAND_MAX_CHARS = 2_000;
+
+// The workflow tool classifies a conversation once, from the agent's short
+// summary of the opening request, and the instruction set stays fixed for every
+// later prompt in that session. The summary is clipped so a chatty agent cannot
+// turn the classifier state into a second copy of the conversation.
+export const WORKFLOW_TASK_SUMMARY_MAX_CHARS = 1_200;
+
+export type WorkflowTaskType = "information" | "work" | "multi-step";
+
+export const WORKFLOW_TASK_LABELS: Record<WorkflowTaskType, string> = {
+  information: "Information",
+  work: "Work",
+  "multi-step": "Multi-step job",
+};
+
+// The payloads are injected verbatim; each one is the complete workflow policy
+// for its task type. Keep them free of tool names and harness details so they
+// stay valid for every agent that calls the tool.
+export const WORKFLOW_TASK_INSTRUCTIONS: Record<WorkflowTaskType, string> = {
+  information:
+    "Fetch and verify the information requested by the user and present it in a concisely and accurately, without omitting relevant details.",
+  work:
+    "Verify the necessary information performing web searches if needed, then accomplish the task precisely, asking the user if you find any ambiguous possibilities in performing it.",
+  "multi-step":
+    "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, then formulate a plan of action to answer the request and execute it, asking the user if you find any ambiguous possibilities in performing it.",
+};
 
 // ---- LOCAL SHELL COMMAND ANALYSIS ----
 // The shell guardrail's cheap path. It answers one of three questions for a
@@ -3296,6 +3324,140 @@ export async function assessConfidence(
     // fail open
   }
   return null;
+}
+
+// ---- WORKFLOW TASK TYPE ----
+// The opening request is classified once. The model must call the task-type
+// tool with a one-sentence summary, so the decision model sees the request's
+// shape rather than a raw prompt that may be a document or a code block. The
+// classification is advisory workflow guidance: an unavailable classifier never
+// blocks the session (the caller fails open with no instruction set).
+export interface WorkflowTaskClassification {
+  type: WorkflowTaskType;
+  // Highest option probability when the backend returned a distribution.
+  confidence: number | null;
+}
+
+function normalizeWorkflowTaskType(value: unknown): WorkflowTaskType | null {
+  const normalized = String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
+  if (normalized === "information" || normalized === "informational" || normalized === "research") {
+    return "information";
+  }
+  if (normalized === "work" || normalized === "task" || normalized === "direct-work") {
+    return "work";
+  }
+  if (normalized.startsWith("multi-step") || normalized === "multistep") {
+    return "multi-step";
+  }
+  return null;
+}
+
+function workflowTaskTypeFromProbabilities(
+  probabilities: Record<string, number> | undefined,
+): WorkflowTaskType | null {
+  let best: WorkflowTaskType | null = null;
+  let bestValue = -1;
+  for (const [key, value] of Object.entries(probabilities ?? {})) {
+    const type = normalizeWorkflowTaskType(key);
+    if (type && value > bestValue) {
+      best = type;
+      bestValue = value;
+    }
+  }
+  return best;
+}
+
+export function workflowTaskPrompt(summary: string): {
+  state: string;
+  questions: Record<string, SystemOneQuestion>;
+} {
+  const rawSummary = String(summary ?? "").trim();
+  const requestSummary =
+    rawSummary.length > WORKFLOW_TASK_SUMMARY_MAX_CHARS
+      ? `${rawSummary.slice(0, WORKFLOW_TASK_SUMMARY_MAX_CHARS - 3)}...`
+      : rawSummary;
+  return {
+    state: `Task: ${requestSummary}`,
+    questions: {
+      taskType: {
+        type: "choice",
+        instructions: "Which workflow should the agent follow for this request? Choose exactly one option.",
+        criteria: {
+          information:
+            "The user asks for information or research from the web, documents, images or other sources, including explanations, summaries and comparisons. The agent only gathers and presents it; no edits, creation or other changes are required.",
+          work:
+            "The user asks for a direct, few-step task the agent must perform, such as editing or creating one piece of code, one document, one image or video, or interacting with MCP servers. Examples of work: create a README file, add a README section, write a blog post, fix a typo, rename a variable, add a settings toggle, make one logo.",
+          multi_step:
+            "The user asks for a more complex job like Work that involves several dependent steps, multiple phases or careful planning and deeper verification. Examples of multi-step: refactor the auth module, update all callers, add tests and verify the API; audit the codebase, implement fixes and run the full suite; build a CI/CD pipeline with staging, monitoring and rollback.",
+        },
+      },
+    },
+  };
+}
+
+export async function classifyWorkflowTask(
+  ask: SystemOneAsk,
+  summary: string,
+): Promise<WorkflowTaskClassification | null> {
+  const requestSummary = String(summary ?? "").trim();
+  if (!requestSummary) return null;
+  const { state, questions } = workflowTaskPrompt(requestSummary);
+  try {
+    const answers = await ask(state, questions);
+    const answer = answers?.taskType;
+    if (!answer) return null;
+    const type =
+      normalizeWorkflowTaskType(answer.choice) ??
+      workflowTaskTypeFromProbabilities(answer.probabilities);
+    if (!type) return null;
+    const probabilities = Object.values(answer.probabilities ?? {});
+    return {
+      type,
+      confidence: probabilities.length > 0 ? Math.max(...probabilities) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Injected on every model call while the conversation has a task type. The
+// payload is the complete instruction set for that type and is repeated so a
+// long tool continuation cannot age the workflow policy out of the model's
+// attention.
+export function buildWorkflowTaskNote(type: WorkflowTaskType): string {
+  return (
+    `[Task workflow - ${WORKFLOW_TASK_LABELS[type]}]: ${WORKFLOW_TASK_INSTRUCTIONS[type]}\n` +
+    `This task type is fixed for the conversation; keep following these instructions on every later prompt.`
+  );
+}
+
+// Injected on the opening turn until the agent calls the task-type tool. It
+// names the one-sentence summary requirement so the classifier does not receive
+// the raw opening prompt (which may be a long document or code paste).
+export function buildWorkflowTaskRequestNote(): string {
+  return (
+    `[Task workflow]: Before starting, analyze what the user's request entails and call the \`${TASK_TYPE_TOOL}\` tool with a one-sentence summary of what the user is asking you to do. ` +
+    `The tool classifies this conversation and returns its workflow instructions; follow them and do not call the tool again on later prompts.`
+  );
+}
+
+export function buildWorkflowTaskToolResult(type: WorkflowTaskType): string {
+  return (
+    `[${TASK_TYPE_TOOL}] Task type: ${WORKFLOW_TASK_LABELS[type]}.\n` +
+    `Workflow instructions for the rest of this conversation:\n${WORKFLOW_TASK_INSTRUCTIONS[type]}\n\n` +
+    `This task type is fixed for the conversation; do not call this tool again.`
+  );
+}
+
+export function buildWorkflowTaskAlreadyClassifiedResult(type: WorkflowTaskType): string {
+  return (
+    `[${TASK_TYPE_TOOL}] This conversation is already classified as ${WORKFLOW_TASK_LABELS[type]}.\n` +
+    `Keep following its workflow instructions:\n${WORKFLOW_TASK_INSTRUCTIONS[type]}\n\n` +
+    `The task type does not change on follow-up prompts; do not call this tool again.`
+  );
 }
 
 // Deterministic tool selection by SCHEMA FIT: for each candidate tool, build its

@@ -8,8 +8,9 @@ description: Brief on the agent-reflex plugin's capabilities and the options tha
 An OpenCode plugin that puts an embeddings model in the agent loop for
 orchestration (tool exposure, compaction, skills, memory, search,
 loop detection) and keeps a System One decision model for command-risk
-guarantees and confidence checks. This skill briefs the user on its capabilities
-and explains how to configure it. It does not install anything itself.
+guarantees, confidence checks and one workflow classification per
+conversation. This skill briefs the user on its capabilities and explains how
+to configure it. It does not install anything itself.
 
 ## Install and update
 
@@ -81,6 +82,10 @@ below. Never request, repeat or store a credential in the conversation.
   `https://opencode.ai/inference/go/systemone/v1`.
 - `decision.fallbackModel`, `decision.contextWindow`, and `decision.apiKey` are
   optional and live in the same block.
+- `decision.workflowTask` (default `true`) classifies the conversation's
+  opening request as Information, Work or Multi-step job and injects the
+  matching workflow instructions on every model call. A conversation keeps its
+  first classification; classifier failure leaves it uninjected.
 - OpenCode Go uses the account signed in through the OpenCode integration; no
   separate key is needed. An explicit `decision.apiKey` (prefer `{env:NAME}`)
   still wins.
@@ -127,9 +132,10 @@ The plugin uses two local or remote models:
   compaction, skill suggestions, loop detection, memory, semantic search and
   the answer cache.
 - A **System One decision model** at `<baseURL>/systemone` is kept for the
-  safety-critical checks only: the shell guardrail, command checks before
-  `reflex_run` dispatches a shell-like tool, and the confidence tool. Local
-  llama.cpp (0.6+)/Ollama (0.35+)/LM Studio (0.4.26+), or TypeSafe's Jev through
+  safety-critical checks and one advisory workflow classification: the shell
+  guardrail, command checks before `reflex_run` dispatches a shell-like tool,
+  the confidence tool, and the conversation's task type. Local llama.cpp
+  (0.6+)/Ollama (0.35+)/LM Studio (0.4.26+), or TypeSafe's Jev through
   the TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen or OpenCode
   Go all serve that shape. A `decision.fallbackModel` retries the classifier when the
   primary model rejects requests, and a failed primary is skipped for a
@@ -154,6 +160,14 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   and returns CONTINUE or RESTART at a 75% confidence threshold. At most two
   actual checks run per user request and repeated thoughts reuse the cached
   verdict.
+- **Workflow task type** (decision model): on a conversation's opening prompt
+  the plugin asks the agent to summarize the request in one sentence and call
+  `systemone_task_type`. One `choice` question classifies it as Information
+  (gather and present only), Work (direct, few-step tasks) or Multi-step job
+  (planning, deeper verification and careful execution). The matching
+  instruction payload is returned immediately and injected on every later model
+  call; the type stays fixed for the whole conversation. Subagents do not
+  classify, and a classifier failure leaves the conversation without a note.
 - **Embedding-driven history compaction**: every model call is checked, not
   only the first call of a user request, because the V2 host rebuilds the
   message list from the session store for each call. The most recent 40
