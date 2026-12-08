@@ -90,11 +90,12 @@ export const TOOL_RETRIEVAL_TOP_K = 8;
 // pulled unrelated MCP schemas into prompts that needed none.
 export const TOOL_RETRIEVAL_MIN_SCORE = 0.18;
 // Skill suggestion floor. Calibrated against LFM2.5-Embedding-350M with the
-// description-only skill document over 21 opening prompts: at 0.2 the right
-// skill ranked first for 18 prompts, 25/26 intended skill hits appeared in the
-// top three, and the four prompts with no relevant skill suggested none. The
-// same floor is used for every embedder; an explicit `skillMinScore` overrides
-// it. A floor tuned to one model family would hide useful skills elsewhere.
+// description-only skill document over 24 opening prompts (20 with a relevant
+// skill, 4 without): at 0.2 the right skill ranked first on 18 of the 20,
+// 25/26 intended skill hits appeared in the top three, and the four prompts
+// with no relevant skill suggested none. The same floor is used for every
+// embedder; an explicit `skillMinScore` overrides it. A floor tuned to one
+// model family would hide useful skills elsewhere.
 export const SKILL_SUGGEST_MIN_SCORE = 0.2;
 
 export function isLfm25EmbeddingModel(modelId: string | undefined): boolean {
