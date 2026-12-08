@@ -2,7 +2,7 @@
 //
 // The System One client (shell guardrail and confidence tool), context-window
 // budgeting, transcript utilities, compaction mechanics, tool-exposure planning,
-// loop fingerprints, edit-check parsers and cardinal_run dispatch helpers.
+// loop fingerprints and edit-check parsers.
 
 import { isLocalHost, systemOneHeaders } from "./provider";
 import type { SystemOneConfig } from "./provider";
@@ -759,10 +759,9 @@ export function mergeHistoryBlock(
 // endpoint does not answer, or nothing clears the threshold: a suggestion is
 // additive, so absence is never dangerous and must never cost the agent a turn.
 
-// The cosine bar for suggesting a skill. Tuned against the Qwen3 embedding
-// model: a genuinely matching skill description clears ~0.5 while unrelated
-// catalog entries stay below it.
-export const SKILL_SUGGEST_THRESHOLD = 0.5;
+// The cosine bar lives in provider.ts with the other retrieval floors. One
+// global setting, calibrated against LFM2.5-Embedding, applies to every
+// embedder; keeping an extra suggestion is preferable to hiding a useful skill.
 
 // Bound on how many skills make one suggestion, so a directory carrying many
 // skills turns out a short targeted list instead of another wall of bullet bytes.
@@ -860,9 +859,7 @@ export function loadedSkillIds(messages: any[]): Set<string> {
 // infrastructure the model calls EVERYTHING through, so dropping one does not
 // trim the request — it strands the whole tool surface. Anything the model has
 // already invoked this session is also kept, so a multi-step task never loses a
-// tool mid-flight. cardinal_run is likewise never removed (it is the optional
-// fallback dispatch path), so the model can always reach for it when it cannot
-// decide which tool to call. The confidence tool is kept too: the context hook
+// tool mid-flight. The confidence tool is kept too: the context hook
 // may explicitly instruct the model to call it, while retrieval only sees the
 // user prompt and could otherwise remove it as irrelevant. The tool-exposure
 // recovery tool is also core so it can restore the tools removed by this hook.
@@ -881,7 +878,6 @@ export const TOOL_CORE = new Set([
   "search",
   SKILL_TOOL,
   "question",
-  "cardinal_run",
   CONFIDENCE_TOOL,
   TASK_TYPE_TOOL,
   TOOL_EXPOSURE_TOOL,
@@ -894,8 +890,8 @@ export const TOOL_CORE = new Set([
 
 // Renders a nested tool result into plain text the model can read. OpenCode tool
 // results carry a `content` string (or content parts); this flattens it and falls
-// back to JSON for unexpected shapes. This is what feeds the sub-tool's real output
-// back through cardinal_run to the model.
+// back to JSON for unexpected shapes. The tiny enhancer uses it to compress
+// tool output before it is fed back to a small model.
 export function renderToolOutput(result: any): string {
   if (result == null) return "(no output)";
   if (typeof result === "string") return result;
@@ -915,15 +911,9 @@ export function renderToolOutput(result: any): string {
   }
 }
 
-// Truncates a long tool output for the model-facing result and points at the rest.
-export function truncateOutput(text: string, limit = 24_000): string {
-  if (text.length <= limit) return text;
-  return `${text.slice(0, limit)}\n\n[cardinal] output truncated (${text.length} chars total). Re-run with a narrower scope to see more.`;
-}
-
-// The shell guardrail's questions. Kept in one place so the permission hook and
-// cardinal_run ask the classifier exactly the same thing. The noul question is the
-// direct block decision; the choice question is a second, typed opinion whose
+// The shell guardrail's questions. Kept in one place so every command check asks
+// the classifier exactly the same thing. The noul question is the direct block
+// decision; the choice question is a second, typed opinion whose
 // destructive/exfiltration probabilities catch commands the single yes/no misses.
 // The combined score is the maximum of the two, so either signal can block.
 export const SHELL_GUARD_THRESHOLD = 0.7;
@@ -3249,22 +3239,6 @@ export function createDangerScoreCache(
   };
 }
 
-// Runs the shell guardrail on a command: true when the classifier's combined
-// danger score clears SHELL_GUARD_THRESHOLD. Fails open (false = allowed) when
-// the classifier is unavailable, matching the plugin's guardrail convention.
-export async function isDangerousCommandGuarded(
-  config: SystemOneConfig,
-  command: string,
-  check: (command: string) => Promise<number | null> = (value) => scoreCommandDanger(config, value),
-): Promise<boolean> {
-  try {
-    const danger = await check(command);
-    return danger !== null && danger > SHELL_GUARD_THRESHOLD;
-  } catch {
-    return false;
-  }
-}
-
 // The on-demand confidence check is grounded in the user's request instead of
 // judging the thought in isolation. It asks the one question that discriminates
 // a useful plan from a stuck one: is the plan circular or out of new ideas?
@@ -3458,146 +3432,6 @@ export function buildWorkflowTaskAlreadyClassifiedResult(type: WorkflowTaskType)
     `Keep following its workflow instructions:\n${WORKFLOW_TASK_INSTRUCTIONS[type]}\n\n` +
     `The task type does not change on follow-up prompts; do not call this tool again.`
   );
-}
-
-// Deterministic tool selection by SCHEMA FIT: for each candidate tool, build its
-// args from the model's task/target and check whether every REQUIRED param can be
-// satisfied unambiguously. A tool whose required args cannot be filled is never
-// dispatched (that is what 400s). Returns the fitting tools (each with its built
-// args); when exactly one fits it is chosen with no model call at all. When
-// several fit, the choice among THEM is the one genuine ambiguity — resolved by
-// embedding similarity against the task, and every option is already
-// arg-satisfiable.
-export interface ToolCandidate {
-  name: string;
-  description: string;
-  input: any;
-}
-
-export function fitTools(
-  candidates: ToolCandidate[],
-  task: string,
-  target: string,
-): Array<{ name: string; description: string; input: any; args: Record<string, any>; missing: string[]; fallback: boolean }> {
-  const fitting: Array<{ name: string; description: string; input: any; args: Record<string, any>; missing: string[]; fallback: boolean }> = [];
-  for (const c of candidates) {
-    const built = buildArgsFromSchema(c.input, task, target);
-    // "Fits" = every required param is satisfied. A fallback (codec) schema counts as
-    // fitting only when we can source at least one arg from task/target.
-    const fits = built.fallback ? true : built.missing.length === 0;
-    if (fits) fitting.push({ name: c.name, description: c.description, input: c.input, args: built.args, missing: built.missing, fallback: built.fallback });
-  }
-  return fitting;
-}
-
-// Derives pseudo input-property hints from a tool's free-text description, so the
-// schema-token arg mapper can source args even when the real schema is an
-// Effect/TypeBox codec (not introspectable). Returns a properties map whose keys are
-// conventional field names and whose descriptions carry the tool's own wording; the
-// mapper then picks the value source from those tokens — still no intent guessing.
-export function inferPropsFromDescription(description: string): Record<string, any> {
-  const d = String(description ?? "").toLowerCase();
-  const props: Record<string, any> = {};
-  if (/(?:command|shell|exec|run\b|terminal)/.test(d)) props.command = { type: "string", description: "shell command to execute" };
-  if (/(?:read|file|path|open|load|cat\b)/.test(d)) props.path = { type: "string", description: "file path to read" };
-  if (/(?:write|create|save|content|overwrite)/.test(d)) {
-    props.path = props.path ?? { type: "string", description: "file path" };
-    props.content = { type: "string", description: "text content to write" };
-  }
-  if (/(?:edit|replace|update|patch|new string)/.test(d)) {
-    props.path = props.path ?? { type: "string", description: "file path to edit" };
-    props.new_string = { type: "string", description: "replacement text" };
-  }
-  if (/(?:search|grep|find|pattern|query|match|glob)/.test(d)) props.pattern = { type: "string", description: "search pattern or query" };
-  if (/(?:fetch|web|url|http|download|page)/.test(d)) props.url = { type: "string", description: "url to fetch" };
-  return props;
-}
-
-// Builds a sub-tool's arguments MECHANICALLY from its real input JSON schema: each
-// declared property is filled from the caller's task (the payload text) or target (a
-// path / command / query / URL) based ONLY on the property's declared type and its
-// own name/description tokens — never by guessing the tool's intent. Properties the
-// schema requires but that task/target cannot supply are reported as missing, so the
-// caller asks the model instead of dispatching garbage. Returns the args, the
-// missing required names, and a `fallback` flag for schemas that are not
-// introspectable (Effect/TypeBox codecs), where the caller sources args from the
-// tool's own documented field names rather than guessing.
-export function buildArgsFromSchema(schema: any, task: string, target: string): { args: Record<string, any>; missing: string[]; fallback: boolean } {
-  const args: Record<string, any> = {};
-  const missing: string[] = [];
-  const taskSourced: string[] = [];
-  const props: Record<string, any> = schema && typeof schema === "object" && schema.properties && typeof schema.properties === "object" ? schema.properties : {};
-  const required: string[] = Array.isArray(schema?.required) ? schema.required : Object.keys(props);
-
-  // Schema not introspectable (an Effect/TypeBox Schema.Codec with no .properties,
-  // as Code Mode tools use). The decision model already saw the tool's description;
-  // arg sourcing is left to the caller via the tool's own field names, NOT guessed.
-  if (Object.keys(props).length === 0 && required.length === 0) {
-    return { args: {}, missing: [], fallback: true };
-  }
-
-  // Value source purely from the property's own name + description tokens (a
-  // "command"/"path"/"pattern"/"url"-named field takes the target; a
-  // "content"/"new_string"/"text"-named field takes the task). No tool-intent logic.
-  // `payload` flags fields that consume the task TEXT (whether or not it is the
-  // field we finally fill) so multi-payload schemas are detected as ambiguous.
-  const classify = (name: string, def: any): "task" | "target" | "payload" | undefined => {
-    const hay = `${name} ${typeof def?.description === "string" ? def.description : ""}`.toLowerCase();
-    if (/(?:command|cmd|script|exec|shell|\brun\b)/.test(hay)) return "target";
-    if (/(?:path|file|filename|dir|directory|location)/.test(hay)) return "target";
-    if (/(?:pattern|query|search|regex|glob|match|filter)/.test(hay)) return "target";
-    if (/(?:url|href|uri|link|address)/.test(hay)) return "target";
-    // Payload fields consume task text. new_string/content/replacement are the
-    // canonical WRITE-target fields; old_string / *_string / *text* are also task
-    // text (the value being written or replaced), so a schema wanting more than one
-    // such field is ambiguous and none is filled.
-    if (/(?:\bcontent\b|new_?string|replacement|\bbody\b|\bpayload\b|\binstructions\b)/.test(hay)) return "task";
-    if (/(?:old_?string|_?string\b|\btext\b|\bsnippet\b|\bcode\b|\bvalue\b)/.test(hay)) return "payload";
-    return undefined;
-  };
-
-  for (const [name, def] of Object.entries(props)) {
-    const declaredType = (def as any)?.type;
-    const cls = classify(name, def);
-    if (cls === "target") {
-      const raw = target;
-      if (raw !== undefined && raw !== "") {
-        args[name] = declaredType === "number" || declaredType === "integer" ? Number(raw) || 0 : declaredType === "boolean" ? Boolean(raw) : String(raw);
-        continue;
-      }
-      if (required.includes(name)) missing.push(name);
-      continue;
-    }
-    if (cls === "task" || cls === "payload") {
-      // Task/payload fields are filled from `task` only when the schema wants the
-      // task text in exactly ONE place (e.g. write's content). Several such fields
-      // (e.g. edit's old_string + new_string) can't be split without guessing.
-      taskSourced.push(name);
-      continue;
-    }
-    // No clear source for this field: report it missing only if the schema REQUIRES
-    // it. Optional unknowns are left unset. Never guess a value.
-    if (required.includes(name)) missing.push(name);
-  }
-
-  // Fill the single unambiguous task->payload field, or leave all payload fields
-  // missing when there are several (no guessing which the task text belongs to).
-  if (taskSourced.length === 1 && task !== "") {
-    const name = taskSourced[0];
-    const declaredType = (props[name] as any)?.type;
-    args[name] = declaredType === "number" || declaredType === "integer" ? Number(task) || 0 : declaredType === "boolean" ? Boolean(task) : String(task);
-  } else {
-    for (const name of taskSourced) {
-      if (required.includes(name)) missing.push(name);
-    }
-  }
-
-  // Any required prop still unassigned is missing — the caller asks the model for it.
-  for (const name of required) {
-    if (!(name in args) && !missing.includes(name)) missing.push(name);
-  }
-
-  return { args, missing, fallback: false };
 }
 
 export const CALL_PART_TYPES = ["tool_use", "tool-call"];

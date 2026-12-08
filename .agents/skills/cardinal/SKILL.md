@@ -113,9 +113,10 @@ availability can change; the automatic selection reads the live catalog.
 
 Feature switches and defaults inside `embeddings`: `tools` / `toolExposure`
 (`auto` when tool retrieval is on, otherwise `all`), `toolRetrieval` (`true`),
-`toolTopK` (`8`), `toolMinScore` (`0.2`), skill suggestions always use the
-full `suggest` policy (`skillSuggestions` / `skills` are accepted but
-ignored), `memory` (`true`), `memoryTopK` (`4`), `memoryMinScore` (`0.3`),
+`toolTopK` (`8`), `toolMinScore` (`0.18`), `skillMinScore` (`0.2`, one global
+floor for every embedder), skill suggestions always use the full
+`suggest` policy (`skillSuggestions` / `skills` are accepted but ignored),
+`memory` (`true`), `memoryTopK` (`4`), `memoryMinScore` (`0.3`),
 `memoryPrune` (`true`), `userMemory` (`true`), `userMemoryPath` (defaults to
 `USER_CARDINAL.md` in the system Documents directory), `userMemoryTopK` (`4`),
 `userMemoryMinScore` (`0.3`), `search` (`true`), `cache` (`false`),
@@ -133,8 +134,7 @@ The plugin uses two local or remote models:
   the answer cache.
 - A **System One decision model** at `<baseURL>/systemone` is kept for the
   safety-critical checks and one advisory workflow classification: the shell
-  guardrail, command checks before `cardinal_run` dispatches a shell-like tool,
-  the confidence tool, and the conversation's task type. Local llama.cpp
+  guardrail, the confidence tool, and the conversation's task type. Local llama.cpp
   (0.6+)/Ollama (0.35+)/LM Studio (0.4.26+), or TypeSafe's Jev through
   the TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen or OpenCode
   Go all serve that shape. A `decision.fallbackModel` retries the classifier when the
@@ -220,10 +220,6 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   opening question above the threshold returns a stored plain-text answer
   without a provider call. Enable it with `"cache": true` inside the
   `embeddings` option.
-- **Embedding-driven tool dispatch** (`cardinal_run`): an optional fallback for
-  when the model cannot decide which underlying tool a task needs. It narrows
-  the pool by schema fit, picks the closest tool by meaning, runs it and returns
-  its real output. The shell guardrail runs before dispatch.
 - **Shell guardrail** (decision model): a local command analyzer recognizes
   ordinary development traffic and allows it without a model call. A command
   with a concrete dangerous shape is confirmed with a `noul` policy question
@@ -249,9 +245,8 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 
 Cardinal is an OpenCode plugin; OpenCode is the only supported harness.
 Every capability above works there: the guardrail is a hard block, post-edit
-parser checks run inline, compaction is embedding-driven, tool exposure can
-remove schemas from the request, and
-`cardinal_run` dispatches tools using embeddings.
+parser checks run inline, compaction is embedding-driven, and tool exposure can
+remove schemas from the request.
 
 ## Credentials
 

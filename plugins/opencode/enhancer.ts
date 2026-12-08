@@ -358,7 +358,7 @@ const LEXICAL_RULES: LexicalRule[] = [
   { kind: "docs", pattern: /\b(?:write|edit|format|translate)\b/gi, weight: 1 },
   { kind: "web", pattern: /\b(?:web|online|internet|search|google|browse|website|url|link|news|latest|current|up[- ]to[- ]date|research|sources?|citations?|price|weather)\b/gi, weight: 2 },
   { kind: "web", pattern: /https?:\/\/\S+/gi, weight: 3 },
-  { kind: "tools", pattern: /\b(?:tool|tools|call|invoke|arguments?|schema|cardinal_run|read\s+tool|grep\s+tool|shell\s+tool|edit\s+tool)\b/gi, weight: 2 },
+  { kind: "tools", pattern: /\b(?:tool|tools|call|invoke|arguments?|schema|read\s+tool|grep\s+tool|shell\s+tool|edit\s+tool)\b/gi, weight: 2 },
 ];
 
 function matchCount(text: string, pattern: RegExp): number {
@@ -512,7 +512,7 @@ export async function resolveTinyTask(
 const TINY_UNIVERSAL =
   "You are running on a small local model. Keep the answer compact and work in short steps. " +
   "Use only facts from the conversation, files you read or tool results; never invent paths, APIs, commands, numbers or citations. " +
-  "Call one tool at a time with exact schema arguments; use `cardinal_run` only when you cannot choose the tool. " +
+  "Call one tool at a time with exact schema arguments. " +
   "Read a file before editing it and verify the change.";
 
 const TINY_UNIVERSAL_COMPACT =
@@ -690,7 +690,7 @@ export function tinyCompactionPlan(contextWindow: number): TinyCompactionPlan {
 // ---------------------------------------------------------------------------
 
 const TINY_SKIP_TOOL_RE =
-  /^(?:read|edit|write|glob|grep|skill|question|task|search|cardinal_run|semantic_search|systemone_|cardinal_(?:remember|forget))/i;
+  /^(?:read|edit|write|glob|grep|skill|question|task|search|semantic_search|systemone_|cardinal_(?:remember|forget))/i;
 const TINY_WEB_TOOL_RE =
   /(?:^|[_\-. ])(?:web|webfetch|websearch|browser|fetch|http|https|url|research)(?:[_\-. ]|$)/i;
 const TINY_SHELL_TOOL_RE = /^(?:bash|shell|terminal|exec|command|run|process)$/i;

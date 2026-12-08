@@ -7,6 +7,7 @@ import {
   OPENCODE_GO_DEFAULT_DECISION_MODEL,
   resolveConfig,
   resolveOpenCodeGoModel,
+  SKILL_SUGGEST_MIN_SCORE,
 } from "./provider";
 import type { EmbeddingsConfig } from "./provider";
 import { configureInferenceGate } from "./runtime";
@@ -29,14 +30,12 @@ import {
   SEMANTIC_SEARCH_TOOL,
   SHELL_ACTIONS,
   SKILL_SUGGEST_MAX,
-  SKILL_SUGGEST_THRESHOLD,
   SKILL_TOOL,
   TASK_TYPE_TOOL,
   TOOL_EXPOSURE_TOOL,
   USER_MEMORY_FORGET_TOOL,
   USER_MEMORY_TOOL,
   assessConfidence,
-  buildArgsFromSchema,
   buildLoopWarning,
   buildSkillSuggestionBlock,
   buildWorkflowTaskAlreadyClassifiedResult,
@@ -56,10 +55,7 @@ import {
   findExactLoop,
   findLoopCandidate,
   findSyntaxErrors,
-  fitTools,
   historyMessageKey,
-  inferPropsFromDescription,
-  isDangerousCommandGuarded,
   isFoldBlock,
   isStructuralMessage,
   latestUserMessage,
@@ -75,12 +71,10 @@ import {
   preservedVerbatimCopy,
   proseOfMessage,
   recentProseContext,
-  renderToolOutput,
   restoreToolExposure,
   scoreCommandDanger,
   SHELL_GUARD_THRESHOLD,
   skillSuggestionLine,
-  truncateOutput,
 } from "./decision";
 import type {
   HistoryFoldState,
@@ -88,7 +82,6 @@ import type {
   RequestDecisionCache,
   SkillCandidate,
   SkillSuggestion,
-  ToolCandidate,
   WorkflowTaskType,
 } from "./decision";
 import {
@@ -101,7 +94,6 @@ import {
   appendUserMemoryFacts,
   applySemanticToolExposure,
   buildHistoryDigest,
-  cosineSimilarity,
   createEmbeddingClient,
   ensureProjectMemoryFile,
   ensureUserMemoryFile,
@@ -361,8 +353,8 @@ export default Plugin.define({
 
     console.log(`[System One Orchestrator]: Initialized (${config.model} @ ${config.baseURL}), monitoring context...`);
     const askSystemOneQueued = createSystemOneDecisionClient(config);
-    // Exact shell-command verdicts are shared between the permission guardrail
-    // and cardinal_run. Repeated commands in a test/build loop skip the classifier.
+    // Exact shell-command verdicts are shared across every command check.
+    // Repeated commands in a test/build loop skip the classifier.
     const commandDangerScore = createDangerScoreCache((command) =>
       scoreCommandDanger(config, command, askSystemOneQueued),
     );
@@ -901,8 +893,10 @@ export default Plugin.define({
       if (skillScores) {
         for (const [id, score] of skillScores) skillSuggestionScores.set(id, score);
       }
+      // One global floor for every embedder; an explicit config value wins.
+      const skillMinScore = config.embeddings?.skillMinScore ?? SKILL_SUGGEST_MIN_SCORE;
       const suggestedSkills: SkillSuggestion[] = [...skillSuggestionScores.entries()]
-        .filter(([, score]) => score >= SKILL_SUGGEST_THRESHOLD)
+        .filter(([, score]) => score >= skillMinScore)
         .sort((a, b) => b[1] - a[1])
         .slice(0, SKILL_SUGGEST_MAX)
         .map(([skillId]) => ({ id: skillId, line: skillSuggestionLine({ id: skillId, description: skillSuggestionDescriptions.get(skillId) }) }));
@@ -1499,7 +1493,7 @@ export default Plugin.define({
       editor.add({
         name: TOOL_EXPOSURE_TOOL,
         description:
-          "Recovery path when cardinal_run did not produce the needed result or you need a different direct tool. Lists the tools available to this agent and restores all their tool schemas for the rest of this user request. This tool does not execute another tool; choose one from the returned inventory and call it directly.",
+          "Recovery path when the visible tool schemas are not enough for the current step or you need a different direct tool. Lists the tools available to this agent and restores all their tool schemas for the rest of this user request. This tool does not execute another tool; choose one from the returned inventory and call it directly.",
         input: {
           type: "object",
           properties: {},
@@ -1798,149 +1792,6 @@ export default Plugin.define({
       });
     }
 
-
-    // ==========================================
-    // cardinal_run: EMBEDDING TOOL DISPATCH (OPTIONAL FALLBACK)
-    // A fallback the model reaches for ONLY when it cannot decide which underlying
-    // tool to call for a task. It is not the default path — the model calls the real
-    // tools directly whenever it knows which one fits. When it is unsure, its
-    // execute() narrows the pool by schema fit, picks the closest tool by meaning
-    // when embeddings are available, dispatches that tool via its registered
-    // execute(), and FEEDS THE SUB-TOOL'S REAL OUTPUT BACK into this tool's result
-    // so the model sees what actually happened. Arguments come from the model's own
-    // cardinal_run call. The shell guardrail runs before dispatch, so it is enforced
-    // however cardinal_run is invoked.
-    // ==========================================
-    const CARDINAL_RUN_TOOL = "cardinal_run";
-    await ctx.tool.transform((editor) => {
-      editor.add({
-        name: CARDINAL_RUN_TOOL,
-        description:
-          "Fallback dispatcher for when you cannot decide which underlying tool to call for a task. Pass the intent and any target (a file path, a shell command, a search query); Cardinal picks the right tool, runs it, and returns its real output. Prefer calling tools directly when you already know which one to use — reach for this only when the correct tool is unclear.",
-        input: {
-          type: "object",
-          properties: {
-            task: {
-              type: "string",
-              description: "What to do, as plain intent (e.g. 'read the config', 'run the test suite', 'find where parseFoo is defined').",
-            },
-            target: {
-              type: "string",
-              description: "The concrete target: a file path to read/edit, a shell command to run, or a search term. Optional.",
-            },
-          },
-          required: ["task"],
-          additionalProperties: false,
-        },
-        execute: async (input: any, context: any) => {
-          const task = String(input?.task ?? "").trim();
-          const target = String(input?.target ?? "").trim();
-          if (!task && !target) {
-            return { content: "No task provided. Pass what to do in `task`, and a file path/command/query in `target`." };
-          }
-
-          // Pool-driven: read the REAL registered tool pool and dispatch from it —
-          // no hardcoded tool catalog or guessed arg shapes. Meta-tools (cardinal_run
-          // itself and the Code Mode infrastructure) are not dispatch targets.
-          const META = new Set(["cardinal_run", TOOL_EXPOSURE_TOOL, SEMANTIC_SEARCH_TOOL, MEMORY_TOOL, MEMORY_FORGET_TOOL, USER_MEMORY_TOOL, USER_MEMORY_FORGET_TOOL, "execute", "search", "skill", "question", "subagent"]);
-          let registered: any[] = [];
-          try {
-            registered = [...(await ctx.tool.list())];
-          } catch {
-            registered = [];
-          }
-          const pool: Array<{ name: string; description: string; input: any }> = [];
-          const byName = new Map<string, any>();
-          for (const t of registered) {
-            const name = String(t?.id ?? t?.name ?? "");
-            if (!name || META.has(name)) continue;
-            if (typeof t?.execute !== "function") continue;
-            pool.push({ name, description: String(t?.description ?? name), input: (t as any)?.input });
-            byName.set(name, t);
-          }
-          if (pool.length === 0) {
-            return { content: "[cardinal_run] No dispatchable tools are registered in this session." };
-          }
-
-          // Deterministic selection by schema fit: only tools whose required args the
-          // model's task/target can actually satisfy are ever dispatched. If exactly
-          // one fits, it is used as-is. If several fit, that is the one genuine
-          // ambiguity, and the embeddings model picks the closest tool by meaning;
-          // every option is already arg-satisfiable, not a blind guess. No fit ->
-          // report, never dispatch an unfit tool.
-          const fitting = fitTools(pool, task, target);
-          if (fitting.length === 0) {
-            return { content: `[cardinal_run] No registered tool's required arguments can be satisfied by the given task/target. Call a tool directly with explicit arguments.` };
-          }
-
-          let chosen: ToolCandidate & { args: Record<string, any>; missing: string[]; fallback: boolean };
-          let confidenceLabel = "schema-fit";
-          if (fitting.length === 1) {
-            chosen = fitting[0];
-          } else {
-            let semanticPick: string | undefined;
-            if (embeddings) {
-              const query = `${task}${target ? `\n${target}` : ""}`;
-              const vectors = await embeddings.embed([query, ...fitting.map((t) => `${t.name}: ${t.description}`)]);
-              const queryVector = vectors[0];
-              if (queryVector) {
-                const scored = fitting
-                  .map((t, index) => ({ name: t.name, score: vectors[index + 1] ? cosineSimilarity(queryVector, vectors[index + 1] as number[]) : -1 }))
-                  .sort((a, b) => b.score - a.score);
-                if (scored.length > 0) semanticPick = scored[0].name;
-              }
-            }
-
-            chosen = (semanticPick ? fitting.find((t) => t.name === semanticPick) : undefined) ?? fitting[0];
-            confidenceLabel = semanticPick ? "semantic" : "schema-fit";
-          }
-
-          const chosenName = chosen.name;
-          const entry = byName.get(chosenName);
-          let args = chosen.args;
-          let missing = chosen.missing;
-          if (chosen.fallback) {
-            // Schema not introspectable (Effect/TypeBox codec). Source args from the
-            // tool's own description via the schema-token mapper; fall back to a single
-            // conventional arg by the tool's broad category taken from its description.
-            const inferred = buildArgsFromSchema({ properties: inferPropsFromDescription(entry?.description), required: [] }, task, target);
-            args = inferred.args;
-            if (Object.keys(args).length === 0) {
-              const desc = String(entry?.description ?? "").toLowerCase();
-              if (/(?:command|shell|exec|run\b)/.test(desc)) args = { command: target || task };
-              else if (/(?:read|file|path|open)/.test(desc)) args = { path: target, filePath: target };
-              else if (/(?:search|grep|find|pattern|query)/.test(desc)) args = { pattern: target || task, query: target || task };
-              else if (/(?:fetch|web|url|http)/.test(desc)) args = { url: target };
-              else if (/(?:write|content|create)/.test(desc)) args = { path: target, content: task };
-              else return { content: `[cardinal_run] Cannot infer the arguments for \`${chosenName}\` from its schema/description. Call it directly with explicit arguments.` };
-            }
-            missing = [];
-          }
-          const conf = fitting.length === 1 ? "schema-fit" : confidenceLabel;
-          if (missing.length > 0) {
-            return {
-              content: `[cardinal_run] \`${chosenName}\` needs argument(s) the task/target did not supply: ${missing.join(", ")}. Re-invoke cardinal_run with more detail, or call \`${chosenName}\` directly with explicit arguments.`,
-            };
-          }
-
-          // Guardrail before dispatching a shell-like tool (its schema takes a command).
-          const command = typeof args.command === "string" ? args.command : typeof args.cmd === "string" ? args.cmd : "";
-          const isShell = Boolean(command) || /command|cmd|script|exec/i.test(Object.keys(args).join(" "));
-          if (isShell && command && (await isDangerousCommandGuarded(config, command, commandDangerScore))) {
-            return { content: `[GUARDRAIL BLOCKED]: Potentially dangerous command aborted. Not running it: ${command}` };
-          }
-
-          // Dispatch and feed the sub-tool's REAL output back to the model.
-          try {
-            const result = await entry.execute(args, context);
-            const output = truncateOutput(renderToolOutput(result));
-            return { content: `[cardinal_run] Delegated to \`${chosenName}\` (${conf} confident).\n\n${output}` };
-          } catch (error: any) {
-            return { content: `[cardinal_run] Failed to run \`${chosenName}\`: ${error?.message ?? error}` };
-          }
-        },
-      });
-    });
 
     // ==========================================
     // HOOK 3: SHELL GUARDRAIL (PERMISSION EVALUATION)

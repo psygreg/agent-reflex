@@ -79,7 +79,9 @@
     //   tools / toolExposure
     //                  "auto" (default when toolRetrieval is on) narrows the
     //                  tool set with embeddings; "all" keeps every schema
-    //   toolRetrieval (true), toolTopK (8), toolMinScore (0.2)
+    //   toolRetrieval (true), toolTopK (8), toolMinScore (0.18)
+    //   skillMinScore  cosine floor for skill suggestions (0.2); one global
+    //                  floor for every embedder
     //   skillSuggestions / skills
     //                  accepted for compatibility and ignored; skill
     //                  suggestions always use the full suggest policy

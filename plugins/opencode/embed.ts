@@ -14,6 +14,7 @@ import {
   OPENCODE_GO_DEFAULT_EMBEDDING_MODEL,
   SEMANTIC_CACHE_TTL_MS,
   isAutoModelSelection,
+  isLfm25EmbeddingModel,
   isLocalHost,
   resolveOpenCodeGoModel,
 } from "./provider";
@@ -1006,11 +1007,11 @@ export function embeddingInput(text: string, maxChars = EMBEDDINGS_MAX_INPUT_CHA
 export type EmbeddingStableSelector = boolean | ((text: string, index: number) => boolean);
 
 // Some embedding models are trained with a task instruction in front of every
-// input. Nomic Embed v1.5 is the common local example: without `search_query:`
-// / `search_document:` / `classification:` / `clustering:` prefixes its vectors
-// lose a large part of their retrieval accuracy. Prefixes are applied only for
-// model ids that are known to need them, so other embedders keep their exact
-// previous input strings.
+// input. Nomic Embed v1.5 needs `search_query:` / `search_document:` /
+// `classification:` / `clustering:` prefixes, and LFM2.5-Embedding needs the
+// asymmetric `query:` / `document:` prompts, to retain their retrieval
+// accuracy. Prefixes are applied only for model ids that are known to need
+// them, so other embedders keep their exact previous input strings.
 export type EmbeddingTask = "search" | "classification" | "clustering";
 export type EmbeddingRole = "query" | "document";
 export type EmbeddingTaskSelector =
@@ -1031,12 +1032,18 @@ export interface EmbeddingOptions {
   role?: EmbeddingRoleSelector;
 }
 
-export function nomicTaskPrefix(
+export function embeddingTaskPrefix(
   modelId: string | undefined,
   task: EmbeddingTask | undefined,
   role: EmbeddingRole | undefined,
 ): string {
-  if (!task || !modelId || !/nomic[-_.]?embed/i.test(modelId)) return "";
+  if (!task || !modelId) return "";
+  // Liquid AI's retriever is trained asymmetrically: queries carry `query: ` and
+  // passages carry `document: `, including retrieval and classification tasks.
+  if (isLfm25EmbeddingModel(modelId)) {
+    return role === "query" ? "query: " : "document: ";
+  }
+  if (!/nomic[-_.]?embed/i.test(modelId)) return "";
   if (task === "classification") return "classification: ";
   if (task === "clustering") return "clustering: ";
   return role === "query" ? "search_query: " : "search_document: ";
@@ -1288,7 +1295,7 @@ export function createEmbeddingClient(
       typeof options?.role === "function" ? options.role(text, index) : options?.role;
     const prepared = texts.map((text, index) => {
       const normalized = embeddingInput(text, effectiveMaxInputChars);
-      const prefix = nomicTaskPrefix(modelId, taskAt(normalized, index), roleAt(normalized, index));
+      const prefix = embeddingTaskPrefix(modelId, taskAt(normalized, index), roleAt(normalized, index));
       return `${prefix}${normalized}`;
     });
     const keys = prepared.map((text) => (text ? hashText(text) : ""));
@@ -1444,13 +1451,17 @@ export async function rankHistoryMessages(
 }
 
 // Exact text used to represent a skill. Shared by scoring and prefetch.
+// The description alone is the trigger language; prepending the id adds
+// generic names such as `report` and `cardinal` that pull unrelated tasks
+// closer. Calibration scored the description-only form best, so the id stays
+// in the suggestion line but not in the embedding document.
 export function skillEmbeddingDocument(skill: SkillCandidate): string {
   const description = String(skill.description ?? "").replace(/\s+/g, " ").trim();
-  return `${skill.id}: ${description || "(no description)"}`.slice(0, 1_600);
+  return (description || skill.id).slice(0, 1_600);
 }
 
-// Scores a skill catalog against the opening task. The skill's own description
-// is the document; the task's recent prose is the query.
+// Scores a skill catalog against the opening task. The description is the
+// document; the task's recent prose is the query.
 export async function selectSkillsSemantically(
   client: EmbeddingClient,
   prompt: string,
@@ -4024,12 +4035,6 @@ export async function selectToolsSemantically(
       keep.add(item.name);
       added++;
     }
-  }
-  // Never strand the model completely: the best few candidates ride along even
-  // below the floor, capped so an unrelated prompt cannot pull a hundred MCP
-  // schemas back in.
-  for (const item of ranked.slice(0, Math.min(3, ranked.length))) {
-    keep.add(item.name);
   }
 
   return { scores, keep, failed: false };

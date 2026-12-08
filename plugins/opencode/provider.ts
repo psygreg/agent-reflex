@@ -82,7 +82,25 @@ export const INFERENCE_CONCURRENCY_MAX = 8;
 // the session are untouched; only the long-tail candidates compete for the
 // remaining top-k slots.
 export const TOOL_RETRIEVAL_TOP_K = 8;
-export const TOOL_RETRIEVAL_MIN_SCORE = 0.2;
+// One global floor works across embedder families. It is calibrated on the
+// bundled LFM2.5-Embedding-350M with a deliberate bias toward recall: hiding a
+// tool the task needs is worse than keeping an extra schema. At 0.18 the
+// calibration kept every intended tool in 38 of 39 tasks; the only miss was a
+// paraphrase with no lexical overlap. Lower floors recovered nothing and only
+// pulled unrelated MCP schemas into prompts that needed none.
+export const TOOL_RETRIEVAL_MIN_SCORE = 0.18;
+// Skill suggestion floor. Calibrated against LFM2.5-Embedding-350M with the
+// description-only skill document over 21 opening prompts: at 0.2 the right
+// skill ranked first for 18 prompts, 25/26 intended skill hits appeared in the
+// top three, and the four prompts with no relevant skill suggested none. The
+// same floor is used for every embedder; an explicit `skillMinScore` overrides
+// it. A floor tuned to one model family would hide useful skills elsewhere.
+export const SKILL_SUGGEST_MIN_SCORE = 0.2;
+
+export function isLfm25EmbeddingModel(modelId: string | undefined): boolean {
+  return Boolean(modelId && /lfm[-_.]?2\.5[-_.]?embedding/i.test(modelId));
+}
+
 // Long-term project memory (.ai/LONGTERM.md): retrieval floor and bounds.
 export const MEMORY_TOP_K = 4;
 export const MEMORY_MIN_SCORE = 0.3;
@@ -149,7 +167,10 @@ export interface EmbeddingsConfig {
   // "all" keeps every schema. Without embeddings the resolved value is "all".
   toolExposure: "auto" | "all";
   toolTopK: number;
+  // Cosine floor for semantic tool retrieval.
   toolMinScore: number;
+  // Cosine floor for skill suggestions.
+  skillMinScore: number;
   // Long-term project memory in .ai/LONGTERM.md (only active when .ai exists).
   memory: boolean;
   memoryTopK: number;
@@ -517,6 +538,7 @@ export function resolveEmbeddingsConfig(
         : "all",
     toolTopK: Math.round(clampNumber(object?.toolTopK, TOOL_RETRIEVAL_TOP_K, 1, 64)),
     toolMinScore: clampNumber(object?.toolMinScore, TOOL_RETRIEVAL_MIN_SCORE, 0, 1),
+    skillMinScore: clampNumber(object?.skillMinScore, SKILL_SUGGEST_MIN_SCORE, 0, 1),
     memory: object?.memory !== false,
     memoryTopK: Math.round(clampNumber(object?.memoryTopK, MEMORY_TOP_K, 1, 16)),
     memoryMinScore: clampNumber(object?.memoryMinScore, MEMORY_MIN_SCORE, 0, 1),
