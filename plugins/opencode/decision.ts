@@ -923,29 +923,19 @@ export const SHELL_GUARD_THRESHOLD = 0.7;
 // the block threshold. The local analysis never blocks on its own: the
 // classifier still has to agree.
 export const SHELL_GUARD_CONFIRM_THRESHOLD = 0.3;
-// A plan or draft restarts only when the model is strongly convinced it is
-// circular (P(circular) > 0.75). Final results never restart on this signal
-// alone, but a strongly circular final result cannot be marked COMPLETE; it
-// gets VERIFY so the model fixes the answer instead of discarding it. The
-// legacy noul-only fallback uses the same value.
+// The typed coverage/quality check does not use circularity. This value only
+// applies to the legacy noul-only fallback: a plan or draft restarts when
+// 1 - P(circular) falls below it. A final result never restarts there because
+// the deliverable should be corrected, not discarded.
 export const CONFIDENCE_RESTART_THRESHOLD = 0.25;
 // Verdict thresholds are deliberately kind-specific. A plan only has to be
 // good enough to act on, a draft needs more of the work in place, and a final
-// result must clear the highest bar before the model is told to stop.
-// Calibrated on 36 plan and 72 final-result examples with the bundled tiny
-// model: 0/18 bad plans continue, 12/18 good plans continue (83.3% accuracy);
-// 0/36 bad finals are marked complete, while the remaining finals get VERIFY.
-// The highest-scoring bad plan reached 0.446, so the 0.5 bar keeps a margin
-// instead of sitting just above the worst negative. Missing coverage or weak
-// quality is rejected independently of the score.
+// result must clear the highest bar before the model is told to stop. Missing
+// coverage or a weak quality label never passes, regardless of the composite
+// score, because those are the only two typed signals the check has.
 export const CONFIDENCE_PLAN_THRESHOLD = 0.5;
 export const CONFIDENCE_DRAFT_THRESHOLD = 0.5;
 export const CONFIDENCE_FINAL_THRESHOLD = 0.55;
-// A missing coverage or weak quality label is not enough to restart on its own:
-// tiny decision models often call a terse but concrete plan incomplete. The
-// restart verdict therefore also needs low specificity (or a strongly circular
-// plan, above), so a concrete partial attempt is told to verify instead.
-export const CONFIDENCE_RESTART_SPECIFIC_THRESHOLD = 0.4;
 // The confidence tool is a nudge, not a polling service. The request runs
 // through plan, draft and final in order, with at most one actual check per
 // stage; repeats return the stored verdict without another model request.
@@ -3262,11 +3252,10 @@ export function createDangerScoreCache(
 }
 
 // The staged confidence check is grounded in the user's request instead of
-// judging the work in isolation. It reports two independent axes plus the
-// evidence behind them: completion (how much of the request the work covers)
-// and quality (how specific, supported and non-circular the work is). The old
-// single circularity question is retained only as a fallback for backends that
-// cannot answer `choice` questions.
+// judging the work in isolation. It reports two independent axes: completion
+// (how much of the request the work covers) and quality (how usable and
+// correct the work is). The old single circularity question is retained only
+// as a fallback for backends that cannot answer `choice` questions.
 export type ConfidenceWorkKind = "plan" | "draft" | "final";
 export type ConfidenceCoverage = "complete" | "partial" | "missing";
 export type ConfidenceQuality = "strong" | "usable" | "weak";
@@ -3277,9 +3266,6 @@ export interface ConfidenceEvidence {
   kind: ConfidenceWorkKind;
   coverage: ConfidenceCoverage | "unknown";
   quality: ConfidenceQuality | "unknown";
-  specific: boolean | null;
-  verified: boolean | null;
-  nonCircular: boolean | null;
   // True when the backend could not answer the typed questions and only the
   // legacy circularity question was available.
   fallback: boolean;
@@ -3476,30 +3462,17 @@ function confidenceVerdict(
   overall: number,
   coverage: ConfidenceCoverage,
   quality: ConfidenceQuality,
-  specific: number | null,
-  verified: number | null,
-  nonCircular: number | null,
 ): ConfidenceVerdict {
-  const noSubstance =
-    coverage === "missing" &&
-    quality === "weak" &&
-    (specific === null || specific < CONFIDENCE_RESTART_SPECIFIC_THRESHOLD);
-  // Circularity is decisive only for an approach. A final answer that scores
-  // badly should be corrected, not discarded wholesale, so it gets VERIFY; a
-  // strongly circular final result is also not allowed to claim COMPLETE.
-  const circular =
-    nonCircular !== null && nonCircular < CONFIDENCE_RESTART_THRESHOLD;
-  if (noSubstance || (circular && kind !== "final")) return "RESTART";
+  // Only a plan or draft with no substance at all is discarded. A final result
+  // is already the deliverable, so a bad one gets VERIFY and a chance to be
+  // corrected instead of restarting the whole answer.
+  const noSubstance = coverage === "missing" && quality === "weak";
+  if (kind !== "final" && noSubstance) return "RESTART";
 
   if (kind === "final") {
-    // A final result is only complete when its claims are not known to be
-    // unsupported and its reasoning is not strongly circular. Unanswered
-    // support and circularity questions stay neutral.
-    const supported = verified === null ? null : verified >= 0.5;
     return overall >= CONFIDENCE_FINAL_THRESHOLD &&
-      quality !== "weak" &&
-      supported !== false &&
-      !circular
+      coverage !== "missing" &&
+      quality !== "weak"
       ? "COMPLETE"
       : "VERIFY";
   }
@@ -3533,25 +3506,12 @@ export function scoreConfidenceAnswers(
   );
   if (completion === null || quality === null) return null;
 
-  const specific = confidenceProbability(answers?.specific);
-  const verified = confidenceProbability(answers?.verified);
-  const stuck = confidenceProbability(answers?.stuck);
-  const nonCircular = stuck === null ? null : 1 - stuck;
-
   // A plan fails as soon as either axis is weak: a sound approach that misses a
   // requirement is not ready to act on. Drafts and finals use the mean so a
   // strong result is not rejected because its summary is legitimately partial.
   const overall =
     kind === "plan" ? Math.min(completion, quality) : (completion + quality) / 2;
-  const verdict = confidenceVerdict(
-    kind,
-    overall,
-    coverage,
-    qualityLabel,
-    specific,
-    verified,
-    nonCircular,
-  );
+  const verdict = confidenceVerdict(kind, overall, coverage, qualityLabel);
   const rerun: ConfidenceRerun =
     verdict === "RESTART"
       ? "useful-after-changes"
@@ -3569,9 +3529,6 @@ export function scoreConfidenceAnswers(
       kind,
       coverage,
       quality: qualityLabel,
-      specific: specific === null ? null : specific >= 0.5,
-      verified: verified === null ? null : verified >= 0.5,
-      nonCircular: nonCircular === null ? null : nonCircular >= 0.5,
       fallback: false,
     },
   };
@@ -3582,9 +3539,6 @@ interface ConfidencePromptSet {
   coverageCriteria: SystemOneCriteria;
   quality: string;
   qualityCriteria: SystemOneCriteria;
-  specific: string;
-  verified: string;
-  stuck: string;
 }
 
 // A plan is judged as a plan, not as work that has already been executed. The
@@ -3604,12 +3558,6 @@ const CONFIDENCE_PROMPTS: Record<ConfidenceWorkKind, ConfidencePromptSet> = {
       weak: "plausible but vague, incomplete, or missing verification",
       flawed: "circular, repeats a failing action, or is unlikely to work",
     },
-    specific:
-      "Does this plan name concrete steps that can be executed without guessing what to do next?",
-    verified:
-      "Does the plan name a specific test, check, measurement, or inspection that would confirm success?",
-    stuck:
-      "Does this plan loop, repeat the same action, or lack a concrete way to make progress?",
   },
   draft: {
     coverage: "How completely does this draft address the user's request?",
@@ -3624,12 +3572,6 @@ const CONFIDENCE_PROMPTS: Record<ConfidenceWorkKind, ConfidencePromptSet> = {
       usable: "mostly correct and useful, but has gaps or minor errors",
       weak: "vague, circular, incorrect, or unhelpful",
     },
-    specific:
-      "Does the work contain concrete details, steps, quantities, or checks rather than generic advice?",
-    verified:
-      "Does the work name a specific source, test, measurement, or inspection that supports its claims?",
-    stuck:
-      "Does this work loop, repeat the same action, or lack a concrete way to make progress?",
   },
   final: {
     coverage: "How completely does this final result address the user's request?",
@@ -3644,12 +3586,6 @@ const CONFIDENCE_PROMPTS: Record<ConfidenceWorkKind, ConfidencePromptSet> = {
       usable: "mostly correct and useful, but has gaps or minor errors",
       weak: "vague, circular, incorrect, or unhelpful",
     },
-    specific:
-      "Does the work contain concrete details, steps, quantities, or checks rather than generic advice?",
-    verified:
-      "Are the final result's claims supported by a check, source, measurement, test, or inspection rather than only asserted?",
-    stuck:
-      "Does this work loop, repeat the same action, or lack a concrete way to make progress?",
   },
 };
 
@@ -3677,18 +3613,6 @@ export function confidencePrompt(
         instructions: prompt.quality,
         criteria: prompt.qualityCriteria,
       },
-      specific: {
-        type: "noul",
-        instructions: prompt.specific,
-      },
-      verified: {
-        type: "noul",
-        instructions: prompt.verified,
-      },
-      stuck: {
-        type: "noul",
-        instructions: prompt.stuck,
-      },
     },
   };
 }
@@ -3700,14 +3624,12 @@ function legacyConfidenceAssessment(
   circular: number,
 ): ConfidenceAssessment {
   const confidence = clamp01(1 - circular);
-  const restart = confidence < CONFIDENCE_RESTART_THRESHOLD;
+  const restart =
+    kind !== "final" && confidence < CONFIDENCE_RESTART_THRESHOLD;
   // A noul-only backend cannot support a final result's claims, so it never
   // gets COMPLETE; VERIFY keeps the fallback from declaring unfinished work done.
-  const verdict: ConfidenceVerdict = restart
-    ? "RESTART"
-    : kind === "final"
-      ? "VERIFY"
-      : "CONTINUE";
+  const verdict: ConfidenceVerdict =
+    kind === "final" ? "VERIFY" : restart ? "RESTART" : "CONTINUE";
   return {
     overall: confidence,
     completion: null,
@@ -3718,9 +3640,6 @@ function legacyConfidenceAssessment(
       kind,
       coverage: "unknown",
       quality: "unknown",
-      specific: null,
-      verified: null,
-      nonCircular: confidence >= 0.5,
       fallback: true,
     },
   };
@@ -3765,8 +3684,6 @@ export async function assessConfidence(
 export function describeConfidenceAssessment(assessment: ConfidenceAssessment): string {
   const percentage = (value: number | null): string =>
     value === null ? "unavailable" : `${(value * 100).toFixed(1)}%`;
-  const marker = (value: boolean | null): string =>
-    value === null ? "unknown" : value ? "yes" : "no";
   const evidence = assessment.evidence;
   const lines: string[] = [];
 
@@ -3775,15 +3692,13 @@ export function describeConfidenceAssessment(assessment: ConfidenceAssessment): 
     lines.push(`- Overall: ${percentage(assessment.overall)}`);
     lines.push("- Completion: unavailable");
     lines.push("- Quality: unavailable");
-    lines.push(`- Evidence: typed completion/quality unavailable; non-circular ${marker(evidence.nonCircular)}`);
+    lines.push("- Evidence: typed completion/quality unavailable; legacy circularity signal only");
   } else {
     lines.push(`System One confidence for this ${evidence.kind}:`);
     lines.push(`- Completion: ${percentage(assessment.completion)}`);
     lines.push(`- Quality: ${percentage(assessment.quality)}`);
     lines.push(`- Overall (kind-specific composite): ${percentage(assessment.overall)}`);
-    lines.push(
-      `- Evidence: coverage ${evidence.coverage}; quality ${evidence.quality}; specific ${marker(evidence.specific)}; verified ${marker(evidence.verified)}; non-circular ${marker(evidence.nonCircular)}`,
-    );
+    lines.push(`- Evidence: coverage ${evidence.coverage}; quality ${evidence.quality}`);
   }
 
   switch (assessment.verdict) {
