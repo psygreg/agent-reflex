@@ -154,12 +154,23 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 
 ## Capabilities (brief the user with this)
 
-- **Confidence tool** (decision model): on the first model call of a request
-  the plugin suggests `systemone_check_confidence`, which asks whether the
-  current plan is circular or stuck, using the user's request as context,
-  and returns CONTINUE or RESTART at a 75% confidence threshold. At most two
-  actual checks run per user request and repeated thoughts reuse the cached
-  verdict.
+- **Confidence tool** (decision model): the plugin enforces a required
+  `systemone_check_confidence` sequence and injects the pending stage on
+  **every model call** of the request, not only the first: `kind="plan"`
+  before starting work, `kind="draft"` on the partial result before
+  finalizing, and `kind="final"` on the exact deliverable. Each stage runs at
+  most one actual check; repeating an earlier stage returns its stored
+  verdict, an out-of-order call is answered locally with the stage that must
+  come first, and a successful stage advances the sequence, so the tool
+  cannot become a polling loop. Typed `choice` questions grade coverage
+  (complete/partial/missing) and quality (sound/weak/flawed for plans;
+  strong/usable/weak for drafts and finals), while `noul` questions add
+  concrete-detail, verification and circularity signals grounded in the
+  user's request. The result separates completion from quality and returns
+  CONTINUE, VERIFY, COMPLETE or RESTART; plans are held to the weaker axis so
+  missing requirements are stopped, while drafts and finals use the mean so
+  a strong result is not rejected for a legitimately partial summary. An
+  unavailable classifier fails open and the model continues.
 - **Workflow task type** (decision model): on a conversation's opening prompt
   the plugin asks the agent to summarize the request in one sentence and call
   `systemone_task_type`. One `choice` question classifies it as Information

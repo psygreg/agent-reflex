@@ -36,7 +36,10 @@ import {
   USER_MEMORY_FORGET_TOOL,
   USER_MEMORY_TOOL,
   assessConfidence,
+  buildConfidenceNextStep,
+  buildConfidenceStageNote,
   buildLoopWarning,
+  describeConfidenceAssessment,
   buildSkillSuggestionBlock,
   buildWorkflowTaskAlreadyClassifiedResult,
   buildWorkflowTaskNote,
@@ -45,7 +48,6 @@ import {
   classifyWorkflowTask,
   clipChars,
   CONFIDENCE_MAX_CHECKS_PER_REQUEST,
-  CONFIDENCE_RESTART_THRESHOLD,
   contentToText,
   createDangerScoreCache,
   createRequestDecisionCache,
@@ -67,6 +69,8 @@ import {
   loopResultDetail,
   loopResultKey,
   mergeHistoryBlock,
+  nextConfidenceStage,
+  planConfidenceStageCall,
   planToolExposure,
   preservedVerbatimCopy,
   proseOfMessage,
@@ -77,6 +81,7 @@ import {
   skillSuggestionLine,
 } from "./decision";
 import type {
+  ConfidenceWorkKind,
   HistoryFoldState,
   LoopCall,
   RequestDecisionCache,
@@ -236,6 +241,21 @@ function buildProjectNote(found: AgentDocsFound, options: ProjectNoteOptions): s
   if (options.semanticSearch) parts.push(buildSemanticSearchNote());
   return parts.join("\n\n");
 }
+
+// Per-request confidence state. The tool must complete plan, draft and final in
+// order; `lastByKind` keeps each verdict so a repeated stage is answered
+// locally instead of spending another classifier request.
+interface ConfidenceRequestState {
+  promptKey: string;
+  count: number;
+  completed: Set<ConfidenceWorkKind>;
+  lastByKind: Map<ConfidenceWorkKind, string>;
+}
+
+function createConfidenceRequestState(promptKey: string): ConfidenceRequestState {
+  return { promptKey, count: 0, completed: new Set(), lastByKind: new Map() };
+}
+
 export default Plugin.define({
   id: "cardinal",
 
@@ -363,12 +383,10 @@ export default Plugin.define({
     // Latest user request text per session. The confidence tool grounds its
     // judgement in this task instead of evaluating a plan in isolation.
     const latestUserPromptBySession = new Map<string, string>();
-    // Per-request confidence state: a repeated thought returns the cached verdict
-    // and at most two actual model checks run for one user request.
-    const confidenceStateBySession = new Map<
-      string,
-      { promptKey: string; count: number; cache: Map<string, string> }
-    >();
+    // Per-request confidence state: the tool completes plan, draft and final in
+    // order, and a repeated stage returns the stored verdict without another
+    // model request.
+    const confidenceStateBySession = new Map<string, ConfidenceRequestState>();
     // Incremental long-term fold state per session. `folded` holds the message
     // identities already summarized into the block (scored by the same identity
     // key as the history verdicts, so a message is folded at most once per
@@ -489,9 +507,10 @@ export default Plugin.define({
       const userMessage = latestUserMessage(messages);
       const userPrompt0 = contentToText(userMessage?.content);
       if (userPrompt0.trim()) latestUserPromptBySession.set(event.sessionID, userPrompt0);
-      const confidenceState = confidenceStateBySession.get(event.sessionID);
+      let confidenceState = confidenceStateBySession.get(event.sessionID);
       if (!confidenceState || confidenceState.promptKey !== promptKey) {
-        confidenceStateBySession.set(event.sessionID, { promptKey, count: 0, cache: new Map() });
+        confidenceState = createConfidenceRequestState(promptKey);
+        confidenceStateBySession.set(event.sessionID, confidenceState);
       }
       let decisionCache = promptKey ? requestDecisionsBySession.get(event.sessionID) : undefined;
       // True exactly for the first model call of a user request. Request-level
@@ -1122,15 +1141,13 @@ export default Plugin.define({
         );
       }
 
-      // ---- SUB-ROUTINE B1: CONFIDENCE NUDGE ----
-      // Suggest the confidence check on the request's first model call. Tool
-      // continuations already saw the note in their transcript; repeating it
-      // spends tokens and can push the model toward redundant checks.
-      if (isNewUserRequest) {
-        event.system.push({
-          type: "text",
-          text: `Before committing to a solution, consider calling the ${CONFIDENCE_TOOL} tool with your current plan and follow its verdict.`,
-        });
+      // ---- SUB-ROUTINE B1: CONFIDENCE STAGE ENFORCEMENT ----
+      // The confidence tool is a required sequence (plan, draft, final). The
+      // pending stage's note rides on every model call of the request, so a
+      // tool continuation cannot bury it the way a first-call-only nudge can.
+      const confidenceStage = nextConfidenceStage(confidenceState.completed);
+      if (confidenceStage !== "complete") {
+        event.system.push({ type: "text", text: buildConfidenceStageNote(confidenceStage) });
       }
 
       // ---- SUB-ROUTINE B2: SKILL SUGGESTION INJECTION ----
@@ -1346,20 +1363,28 @@ export default Plugin.define({
     }
 
     // ==========================================
-    // TOOL: ON-DEMAND CONFIDENCE CHECK
-    // The model passes its current line of thought and decides whether to restart.
+    // TOOL: STAGED CONFIDENCE CHECK
+    // The model completes plan, draft and final in order; each call gets
+    // separate completion and quality scores plus the evidence behind the verdict.
     // ==========================================
     await ctx.tool.transform((editor) => {
       editor.add({
         name: CONFIDENCE_TOOL,
         description:
-          "Ask System One to evaluate your current line of thought against the user's request before you commit to it. Pass your reasoning so far, or your draft solution. Returns a confidence score and a verdict. If the verdict is RESTART, discard that line of thought and solve the problem again more directly. At most two actual checks run per user request; repeated thoughts reuse the previous verdict.",
+          "Ask System One to grade your current work against the user's request. The check is a required three-stage sequence: call it with kind=\"plan\" before you start work, kind=\"draft\" on your partial result before finalizing it, and kind=\"final\" on the exact result before you deliver it. Out-of-order calls return the stage you must check first. Returns separate completion and quality percentages, the evidence used, and a verdict. CONTINUE means the plan, draft or work is good enough to proceed; VERIFY means revise or check unsupported claims before continuing; COMPLETE means a final result is supported; RESTART means discard this line of thought and solve the problem again more directly. One actual check runs per stage and repeated calls return the stored verdict, so the tool cannot become a polling loop.",
         input: {
           type: "object",
           properties: {
+            kind: {
+              type: "string",
+              enum: ["plan", "draft", "final"],
+              description:
+                "The stage to check: plan before work, draft before finalizing, final before delivery. Omit it to use the stage the request currently requires.",
+            },
             thought: {
               type: "string",
-              description: "Your current line of thought or draft solution to evaluate.",
+              description:
+                "The plan, draft, or final result to evaluate, with the concrete details that matter.",
             },
           },
           required: ["thought"],
@@ -1368,43 +1393,58 @@ export default Plugin.define({
         execute: async (input: any, context: any) => {
           const sessionID: string = context?.sessionID ?? "";
           const thought = String(input?.thought ?? "").trim();
-          if (!thought) return { content: "No thought provided. Pass your current reasoning in `thought`." };
+          if (!thought) return { content: "No work provided. Pass the plan, draft, or result in `thought`." };
 
-          const task = latestUserPromptBySession.get(sessionID) ?? "";
-          const threshold = Math.round((1 - CONFIDENCE_RESTART_THRESHOLD) * 100);
-          let state = confidenceStateBySession.get(sessionID);
-          if (!state) {
-            state = { promptKey: "", count: 0, cache: new Map() };
-            confidenceStateBySession.set(sessionID, state);
+          let existing = confidenceStateBySession.get(sessionID);
+          if (!existing) {
+            existing = createConfidenceRequestState("");
+            confidenceStateBySession.set(sessionID, existing);
           }
-          const cached = state.cache.get(thought);
-          if (cached) return { content: cached };
+          const state = existing;
+
+          const stageCall = planConfidenceStageCall(state.completed, input?.kind, state.lastByKind);
+          if (stageCall.action === "reply") return { content: stageCall.content };
+          const kind = stageCall.kind;
           if (state.count >= CONFIDENCE_MAX_CHECKS_PER_REQUEST) {
+            // Fail open: a bookkeeping limit must never strand the request.
+            state.completed.add(kind);
             return {
-              content: `Confidence check limit (${CONFIDENCE_MAX_CHECKS_PER_REQUEST}) reached for this request. Continue with your current approach and only re-check after the next user message.`,
+              content: `Confidence check limit (${CONFIDENCE_MAX_CHECKS_PER_REQUEST}) reached for this request. Continue with your current approach.\n${buildConfidenceNextStep(nextConfidenceStage(state.completed))}`,
             };
           }
           state.count++;
 
-          try {
-            const assessment = await assessConfidence(config, thought, task, askSystemOneQueued);
+          const finish = (content: string): { content: string } => {
+            state.completed.add(kind);
+            state.lastByKind.set(kind, content);
+            return {
+              content: `${content}\n\n${buildConfidenceNextStep(nextConfidenceStage(state.completed))}`,
+            };
+          };
 
-            let content: string;
+          try {
+            const task = latestUserPromptBySession.get(sessionID) ?? "";
+            const assessment = await assessConfidence(config, thought, task, kind, askSystemOneQueued);
             if (!assessment) {
-              content = "System One confidence check unavailable. Continue with your current approach.";
-            } else {
-              const pct = (assessment.confidence * 100).toFixed(1);
-              console.log(`[System One Tool]: Thought confidence ${pct}% (threshold ${threshold}%).`);
-              content = assessment.restart
-                ? `Confidence ${pct}% is below the ${threshold}% threshold. Verdict: RESTART. Discard this line of thought and solve the problem again, focusing on the cleanest, most direct solution.`
-                : `Confidence ${pct}%. Verdict: CONTINUE.`;
+              return finish("System One confidence check unavailable. Continue with your current approach.");
             }
-            state.cache.set(thought, content);
-            return { content };
+            const completion =
+              assessment.completion === null
+                ? "unavailable"
+                : `${(assessment.completion * 100).toFixed(1)}%`;
+            const quality =
+              assessment.quality === null
+                ? "unavailable"
+                : `${(assessment.quality * 100).toFixed(1)}%`;
+            const overall = `${(assessment.overall * 100).toFixed(1)}%`;
+            console.log(
+              `[System One Tool]: ${kind} completion ${completion}, quality ${quality}, overall ${overall}, verdict ${assessment.verdict}.`,
+            );
+            return finish(describeConfidenceAssessment(assessment));
           } catch (error: any) {
-            const content = `System One confidence check failed (${error.message}). Continue with your current approach.`;
-            state.cache.set(thought, content);
-            return { content };
+            return finish(
+              `System One confidence check failed (${error.message}). Continue with your current approach.`,
+            );
           }
         },
       });
