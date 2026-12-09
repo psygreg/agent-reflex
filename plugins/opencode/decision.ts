@@ -3302,22 +3302,22 @@ export function nextConfidenceStage(completed: Iterable<ConfidenceWorkKind>): Co
 export function buildConfidenceStageNote(stage: ConfidenceWorkKind): string {
   switch (stage) {
     case "plan":
-      return `[Confidence check - plan] Before you start editing, running commands, or otherwise acting on this request, call the ${CONFIDENCE_TOOL} tool with kind="plan" and your intended approach. Do not commit to an approach until the check returns; follow its verdict.`;
+      return `[Confidence check - plan] Before you start editing, running commands, or otherwise acting on this request, call the ${CONFIDENCE_TOOL} tool with kind="plan" and your intended approach in the "thought" argument. Do not commit to an approach until the check returns; follow its verdict.`;
     case "draft":
-      return `[Confidence check - draft] The plan is checked. Before you finalize or extend your current work, call the ${CONFIDENCE_TOOL} tool with kind="draft" and the concrete partial result. Do not produce the final answer until the check returns; follow its verdict.`;
+      return `[Confidence check - draft] The plan is checked. Before you finalize or extend your current work, call the ${CONFIDENCE_TOOL} tool with kind="draft" and the concrete partial result in the "thought" argument. Do not produce the final answer until the check returns; follow its verdict.`;
     case "final":
-      return `[Confidence check - final] Before you deliver the final answer, call the ${CONFIDENCE_TOOL} tool with kind="final" and the exact result you intend to deliver. Do not present it as final until the check returns; follow its verdict.`;
+      return `[Confidence check - final] Before you deliver the final answer, call the ${CONFIDENCE_TOOL} tool with kind="final" and the exact result you intend to deliver in the "thought" argument. Do not present it as final until the check returns; follow its verdict.`;
   }
 }
 
 export function buildConfidenceNextStep(stage: ConfidenceStage): string {
   switch (stage) {
     case "plan":
-      return `Next required confidence check: call ${CONFIDENCE_TOOL} with kind="plan" before starting work.`;
+      return `Next required confidence check: call ${CONFIDENCE_TOOL} with kind="plan" and your intended approach in "thought" before starting work.`;
     case "draft":
-      return `Next required confidence check: call ${CONFIDENCE_TOOL} with kind="draft" on your partial work before finalizing it.`;
+      return `Next required confidence check: call ${CONFIDENCE_TOOL} with kind="draft" and the partial result in "thought" before finalizing it.`;
     case "final":
-      return `Next required confidence check: call ${CONFIDENCE_TOOL} with kind="final" on the exact result you intend to deliver.`;
+      return `Next required confidence check: call ${CONFIDENCE_TOOL} with kind="final" and the exact result in "thought" before delivering it.`;
     case "complete":
       return "All required confidence checks for this request are complete. You may deliver the result.";
   }
