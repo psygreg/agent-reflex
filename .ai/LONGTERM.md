@@ -11,3 +11,6 @@
 ## 2026-12-06 21:54 — session ses_db2b
 - The shell guardrail blocked the direct database path.
 - The DB confirms all prior sessions and their part structure.
+
+## 2026-12-09 20:44 — session ses_da39
+- Tool-shape hardening pattern for System One tools: declare every plausible argument alias in the tool schema (e.g. summary+thought, kind+thought) with NONE required, so the OpenCode host can never hard-reject with 'Missing key'; execute() normalizes aliases (thought→summary, out-of-order kind) and prepends a <tool-repair> note teaching the correct key, while empty input returns a friendly correction. Verified live against localhost:1123.

@@ -1386,14 +1386,35 @@ export default Plugin.define({
               description:
                 "The plan, draft, or final result to evaluate, with the concrete details that matter.",
             },
+            // `summary` is not part of the contract, but models keep sending
+            // it here because the task-type tool uses that key. It is declared
+            // (and the two keys are left unrequired) so a summary-shaped call
+            // survives client-side validation and gets normalized in execute
+            // instead of failing the whole turn.
+            summary: {
+              type: "string",
+              description:
+                "Not part of this tool: the work to evaluate goes in `thought`. If you called this tool with `summary`, the value is still used.",
+            },
           },
-          required: ["thought"],
           additionalProperties: false,
         },
         execute: async (input: any, context: any) => {
           const sessionID: string = context?.sessionID ?? "";
-          const thought = String(input?.thought ?? "").trim();
-          if (!thought) return { content: "No work provided. Pass the plan, draft, or result in `thought`." };
+          // Models keep sending the task-type tool's `summary` key here;
+          // accept it and correct the caller instead of failing the turn.
+          const rawThought =
+            input?.thought ?? input?.summary ?? input?.request ?? input?.task ?? "";
+          const usedSummary = !input?.thought && Boolean(input?.summary);
+          const thought = String(rawThought).trim();
+          const aliasNote = usedSummary
+            ? `<tool-repair>\n${CONFIDENCE_TOOL} takes the work to evaluate in the \`thought\` parameter; \`summary\` was accepted this time and mapped onto thought.\n</tool-repair>\n\n`
+            : "";
+          if (!thought) {
+            return {
+              content: `${aliasNote}No work provided. Pass the plan, draft, or result in \`thought\`.`,
+            };
+          }
 
           let existing = confidenceStateBySession.get(sessionID);
           if (!existing) {
@@ -1403,13 +1424,13 @@ export default Plugin.define({
           const state = existing;
 
           const stageCall = planConfidenceStageCall(state.completed, input?.kind, state.lastByKind);
-          if (stageCall.action === "reply") return { content: stageCall.content };
+          if (stageCall.action === "reply") return { content: `${aliasNote}${stageCall.content}` };
           const kind = stageCall.kind;
           if (state.count >= CONFIDENCE_MAX_CHECKS_PER_REQUEST) {
             // Fail open: a bookkeeping limit must never strand the request.
             state.completed.add(kind);
             return {
-              content: `Confidence check limit (${CONFIDENCE_MAX_CHECKS_PER_REQUEST}) reached for this request. Continue with your current approach.\n${buildConfidenceNextStep(nextConfidenceStage(state.completed))}`,
+              content: `${aliasNote}Confidence check limit (${CONFIDENCE_MAX_CHECKS_PER_REQUEST}) reached for this request. Continue with your current approach.\n${buildConfidenceNextStep(nextConfidenceStage(state.completed))}`,
             };
           }
           state.count++;
@@ -1418,7 +1439,7 @@ export default Plugin.define({
             state.completed.add(kind);
             state.lastByKind.set(kind, content);
             return {
-              content: `${content}\n\n${buildConfidenceNextStep(nextConfidenceStage(state.completed))}`,
+              content: `${aliasNote}${content}\n\n${buildConfidenceNextStep(nextConfidenceStage(state.completed))}`,
             };
           };
 
@@ -1460,7 +1481,7 @@ export default Plugin.define({
         editor.add({
           name: TASK_TYPE_TOOL,
           description:
-            "Classify this conversation's workflow type from a one-sentence summary of the user's request. Call it once on the opening request, before starting work. Returns the workflow instructions for the rest of the conversation; the task type is fixed, so do not call it again on later prompts.",
+            "Classify this conversation's workflow type from a one-sentence summary of the user's request, passed in the required `summary` parameter (not `thought`; `thought` belongs to the confidence-check tool). Call it once on the opening request, before starting work. Returns the workflow instructions for the rest of the conversation; the task type is fixed, so do not call it again on later prompts.",
           input: {
             type: "object",
             properties: {
@@ -1469,8 +1490,17 @@ export default Plugin.define({
                 description:
                   "One or two sentences describing what the user asks you to do. Summarize the request; do not paste the raw prompt.",
               },
+              // `thought` is not part of the contract, but models keep sending
+              // it here because the confidence-check tool uses that key. It is
+              // declared (and the two keys are left unrequired) so a
+              // thought-shaped call survives client-side validation and gets
+              // normalized in execute instead of failing the whole turn.
+              thought: {
+                type: "string",
+                description:
+                  "Not part of this tool: the request summary goes in `summary`. If you called this tool with `thought`, the value is still used.",
+              },
             },
-            required: ["summary"],
             additionalProperties: false,
           },
           execute: async (input: any, context: any) => {
@@ -1489,13 +1519,21 @@ export default Plugin.define({
               };
             }
 
+            // Models keep sending the confidence tool's `thought` key here;
+            // accept it and correct the caller instead of failing the turn.
+            const rawSummary =
+              input?.summary ?? input?.thought ?? input?.request ?? input?.task ?? "";
+            const usedThought = !input?.summary && Boolean(input?.thought);
             const summary = clipChars(
-              String(input?.summary ?? "").replace(/\s+/g, " ").trim(),
+              String(rawSummary).replace(/\s+/g, " ").trim(),
               WORKFLOW_TASK_SUMMARY_MAX_CHARS,
             );
             if (!summary) {
               return { content: `[${TASK_TYPE_TOOL}] No summary provided. Pass a one-sentence summary of the user's request in \`summary\`.` };
             }
+            const repairNote = usedThought
+              ? `<tool-repair>\n${TASK_TYPE_TOOL} takes the request summary in the \`summary\` parameter; \`thought\` was accepted this time and mapped onto summary.\n</tool-repair>\n\n`
+              : "";
 
             // A failed classification still consumes the opening-turn nudge so
             // a classifier outage does not keep asking for the same summary on
@@ -1515,7 +1553,7 @@ export default Plugin.define({
               const confidence =
                 classification.confidence == null ? "" : ` (confidence ${(classification.confidence * 100).toFixed(1)}%)`;
               console.log(`[System One Workflow]: Session ${sessionID} task type ${classification.type}${confidence}.`);
-              return { content: buildWorkflowTaskToolResult(classification.type) };
+              return { content: `${repairNote}${buildWorkflowTaskToolResult(classification.type)}` };
             } catch (error: any) {
               return {
                 content: `[${TASK_TYPE_TOOL}] System One workflow classification failed (${error.message}). Continue without a workflow instruction set.`,

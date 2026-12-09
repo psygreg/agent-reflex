@@ -43,6 +43,20 @@ export const SYSTEMONE_MAX_OUTPUT_RESERVE = 256;
 export const SYSTEMONE_CHARS_PER_TOKEN = 3;
 export const SYSTEMONE_MIN_QUESTION_CHARS = 256;
 export const SYSTEMONE_MAX_QUESTION_CHARS = 6_000;
+// Local servers process the whole input through one physical batch that
+// defaults to 512 tokens — a llama.cpp limit independent of, and much smaller
+// than, the model's context window. Measured on the bundled decision server, a
+// request carrying two typed questions already counted 513 tokens at ~3,000
+// bytes, and anything larger is rejected with HTTP 500 before the model is
+// consulted. The context-window budget stays in charge on remote hosts; local
+// payloads are capped at this constant, and the client also adapts downward
+// from the server's "input is too large" answer when a server runs an even
+// smaller batch (the same pattern the embeddings client uses).
+export const SYSTEMONE_LOCAL_BATCH_MAX_CHARS = 2_000;
+// Floor for the adaptive batch shrink: below this a fitted request cannot
+// carry the state plus one question's instructions and criteria, so answers
+// are null rather than a stripped prompt the model cannot judge.
+export const SYSTEMONE_LOCAL_BATCH_FLOOR_CHARS = 448;
 
 export interface SystemOneBudget {
   contextWindow: number;
@@ -55,6 +69,16 @@ export interface SystemOneBudget {
 }
 
 const contextWindowCache = new Map<string, Promise<number>>();
+
+// Working payload cap remembered after a "too large" retry succeeded, keyed
+// per endpoint and model like the breaker map. systemOneBudget applies it so
+// later requests start inside the server's physical batch instead of paying
+// one rejected round-trip first.
+const adaptiveBatchCap = new Map<string, number>();
+
+function systemOneEndpointKey(config: SystemOneConfig): string {
+  return `${config.baseURL}\u0000${config.model}`;
+}
 
 function contextLengthFromModelList(data: any, model: string): number | undefined {
   const entries: any[] = Array.isArray(data?.data)
@@ -144,7 +168,15 @@ export async function systemOneBudget(config: SystemOneConfig): Promise<SystemOn
     SYSTEMONE_MAX_OUTPUT_RESERVE,
     Math.max(SYSTEMONE_MIN_OUTPUT_RESERVE, Math.round(contextWindow * SYSTEMONE_OUTPUT_RESERVE_RATIO)),
   );
-  const maxChars = Math.max(1_024, (contextWindow - reserve) * SYSTEMONE_CHARS_PER_TOKEN);
+  let maxChars = Math.max(1_024, (contextWindow - reserve) * SYSTEMONE_CHARS_PER_TOKEN);
+  // The context-window budget describes KV capacity; local servers also
+  // enforce a per-request physical batch far below it, so local payloads are
+  // capped to fit the first request. An endpoint that rejects a request as too
+  // large lowers the cap further (see askChunkWithinBatch).
+  if (isLocalHost(config.baseURL)) {
+    maxChars = Math.min(maxChars, SYSTEMONE_LOCAL_BATCH_MAX_CHARS);
+  }
+  maxChars = Math.min(maxChars, adaptiveBatchCap.get(systemOneEndpointKey(config)) ?? Infinity);
   // The state and the questions share one character budget. A fixed split
   // truncates a long confidence thought at ~35% of a window that is otherwise
   // empty; instead both ceilings start at the whole budget and the serialized
@@ -500,20 +532,50 @@ function resetModelCircuit(config: SystemOneConfig, model: string): void {
 // failure and stays on the breaker path.
 const SYSTEMONE_PROTOCOL_ERROR_STATUSES = new Set([400, 422]);
 
+// llama.cpp (and other local servers) answer 500 when the whole input exceeds
+// the server's physical batch, even if the model context is bigger. Like the
+// embeddings client, parse the server's detail: the rejected input's token
+// count and the batch size let the next attempt shrink proportionally. That
+// is a per-request sizing problem, not an outage.
+const OVERSIZED_INPUT_RE = /input \((\d+) tokens\) is too large[^]*?batch size: (\d+)/i;
+
+function oversizedInput(detail: unknown): { tokens: number; batch: number } | null {
+  const match = OVERSIZED_INPUT_RE.exec(String(detail ?? ""));
+  if (!match) return null;
+  const tokens = Number(match[1]);
+  const batch = Number(match[2]);
+  return Number.isFinite(tokens) && tokens > 0 && Number.isFinite(batch) && batch > 0
+    ? { tokens, batch }
+    : null;
+}
+
 class SystemOneRequestError extends Error {
-  constructor(readonly status: number) {
-    super(`System One answered HTTP ${status}`);
+  constructor(
+    readonly status: number,
+    readonly tooLarge: { tokens: number; batch: number } | null = null,
+  ) {
+    super(`System One answered HTTP ${status}${tooLarge ? " (input exceeds the server's physical batch)" : ""}`);
   }
 }
 
+// Protocol mismatches and oversized requests are not model outages: the
+// endpoint answered, so the breaker must not disable every later check, and a
+// fallback model on the same endpoint would hit the same rejection anyway.
 function isSystemOneProtocolError(error: unknown): boolean {
-  return error instanceof SystemOneRequestError && SYSTEMONE_PROTOCOL_ERROR_STATUSES.has(error.status);
+  return (
+    error instanceof SystemOneRequestError &&
+    (SYSTEMONE_PROTOCOL_ERROR_STATUSES.has(error.status) || error.tooLarge !== null)
+  );
 }
 
 async function withModelFallback<T>(
   config: SystemOneConfig,
   isUsable: (value: T | null) => boolean,
   run: (model: string) => Promise<T | null>,
+  // Errors that should escape this breaker layer untouched, so an outer layer
+  // can react to them (the batch caller propagates physical-batch rejections
+  // to the refit logic instead of swallowing them as an unusable verdict).
+  propagate?: (error: unknown) => boolean,
 ): Promise<T | null> {
   if (!isModelCircuitOpen(config, config.model)) {
     try {
@@ -523,6 +585,7 @@ async function withModelFallback<T>(
         return value;
       }
     } catch (error) {
+      if (propagate?.(error)) throw error;
       if (isSystemOneProtocolError(error)) return null;
       // fall through to the breaker/fallback
     }
@@ -549,6 +612,7 @@ async function withModelFallback<T>(
       return value;
     }
   } catch (error) {
+    if (propagate?.(error)) throw error;
     if (isSystemOneProtocolError(error)) return null;
     // fall through to tripping the fallback breaker
   }
@@ -578,7 +642,17 @@ async function askSystemOneQuestionsBatch(
       }),
     );
 
-    if (!response.ok) throw new SystemOneRequestError(response.status);
+    if (!response.ok) {
+      // The response body can name the physical-batch limit that rejected the
+      // input; that detail turns an outage into a per-request sizing problem.
+      let detail = "";
+      try {
+        detail = await response.text();
+      } catch {
+        // unreadable body: the status alone still fails the request
+      }
+      throw new SystemOneRequestError(response.status, oversizedInput(detail));
+    }
 
     const data = (await response.json()) as any;
     const out: Record<string, SystemOneAnswer> = {};
@@ -589,7 +663,67 @@ async function askSystemOneQuestionsBatch(
     return Object.keys(out).length > 0 ? out : null;
   };
 
-  return withModelFallback(config, (value) => Boolean(value && Object.keys(value).length > 0), ask);
+  // A physical-batch rejection must reach askChunkWithinBatch's refit logic,
+  // not be swallowed here as an unusable verdict: the fallback model runs on
+  // the same endpoint with the same batch, so it would be rejected identically.
+  return withModelFallback(
+    config,
+    (value) => Boolean(value && Object.keys(value).length > 0),
+    ask,
+    (error) => error instanceof SystemOneRequestError && error.tooLarge !== null,
+  );
+}
+
+// Asks one fitted chunk, adapting to a server whose physical batch rejects the
+// input: llama.cpp answers 500 "input (N tokens) is too large ... batch size: M"
+// even when the model context is bigger. Mirrors the embeddings client: shrink
+// the payload proportionally from the server's own counts, remember the working
+// cap for later requests, and never treat a sizing rejection as an outage.
+// Every refit starts from the original state so truncation markers do not nest.
+async function askChunkWithinBatch(
+  config: SystemOneConfig,
+  state: string,
+  chunk: Record<string, SystemOneQuestion>,
+  budget: SystemOneBudget,
+): Promise<Record<string, SystemOneAnswer> | null> {
+  const fitted = fitSystemOneRequest(config, state, chunk, budget);
+  try {
+    return await askSystemOneQuestionsBatch(config, fitted.state, fitted.questions);
+  } catch (error) {
+    let limits = error instanceof SystemOneRequestError ? error.tooLarge : null;
+    if (!limits) throw error;
+
+    let shrunk = questionPayload(config.model, fitted.state, fitted.questions).length;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      // Proportional shrink with a safety margin, floored at the smallest
+      // payload that can still carry one question's instructions and criteria.
+      const ratio = Math.min(0.9, (limits.batch / limits.tokens) * 0.8);
+      const target = Math.max(SYSTEMONE_LOCAL_BATCH_FLOOR_CHARS, Math.floor(shrunk * ratio));
+      if (target >= shrunk) return null;
+      shrunk = target;
+      const refitted = fitSystemOneRequest(config, state, chunk, {
+        ...budget,
+        maxChars: shrunk,
+        stateChars: shrunk,
+        questionChars: Math.min(budget.questionChars, shrunk),
+      });
+      const payload = questionPayload(config.model, refitted.state, refitted.questions).length;
+      if (payload >= shrunk) return null;
+      try {
+        const batch = await askSystemOneQuestionsBatch(config, refitted.state, refitted.questions);
+        // Remember the payload that actually went through (the fit may have
+        // converged below the shrunk target) so later requests start inside
+        // the server's batch instead of failing once first.
+        adaptiveBatchCap.set(systemOneEndpointKey(config), payload);
+        return batch;
+      } catch (retryError) {
+        const retryLimits = retryError instanceof SystemOneRequestError ? retryError.tooLarge : null;
+        if (!retryLimits) throw retryError;
+        limits = retryLimits;
+      }
+    }
+    return null;
+  }
 }
 
 // Asks typed System One questions (`noul`, `choice` or `score`) and returns the
@@ -623,8 +757,7 @@ export async function askSystemOneQuestions(
       index++;
       if (fitted.state.length < state.length) break;
     }
-    const fitted = fitSystemOneRequest(config, state, chunk, budget);
-    const batch = await askSystemOneQuestionsBatch(config, fitted.state, fitted.questions);
+    const batch = await askChunkWithinBatch(config, state, chunk, budget);
     if (batch) Object.assign(answers, batch);
   }
 
@@ -3856,7 +3989,7 @@ export function buildWorkflowTaskNote(type: WorkflowTaskType): string {
 // the raw opening prompt (which may be a long document or code paste).
 export function buildWorkflowTaskRequestNote(): string {
   return (
-    `[Task workflow]: Before starting, analyze what the user's request entails and call the \`${TASK_TYPE_TOOL}\` tool with a one-sentence summary of what the user is asking you to do. ` +
+    `[Task workflow]: Before starting, analyze what the user's request entails and call the \`${TASK_TYPE_TOOL}\` tool with a one-sentence summary of what the user is asking you to do, passed in the \`summary\` parameter. ` +
     `The tool classifies this conversation and returns its workflow instructions; follow them and do not call the tool again on later prompts.`
   );
 }
