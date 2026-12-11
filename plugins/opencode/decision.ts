@@ -1096,11 +1096,11 @@ export const WORKFLOW_TASK_LABELS: Record<WorkflowTaskType, string> = {
 // stay valid for every agent that calls the tool.
 export const WORKFLOW_TASK_INSTRUCTIONS: Record<WorkflowTaskType, string> = {
   information:
-    "Fetch and verify the information requested by the user and present it in a concisely and accurately, without omitting relevant details.",
+    "Fetch and verify the information requested by the user and present it in a concisely and accurately, without omitting relevant details and citating sources at the end.",
   work:
-    "Verify the necessary information performing web searches if needed, then accomplish the task precisely, asking the user if you find any ambiguous possibilities in performing it.",
+    "Verify the necessary information performing web searches if needed, establish the goal, then accomplish it precisely, asking the user if you find any ambiguous possibilities in doing so.",
   "multi-step":
-    "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, then formulate a plan of action to answer the request and execute it, asking the user if you find any ambiguous possibilities in performing it.",
+    "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, establish the goals, then formulate a plan of action to achieve them and execute it, asking the user if you find any ambiguous possibilities in doing so.",
 };
 
 // ---- LOCAL SHELL COMMAND ANALYSIS ----
